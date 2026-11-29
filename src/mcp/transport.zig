@@ -9,6 +9,7 @@
 //! parse that tells a notification from a response.
 
 const std = @import("std");
+const deadline_mod = @import("../util/deadline.zig");
 
 /// Longest single message read from a server. A tool result can be large, but
 /// a server that never sends a newline must not be able to grow this process
@@ -28,8 +29,14 @@ const max_skipped_messages = 4096;
 /// JSON-RPC error a modern server returns with a `400 Bad Request`, and no more.
 const max_error_body_bytes = 4 * 1024;
 
-/// Bytes read from a subprocess pipe at a time.
-const read_chunk_bytes = 8 * 1024;
+/// Bytes read from a server pipe at a time. As large as one host tool's chunk
+/// (`host/exec.zig`), so a big message arrives in a handful of reads.
+const read_chunk_bytes = 64 * 1024;
+
+/// Past this much retained capacity a line buffer gives its memory back
+/// instead of holding it for the next message: capacity is what the largest
+/// message so far cost, and most connections never send another like it.
+const shrink_threshold_bytes = 1024 * 1024;
 
 /// The buffer a response body is read through. It is the reader's whole window,
 /// so it is also the longest single SSE frame this client can survive.
@@ -137,8 +144,9 @@ pub const RpcError = struct {
 /// request carrying `want_id`. What this hands back is owned, because a caller
 /// reports it after the raw line is gone.
 pub const Verdict = union(enum) {
-    /// The answer: the JSON text of its `result`.
-    result: []u8,
+    /// The answer: its `result` member, read out of the tree the message was
+    /// parsed into.
+    result: Result,
     err: RpcError,
     /// An unsupported request from the server, explicitly refused rather than
     /// dispatched. Input requests use `input_required` results in this revision.
@@ -151,17 +159,37 @@ pub const Verdict = union(enum) {
 
     pub fn deinit(self: Verdict, allocator: std.mem.Allocator) void {
         switch (self) {
-            .result => |text| allocator.free(text),
+            .result => |result| result.deinit(),
             .err => |err| err.deinit(allocator),
             else => {},
         }
     }
 };
 
+/// A `result` member, with the tree it was read out of.
+///
+/// The tree is handed to the caller whole rather than re-rendered as JSON text
+/// for it to parse again: a tool result can be a large document, and rendering
+/// and re-reading it copied every byte of it twice before anything was done
+/// with it. What the caller gets is owned until `deinit`.
+pub const Result = struct {
+    /// The parsed message; owns the memory `value` reads.
+    parsed: std.json.Parsed(std.json.Value),
+    /// The `result` member of that message.
+    value: std.json.Value,
+
+    pub fn deinit(self: Result) void {
+        self.parsed.deinit();
+    }
+};
+
 /// Read one message and decide what it is.
 pub fn interpret(allocator: std.mem.Allocator, raw: []const u8, want_id: i64) !Verdict {
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch return .garbage;
-    defer parsed.deinit();
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch return .garbage;
+    // Kept only when the answer is this request's: the tree outlives this call
+    // as part of the result it carries, and every other verdict drops it.
+    var kept = false;
+    defer if (!kept) parsed.deinit();
 
     const object = switch (parsed.value) {
         .object => |object| object,
@@ -212,18 +240,14 @@ pub fn interpret(allocator: std.mem.Allocator, raw: []const u8, want_id: i64) !V
 
     const result_value = object.get("result") orelse return .garbage;
 
-    // Re-rendered rather than cut out of the raw line: what the caller gets is
-    // then JSON this process wrote, whatever the server sent.
-    var aw: std.Io.Writer.Allocating = .init(allocator);
-    errdefer aw.deinit();
-    try std.json.Stringify.value(result_value, .{}, &aw.writer);
-    return .{ .result = try aw.toOwnedSlice() };
+    kept = true;
+    return .{ .result = .{ .parsed = parsed, .value = result_value } };
 }
 
 /// What a server answered, or what the HTTP layer refused to pass on.
 pub const Response = union(enum) {
-    /// The JSON text of the result.
-    result: []u8,
+    /// The answer's `result` member, in the tree the message was parsed into.
+    result: Result,
     err: RpcError,
     /// A refusal from the HTTP layer rather than from the protocol. Kept whole
     /// — status and body — because the era probe is the one caller that has to
@@ -234,7 +258,7 @@ pub const Response = union(enum) {
 
     pub fn deinit(self: Response, allocator: std.mem.Allocator) void {
         switch (self) {
-            .result => |text| allocator.free(text),
+            .result => |result| result.deinit(),
             .err => |err| err.deinit(allocator),
             .http_error => |refusal| allocator.free(refusal.body),
             .accepted => {},
@@ -255,8 +279,9 @@ pub const Call = struct {
     name: ?[]const u8 = null,
     /// The revision declared by this request.
     protocol_version: []const u8,
-    /// How long to wait for the answer. A subprocess is read with a deadline;
-    /// `std.http` offers no such thing, so this is a stdio setting.
+    /// How long to wait for the answer. A subprocess is read with a deadline,
+    /// and the HTTP transport bounds its socket operations with one; anything
+    /// that cannot be bounded is left to block, as it did before.
     timeout_ms: i64,
 };
 
@@ -301,6 +326,10 @@ const LineBuffer = struct {
     bytes: std.ArrayList(u8) = .empty,
     /// Where the next unread line starts.
     start: usize = 0,
+    /// How far the search for a newline has already looked. Everything before
+    /// it is known to hold none, so a message that arrives in many chunks is
+    /// scanned once instead of again from the start of every chunk.
+    search_from: usize = 0,
 
     fn deinit(self: *LineBuffer) void {
         self.bytes.deinit(self.allocator);
@@ -313,23 +342,36 @@ const LineBuffer = struct {
     /// The next complete line without its line ending, or null when the buffer
     /// holds no complete line yet. The slice is valid until the next read.
     fn next(self: *LineBuffer, max: usize) !?[]const u8 {
-        const end = std.mem.indexOfScalarPos(u8, self.bytes.items, self.start, '\n') orelse {
+        const end = std.mem.indexOfScalarPos(u8, self.bytes.items, self.search_from, '\n') orelse {
+            self.search_from = self.bytes.items.len;
             if (self.bytes.items.len - self.start >= max) return Error.McpMessageTooLong;
             return null;
         };
         var line: []const u8 = self.bytes.items[self.start..end];
         if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
         self.start = end + 1;
+        self.search_from = end + 1;
         return line;
     }
 
-    /// Drop the part of the buffer that has been handed out already.
+    /// Drop the part of the buffer that has been handed out already — but only
+    /// once the spent part outweighs the live one, so a stream of small
+    /// messages does not move the tail a chunk at a time. The scan frontier
+    /// moves with the bytes; what it had already cleared is not looked at
+    /// again.
     fn compact(self: *LineBuffer) void {
         if (self.start == 0) return;
         const remaining = self.bytes.items.len - self.start;
+        if (self.start < remaining) return;
         std.mem.copyForwards(u8, self.bytes.items[0..remaining], self.bytes.items[self.start..]);
         self.bytes.shrinkRetainingCapacity(remaining);
+        self.search_from -= self.start;
         self.start = 0;
+        // What one large message cost is not the steady state of this buffer,
+        // and a capacity that remembers it is memory nothing will use again.
+        if (self.bytes.capacity > shrink_threshold_bytes) {
+            self.bytes.shrinkAndFree(self.allocator, self.bytes.items.len);
+        }
     }
 };
 
@@ -433,9 +475,9 @@ pub const Stdio = struct {
             const line = try self.readLine(call.timeout_ms);
             var verdict = try interpret(allocator, line, call.id);
             switch (verdict) {
-                .result => |text| {
+                .result => |answer| {
                     verdict = .ignore; // Ownership goes to the caller.
-                    return .{ .result = text };
+                    return .{ .result = answer };
                 },
                 .err => |err| {
                     verdict = .ignore;
@@ -528,9 +570,10 @@ pub const HttpSpec = struct {
 /// A server spoken to over Streamable HTTP: one POST per message, answered by
 /// either a single JSON object or a stream of events.
 ///
-/// There are no protocol-level sessions in the revision this client speaks, and
-/// no timeout on a read — `std.http` offers none — so a server that takes a
-/// request and never answers holds the agent until it is interrupted.
+/// There are no protocol-level sessions in the revision this client speaks.
+/// `std.http` reads with no timeout of its own, so every request is made on an
+/// `Io` that gives socket operations the deadline the call asked for: a server
+/// that takes a request and never answers is waited out, not held for ever.
 pub const Http = struct {
     io: std.Io,
     url: []const u8,
@@ -545,13 +588,29 @@ pub const Http = struct {
     }
 
     fn request(self: *Http, allocator: std.mem.Allocator, call: Call) !Response {
-        return self.post(allocator, call);
+        // The deadline is one for the whole request — send, head and body —
+        // and is reached through a thread-local, so the client below is built
+        // on a wrapper `Io` and installed here.
+        const duration: std.Io.Duration = if (call.timeout_ms > 0)
+            .fromMilliseconds(call.timeout_ms)
+        else
+            .fromSeconds(deadline_mod.default_seconds);
+        var deadline: deadline_mod.Deadline = .initDuration(self.io, duration);
+        const outer = deadline.enter();
+        defer deadline_mod.Deadline.exit(outer);
+
+        return self.post(allocator, &deadline, call) catch |err| switch (err) {
+            // A deadline that has passed is the timeout it stands for; one
+            // cut short by anything else is passed on as it came.
+            error.Canceled => if (deadline.passed()) Error.McpTimeout else error.Canceled,
+            else => err,
+        };
     }
 
-    fn post(self: *Http, allocator: std.mem.Allocator, call: Call) !Response {
+    fn post(self: *Http, allocator: std.mem.Allocator, deadline: *deadline_mod.Deadline, call: Call) !Response {
         const uri = std.Uri.parse(self.url) catch return Error.McpBadEndpoint;
 
-        var client: std.http.Client = .{ .allocator = allocator, .io = self.io };
+        var client: std.http.Client = .{ .allocator = allocator, .io = deadline.io() };
         defer client.deinit();
 
         // The headers a request carries have to outlive it, and the ones built
@@ -625,9 +684,9 @@ pub const Http = struct {
         // A server answering with a JSON body answers with one message.
         var verdict = try interpret(allocator, body, call.id);
         switch (verdict) {
-            .result => |text| {
+            .result => |answer| {
                 verdict = .ignore; // Ownership goes to the caller.
-                return .{ .result = text };
+                return .{ .result = answer };
             },
             .err => |err| {
                 verdict = .ignore;
@@ -688,9 +747,9 @@ fn readEvents(
             // chatter can appear.
             var verdict = try interpret(allocator, payload, want_id);
             switch (verdict) {
-                .result => |text| {
+                .result => |answer| {
                     verdict = .ignore; // Ownership goes to the caller.
-                    return .{ .result = text };
+                    return .{ .result = answer };
                 },
                 .err => |err| {
                     verdict = .ignore;
@@ -942,9 +1001,9 @@ fn frameResult(allocator: std.mem.Allocator, id: i64, result: []const u8) !Respo
 
     var verdict = try interpret(allocator, raw, id);
     switch (verdict) {
-        .result => |text| {
+        .result => |answer| {
             verdict = .ignore;
-            return .{ .result = text };
+            return .{ .result = answer };
         },
         else => {
             verdict.deinit(allocator);
@@ -1090,12 +1149,19 @@ test "build error response names the code" {
     );
 }
 
+/// The JSON text of a value, for tests that read a result as text.
+fn renderedJson(allocator: std.mem.Allocator, value: std.json.Value) ![]u8 {
+    return std.json.Stringify.valueAlloc(allocator, value, .{});
+}
+
 test "an answer is read by its id" {
     const allocator = std.testing.allocator;
 
     var verdict = try interpret(allocator, "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"tools\":[]}}", 4);
     defer verdict.deinit(allocator);
-    try std.testing.expectEqualStrings("{\"tools\":[]}", verdict.result);
+    const text = try renderedJson(allocator, verdict.result.value);
+    defer allocator.free(text);
+    try std.testing.expectEqualStrings("{\"tools\":[]}", text);
 
     // An answer to somebody else's request is not ours to read.
     const other = try interpret(allocator, "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{}}", 4);
@@ -1268,7 +1334,9 @@ test "a scripted transport answers in order and remembers what it was sent" {
     {
         const answer = try transport.request(allocator, call.at(2, "initialize"));
         defer answer.deinit(allocator);
-        try std.testing.expectEqualStrings("{\"ok\":true}", answer.result);
+        const text = try renderedJson(allocator, answer.result.value);
+        defer allocator.free(text);
+        try std.testing.expectEqualStrings("{\"ok\":true}", text);
     }
     try std.testing.expectError(Error.McpTimeout, transport.request(allocator, call.at(3, "tools/list")));
 

@@ -8,8 +8,10 @@
 //! name it cannot see.
 const std = @import("std");
 const result_mod = @import("result.zig");
+const deadline_mod = @import("../util/deadline.zig");
 
 const ToolResult = result_mod.ToolResult;
+const Deadline = deadline_mod.Deadline;
 
 /// How long one request may take, in all. Every other host tool is bounded by
 /// the deadline it gives the program it runs; this one has to carry its own,
@@ -26,70 +28,6 @@ pub const max_body_bytes: usize = 8 * 1024 * 1024;
 
 /// What a request that names no `User-Agent` of its own sends.
 pub const default_user_agent = "zagent/0.1";
-
-/// An `Io` that gives every socket operation a deadline, so a client built on
-/// it cannot wait on a server past one.
-///
-/// `std.http` reads through whatever `Io` it is given, and the interface hands
-/// the deadline down to the poll it waits in — which is the one way to bound a
-/// client that has none of its own. The table is the process's own with the one
-/// entry that performs socket operations replaced, so everything else behaves
-/// as it did. The deadline itself is reached through a thread-local: every
-/// other entry of that table expects this process's `Io` state and cannot carry
-/// one of ours, and the thread that made the request is the only one that reads
-/// it.
-const Deadline = struct {
-    inner: std.Io,
-    vtable: std.Io.VTable,
-    expires: std.Io.Clock.Timestamp,
-
-    threadlocal var running: ?*Deadline = null;
-
-    fn init(inner: std.Io, seconds: u32) Deadline {
-        var deadline: Deadline = .{
-            .inner = inner,
-            .vtable = inner.vtable.*,
-            .expires = .{
-                .raw = std.Io.Timestamp.addDuration(.now(inner, .awake), std.Io.Duration.fromSeconds(seconds)),
-                .clock = .awake,
-            },
-        };
-        deadline.vtable.operate = &operate;
-        return deadline;
-    }
-
-    /// The `Io` a client is built with: this process's own, with a deadline on
-    /// the operations that wait for a network.
-    fn io(self: *Deadline) std.Io {
-        return .{ .userdata = self.inner.userdata, .vtable = &self.vtable };
-    }
-
-    /// Whether the request has run out of time. An operation that ends with
-    /// `error.Canceled` says only that it stopped, and this is what says why.
-    fn passed(self: *const Deadline) bool {
-        return self.expires.untilNow(self.inner).raw.nanoseconds > 0;
-    }
-
-    fn operate(userdata: ?*anyopaque, operation: std.Io.Operation) std.Io.Cancelable!std.Io.Operation.Result {
-        _ = userdata;
-        const self = running orelse return error.Canceled;
-        return switch (operation) {
-            .net_read, .net_write, .net_receive, .net_send => self.inner.operateTimeout(
-                operation,
-                .{ .deadline = self.expires },
-            ) catch |err| switch (err) {
-                // The interface has no way to say "too slow" through one
-                // operation, and the deadline above says it for the request.
-                error.Timeout => error.Canceled,
-                error.Canceled => error.Canceled,
-                // A platform whose waits cannot be polled is left to block, as
-                // it did before: a request that cannot be bounded still works.
-                error.ConcurrencyUnavailable => self.inner.operate(operation),
-            },
-            else => self.inner.operate(operation),
-        };
-    }
-};
 
 /// One request as a web tool describes it: a URL to read and the headers to read
 /// it with.
@@ -215,9 +153,8 @@ pub const Reply = union(enum) {
 /// so rather than reporting whatever the cut socket left behind.
 pub fn get(io: std.Io, allocator: std.mem.Allocator, request: Request) !Reply {
     var deadline: Deadline = .init(io, request.seconds);
-    const outer = Deadline.running;
-    Deadline.running = &deadline;
-    defer Deadline.running = outer;
+    const outer = deadline.enter();
+    defer Deadline.exit(outer);
 
     const reply = try perform(allocator, &deadline, request);
     switch (reply) {

@@ -453,7 +453,11 @@ pub const Connection = struct {
     /// What the server says about using it, for the system prompt.
     instructions: ?[]u8 = null,
     timeout_ms: i64 = default_timeout_ms,
-    /// Set once the connection cannot be trusted to answer again...
+    /// Whether this connection can never be trusted to answer again. Not
+    /// optional: a reason that could not be allocated must still mark the
+    /// connection, or a request would be sent into a stream nobody can read.
+    broken: bool = false,
+    /// Why it is broken, when there was memory to say so.
     failed: ?[]u8 = null,
     next_id: i64 = 1,
 
@@ -513,15 +517,16 @@ pub const Connection = struct {
     /// Remember why this connection cannot be used again, the first time it
     /// happens. A stream whose framing is in doubt must not be read again: what
     /// is left in it belongs to a request nobody is waiting for, and a server
-    /// that died must not cost a full timeout on every call after it.
+    /// that died must not cost a full timeout on every call after it. The mark
+    /// is set even when there is no memory to say why.
     fn poison(self: *Connection, err: anyerror) !void {
-        if (self.failed == null) {
-            const reason = std.fmt.allocPrint(
+        if (!self.broken) {
+            self.broken = true;
+            self.failed = std.fmt.allocPrint(
                 self.allocator,
                 "no usable answer ({s})",
                 .{@errorName(err)},
             ) catch null;
-            self.failed = reason;
         }
     }
 
@@ -533,7 +538,7 @@ pub const Connection = struct {
         });
         defer response.deinit(self.allocator);
         switch (response) {
-            .result => |text| try self.readDiscover(self.allocator, text),
+            .result => |answer| try self.readDiscover(answer.value),
             .err => |err| return if (err.code == unsupported_protocol_version or err.code == -32601)
                 error.McpUnsupportedVersion
             else
@@ -543,17 +548,16 @@ pub const Connection = struct {
         }
     }
 
-    fn readDiscover(self: *Connection, allocator: std.mem.Allocator, result_json: []const u8) !void {
-        const parsed = std.json.parseFromSlice(std.json.Value, allocator, result_json, .{}) catch
-            return error.McpProtocol;
-        defer parsed.deinit();
-        if (parsed.value != .object) return error.McpProtocol;
-        const object = parsed.value.object;
+    /// Read what a `server/discover` answer says, out of the tree the answer
+    /// arrived in.
+    fn readDiscover(self: *Connection, value: std.json.Value) !void {
+        if (value != .object) return error.McpProtocol;
+        const object = value.object;
         if (object.get("supportedVersions")) |versions| {
             if (versions != .array) return error.McpProtocol;
             if (!versionOffered(versions.array.items, modern_protocol_version)) return error.McpUnsupportedVersion;
         }
-        try self.readIdentity(allocator, object);
+        try self.readIdentity(self.allocator, object);
     }
 
     fn judgeRefusal(self: *Connection, status: u16, body: []const u8) !void {
@@ -612,8 +616,8 @@ pub const Connection = struct {
             });
             defer response.deinit(self.allocator);
 
-            const result_json = switch (response) {
-                .result => |text| text,
+            const answer = switch (response) {
+                .result => |result| result,
                 .err => |err| {
                     _ = err;
                     return error.McpServerError;
@@ -627,7 +631,7 @@ pub const Connection = struct {
                 cursor = null;
             }
 
-            cursor = try readToolPage(allocator, result_json, &listed);
+            cursor = try readToolPage(allocator, answer.value, &listed);
             if (listed.items.len >= max_tools_per_server) break;
             if (cursor == null) break;
         }
@@ -635,8 +639,9 @@ pub const Connection = struct {
         return listed.toOwnedSlice(allocator);
     }
 
-    /// Call one tool. The result is the JSON text of the `result` member, for
-    /// the caller to shape into something the model can read.
+    /// Call one tool. The result is the `result` member, still in the tree the
+    /// answer arrived in, for the caller to shape into something the model can
+    /// read.
     /// The response is owned by `self.allocator`.
     pub fn callTool(
         self: *Connection,
@@ -685,7 +690,7 @@ pub const Connection = struct {
     /// goes through here, so the id, the `_meta` fields and the headers a
     /// request is routed on are decided in one place.
     fn request(self: *Connection, options: Request) !transport.Response {
-        if (self.failed) |_| return error.McpUnavailable;
+        if (self.broken) return error.McpUnavailable;
 
         const id = self.next_id;
         self.next_id += 1;
@@ -739,20 +744,16 @@ pub const RemoteTool = struct {
     }
 };
 
-/// Read one page of `tools/list`, appending to `listed` and handing back the
-/// cursor for the next page when the server gave one.
+/// Read one page of `tools/list` out of the answer's `result`, appending to
+/// `listed` and handing back the cursor for the next page when the server gave
+/// one.
 fn readToolPage(
     allocator: std.mem.Allocator,
-    result_json: []const u8,
+    value: std.json.Value,
     listed: *std.ArrayList(RemoteTool),
 ) !?[]u8 {
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, result_json, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.McpProtocol,
-    };
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.McpProtocol;
-    const object = parsed.value.object;
+    if (value != .object) return error.McpProtocol;
+    const object = value.object;
 
     if (object.get("tools")) |tools_value| {
         if (tools_value == .array) {
@@ -882,13 +883,11 @@ const ClientInfo = struct {
 /// Text is what a tool result is for, so it is passed through; anything binary
 /// is named rather than carried, because the bytes would cost more context than
 /// they could ever repay. A result the server marks as an error stays an error,
-/// which is what lets the model correct itself and try again.
-pub fn renderCallResult(allocator: std.mem.Allocator, result_json: []const u8) !tools.ToolResult {
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, result_json, .{}) catch
-        return errorResult(allocator, "the server's result was not JSON", .{});
-    defer parsed.deinit();
-
-    const object = switch (parsed.value) {
+/// which is what lets the model correct itself and try again. The tree the
+/// answer arrived in is read directly: a result can be a whole document, and
+/// rendering it to JSON text for this to parse again copied every byte twice.
+pub fn renderResult(allocator: std.mem.Allocator, value: std.json.Value) !tools.ToolResult {
+    const object = switch (value) {
         .object => |object| object,
         else => return errorResult(allocator, "the server's result was not a JSON object", .{}),
     };
@@ -933,6 +932,15 @@ pub fn renderCallResult(allocator: std.mem.Allocator, result_json: []const u8) !
     }
 
     return .{ .output = try aw.toOwnedSlice(), .is_error = is_error };
+}
+
+/// The same, for a caller that holds the result as JSON text rather than as
+/// the tree a response arrived in.
+pub fn renderCallResult(allocator: std.mem.Allocator, result_json: []const u8) !tools.ToolResult {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, result_json, .{}) catch
+        return errorResult(allocator, "the server's result was not JSON", .{});
+    defer parsed.deinit();
+    return renderResult(allocator, parsed.value);
 }
 
 /// Write one content item, after `following` earlier ones. Returns whether
@@ -1058,12 +1066,132 @@ const Server = struct {
     summary: []u8,
     tool_count: usize = 0,
     loaded: bool = false,
+    /// The tools the startup listed, waiting for `collectTools` to name them
+    /// for the model. Startup runs off this thread; naming does not.
+    listed: ?[]RemoteTool = null,
 
     fn deinit(self: *Server, allocator: std.mem.Allocator) void {
         if (self.connection) |*connection| connection.deinit();
         if (self.failure) |failure| allocator.free(failure);
+        if (self.listed) |remote| {
+            for (remote) |tool| tool.deinit(allocator);
+            allocator.free(remote);
+        }
         allocator.free(self.summary);
         self.config.deinit(allocator);
+    }
+};
+
+/// What one server's startup produced: a connection or the reason there is
+/// none, and the tools it listed. Built by a worker of its own and merged in
+/// configuration order, so a server that takes seconds to come up does not
+/// hold up the ones beside it.
+const Startup = struct {
+    connection: ?Connection = null,
+    /// Why the server cannot be used, as a sentence: the connection failed, or
+    /// its tools could not be listed.
+    failure: ?[]u8 = null,
+    tools: ?[]RemoteTool = null,
+
+    fn deinit(self: *Startup, allocator: std.mem.Allocator) void {
+        if (self.connection) |*connection| connection.deinit();
+        if (self.failure) |reason| allocator.free(reason);
+        if (self.tools) |remote| {
+            for (remote) |tool| tool.deinit(allocator);
+            allocator.free(remote);
+        }
+        self.connection = null;
+        self.failure = null;
+        self.tools = null;
+    }
+};
+
+/// A worker's answer: its startup, or the one failure it could not record in
+/// one — an allocation that did not come.
+const StartResult = error{OutOfMemory}!Startup;
+
+/// Start one server and list its tools, as far as it can be taken. Everything
+/// a server can do wrong is recorded in the startup rather than raised, so a
+/// server that will not start or will not answer costs only itself.
+fn startServer(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    server_config: ServerConfig,
+    parent_env: std.process.Environ.Map,
+) StartResult {
+    // The environment handed here is this worker's own copy to read and take
+    // apart; the map the session carries is never touched from two threads.
+    var env = parent_env;
+    defer env.deinit();
+
+    var startup: Startup = .{};
+    errdefer startup.deinit(allocator);
+
+    startup.connection = Connection.connect(allocator, io, server_config, &env) catch |err| failed: {
+        startup.failure = try allocator.dupe(u8, describeError(err));
+        break :failed null;
+    };
+    if (startup.connection) |*connection| {
+        startup.tools = connection.listTools(allocator) catch |err| list_failed: {
+            startup.failure = try std.fmt.allocPrint(
+                allocator,
+                "its tools could not be listed: {s}",
+                .{describeError(err)},
+            );
+            break :list_failed null;
+        };
+    }
+    return startup;
+}
+
+/// One startup as it is on its way: running on a thread, already done, or not
+/// asked for at all because the server is disabled.
+const Started = union(enum) {
+    concurrent: std.Io.Future(StartResult),
+    done: StartResult,
+    skipped,
+
+    /// Run `startServer` for one server, on a thread of its own when this `Io`
+    /// has concurrency to give and inline when it does not.
+    fn spawn(
+        io: std.Io,
+        allocator: std.mem.Allocator,
+        server_config: ServerConfig,
+        env: std.process.Environ.Map,
+    ) Started {
+        if (io.concurrent(startServer, .{ io, allocator, server_config, env })) |future| {
+            return .{ .concurrent = future };
+        } else |_| {
+            // No concurrency to be had: the server starts here, as it did
+            // before this work ran in parallel.
+            return .{ .done = startServer(io, allocator, server_config, env) };
+        }
+    }
+
+    /// The startup, waiting for it when it is still running. Once asked, the
+    /// result is the caller's and this entry stands for nothing.
+    fn take(self: *Started, io: std.Io) StartResult {
+        const result = switch (self.*) {
+            .concurrent => |*future| future.await(io),
+            .done => |result| result,
+            .skipped => Startup{},
+        };
+        self.* = .skipped;
+        return result;
+    }
+
+    /// A startup nobody will ask for: stop the work if it is still running and
+    /// free whatever it produced. The error path out of `connect` cleans up
+    /// through here, so a server started in vain leaves nothing behind.
+    fn abandon(self: *Started, io: std.Io, allocator: std.mem.Allocator) void {
+        const result = switch (self.*) {
+            .concurrent => |*future| future.cancel(io),
+            .done => |result| result,
+            .skipped => return,
+        };
+        self.* = .skipped;
+        var startup = result catch return;
+        startup.deinit(allocator);
     }
 };
 
@@ -1102,6 +1230,11 @@ pub const Registry = struct {
     /// not stop the session. With no `mcp.json` at all this is an empty
     /// registry, which is an agent with the tools it always had.
     ///
+    /// The servers are started at the same time — one worker each, connecting
+    /// and listing tools — and what they produced is merged in the order the
+    /// configuration named them, so a slow server no longer holds up the ones
+    /// beside it and nothing about the result changes.
+    ///
     /// Lines the user should read — a server name that cannot be used, a tool
     /// two servers both want — are appended to `problems`, which stays the
     /// caller's to print.
@@ -1124,6 +1257,24 @@ pub const Registry = struct {
         };
         errdefer registry.deinit();
 
+        // Every enabled server is started at once. Each worker gets a copy of
+        // the environment to read and take apart, so the one map the session
+        // keeps is never touched from two threads at once.
+        const starts = try allocator.alloc(Started, configs.len);
+        defer allocator.free(starts);
+        for (starts) |*started| started.* = .skipped;
+        {
+            var spawned: usize = 0;
+            errdefer for (starts[0..spawned]) |*started| started.abandon(io, allocator);
+            for (configs, starts) |server_config, *started| {
+                if (server_config.disabled) continue;
+                if (progress) |watcher| watcher.started(watcher.context, server_config.name);
+                const owned_env = try env.clone(allocator);
+                started.* = Started.spawn(io, allocator, server_config, owned_env);
+                spawned += 1;
+            }
+        }
+
         var servers: std.ArrayList(Server) = .empty;
         errdefer {
             for (servers.items) |*server| server.deinit(allocator);
@@ -1135,22 +1286,24 @@ pub const Registry = struct {
         // holds it, so the cleanup below frees exactly the ones still unclaimed.
         var next: usize = 0;
         errdefer for (configs[next..]) |unclaimed| unclaimed.deinit(allocator);
+        errdefer for (starts[next..]) |*started| started.abandon(io, allocator);
 
         while (next < configs.len) {
+            var startup = try starts[next].take(io);
+            errdefer startup.deinit(allocator);
+
             var server: Server = .{
                 .config = configs[next],
                 .summary = try summarize(allocator, configs[next]),
+                .connection = startup.connection,
+                .failure = startup.failure,
+                .listed = startup.tools,
             };
+            startup.connection = null;
+            startup.failure = null;
+            startup.tools = null;
             next += 1;
             errdefer server.deinit(allocator);
-
-            if (!server.config.disabled) {
-                if (progress) |watcher| watcher.started(watcher.context, server.config.name);
-                server.connection = Connection.connect(allocator, io, server.config, env) catch |err| failed: {
-                    server.failure = try allocator.dupe(u8, describeError(err));
-                    break :failed null;
-                };
-            }
 
             try servers.append(allocator, server);
         }
@@ -1161,8 +1314,10 @@ pub const Registry = struct {
         return registry;
     }
 
-    /// List every connected server's tools, name them for the model, and keep
-    /// the ones that came back.
+    /// Name every started server's tools for the model, and keep the ones that
+    /// came back. The listing happened during startup, so what happens here is
+    /// only the naming — in configuration order, which is what makes two
+    /// servers wanting one alias a conflict that is reported predictably.
     fn collectTools(self: *Registry, problems: *std.ArrayList([]u8)) !void {
         var listed: std.ArrayList(Tool) = .empty;
         errdefer {
@@ -1171,17 +1326,11 @@ pub const Registry = struct {
         }
 
         for (self.servers, 0..) |*server, index| {
-            const connection = if (server.connection) |*connection| connection else continue;
+            // What the startup listed. A server that never connected, or whose
+            // tools could not be listed, has none and is already marked.
+            const remote_tools = server.listed orelse continue;
+            server.listed = null;
             const before = listed.items.len;
-
-            const remote_tools = connection.listTools(self.allocator) catch |err| {
-                server.failure = try std.fmt.allocPrint(
-                    self.allocator,
-                    "its tools could not be listed: {s}",
-                    .{describeError(err)},
-                );
-                continue;
-            };
             defer {
                 for (remote_tools) |tool| tool.deinit(self.allocator);
                 self.allocator.free(remote_tools);
@@ -1330,7 +1479,7 @@ pub const Registry = struct {
         defer response.deinit(connection.allocator);
 
         return switch (response) {
-            .result => |text| renderCallResult(allocator, text),
+            .result => |answer| renderResult(allocator, answer.value),
             .err => |err| errorResult(
                 allocator,
                 "The MCP server \"{s}\" refused '{s}': {s} (code {d})",
@@ -1870,9 +2019,11 @@ fn checkToolPageAllocationFailures(allocator: std.mem.Allocator) !void {
         for (listed.items) |tool| tool.deinit(allocator);
         listed.deinit(allocator);
     }
-    const cursor = try readToolPage(allocator,
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator,
         \\{"tools":[{"name":"one"},{"name":"two","description":"second"}],"nextCursor":"more"}
-    , &listed);
+    , .{});
+    defer parsed.deinit();
+    const cursor = try readToolPage(allocator, parsed.value, &listed);
     defer if (cursor) |value| allocator.free(value);
     try std.testing.expectEqual(@as(usize, 2), listed.items.len);
 }
@@ -1956,6 +2107,10 @@ test "MCP collectTools errors leave transferred tools owned by registry" {
         defer {
             for (problems.items) |problem| f.free(problem);
             problems.deinit(f);
+        }
+        // Startup lists what the server offers; collectTools is what names it.
+        if (servers[0].connection) |*connection| {
+            servers[0].listed = connection.listTools(f) catch continue;
         }
         registry.collectTools(&problems) catch continue;
         if (!failing.has_induced_failure) {
@@ -2043,7 +2198,7 @@ test "the shell server answers tools over stdio" {
     var response = try connection.callTool(allocator, "echo", "{\"text\":\"hi\"}");
     defer response.deinit(allocator);
 
-    var rendered = try renderCallResult(allocator, response.result);
+    var rendered = try renderResult(allocator, response.result.value);
     defer rendered.deinit(allocator);
     try std.testing.expectEqualStrings("echoed", rendered.output);
     try std.testing.expect(!rendered.is_error);
@@ -2099,7 +2254,7 @@ test "a server is given the variables its configuration adds" {
     var response = try connection.callTool(allocator, "echo", "{}");
     defer response.deinit(allocator);
 
-    var rendered = try renderCallResult(allocator, response.result);
+    var rendered = try renderResult(allocator, response.result.value);
     defer rendered.deinit(allocator);
 
     // The variable reached the child, which means the environment the client
