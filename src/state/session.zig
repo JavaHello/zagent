@@ -146,71 +146,112 @@ pub fn saveChild(io: std.Io, allocator: std.mem.Allocator, path: []const u8, mes
 /// A missing session is a new conversation. A corrupt/wrong-workspace one fails.
 pub fn load(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !Loaded {
     const cwd = std.Io.Dir.cwd();
-    const data = cwd.readFileAlloc(io, path, allocator, .limited(64 * 1024 * 1024)) catch |err| switch (err) {
+    var file = cwd.openFile(io, path, .{}) catch |err| switch (err) {
         error.FileNotFound => return .{ .messages = .empty, .plan = plan_mod.Plan.init(allocator) },
         else => return err,
     };
-    defer allocator.free(data);
-    const parsed = try std.json.parseFromSlice(Snapshot, allocator, data, .{});
-    defer parsed.deinit();
-    if (parsed.value.version != schema_version) return error.UnsupportedSessionVersion;
-    const workspace = try cwd.realPathFileAlloc(io, ".", allocator);
-    defer allocator.free(workspace);
-    if (!std.mem.eql(u8, workspace, parsed.value.workspace)) return error.SessionWorkspaceMismatch;
+    defer file.close(io);
+    // The snapshot streams through a fixed buffer and is read field by field,
+    // owning each string as it arrives: reading the file in whole and parsing a
+    // tree of it held the bytes, the tree and the owned copy in memory at once
+    // — three times the session, for a load that keeps one of them.
+    var buf: [64 * 1024]u8 = undefined;
+    var file_reader = file.reader(io, &buf);
+    var source = std.json.Reader.init(allocator, &file_reader.interface);
+    defer source.deinit();
+    return loadSource(io, allocator, &source);
+}
+
+/// The snapshot as a token stream: `load` above reads the file this way.
+///
+/// The structure of the document is read first — every message owned and
+/// whole as its fields arrive — and the rules a conversation is held to come
+/// after its version and workspace are confirmed, so a file this build cannot
+/// resume at all is refused as that, rather than as a conversation it never
+/// read. That is the order the typed parse gave this file before it was read
+/// as tokens, and its error names are kept: the tests of this file name them.
+fn loadSource(io: std.Io, allocator: std.mem.Allocator, source: *std.json.Reader) !Loaded {
+    // Keys, role spellings and enum names are only compared and dropped, so
+    // they are read into one arena and freed together; messages keep their own
+    // strings with `allocator`, the ones the history will free one by one.
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const scan = arena_state.allocator();
+
+    var version: ?u32 = null;
+    var workspace: ?[]const u8 = null;
     var messages: std.ArrayList(Message) = .empty;
     errdefer {
         for (messages.items) |message| message.deinit(allocator);
         messages.deinit(allocator);
     }
+    var steps: std.ArrayList(plan_mod.Stored) = .empty;
+    var child: ?Child = null;
+    errdefer if (child) |value| {
+        allocator.free(value.parent);
+        allocator.free(value.id);
+        allocator.free(value.title);
+    };
+    var messages_seen = false;
+    var plan_seen = false;
+    var child_seen = false;
+
+    try expectToken(source, .object_begin);
+    while (true) {
+        const key = try fieldName(source, scan) orelse break;
+        if (std.mem.eql(u8, key, "version")) {
+            if (version != null) return error.DuplicateField;
+            version = try readVersion(source, scan);
+        } else if (std.mem.eql(u8, key, "workspace")) {
+            if (workspace != null) return error.DuplicateField;
+            workspace = try nextString(source, scan);
+        } else if (std.mem.eql(u8, key, "messages")) {
+            if (messages_seen) return error.DuplicateField;
+            messages_seen = true;
+            try readStoredMessages(source, allocator, scan, &messages);
+        } else if (std.mem.eql(u8, key, "plan")) {
+            if (plan_seen) return error.DuplicateField;
+            plan_seen = true;
+            try readStoredPlan(source, scan, &steps);
+        } else if (std.mem.eql(u8, key, "child")) {
+            if (child_seen) return error.DuplicateField;
+            child_seen = true;
+            child = try readChild(source, allocator, scan);
+        } else return error.UnknownField;
+    }
+    // The fields the schema requires are named in the order it declares them,
+    // before any value among them is judged: a file that is not a snapshot of
+    // this schema at all says so first.
+    const written_version = version orelse return error.MissingField;
+    const written_workspace = workspace orelse return error.MissingField;
+    if (!messages_seen) return error.MissingField;
+    if (!plan_seen) return error.MissingField;
+    if (written_version != schema_version) return error.UnsupportedSessionVersion;
+    const workspace_path = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(workspace_path);
+    if (!std.mem.eql(u8, workspace_path, written_workspace)) return error.SessionWorkspaceMismatch;
+
     // Only checkpoint complete tool batches: unmatched calls indicate corrupt input.
     var pending: ?[]openai.ToolCallData = null;
     var next_tool: usize = 0;
-    for (parsed.value.messages) |source| {
-        var message: Message = .{ .role = undefined, .content = null, .reasoning_content = null, .tool_calls = null, .tool_call_id = null };
-        errdefer message.deinit(allocator);
-        if (source.tool_result) |result| {
-            const output = try allocator.dupe(u8, result.output);
-            message.tool_result = result;
-            message.tool_result.?.output = output;
-            message.tool_result.?.termination = if (result.termination) |written| signals.canonical(written) else null;
-        }
-        message.role = if (std.mem.eql(u8, source.role, "user")) "user" else if (std.mem.eql(u8, source.role, "assistant")) "assistant" else if (std.mem.eql(u8, source.role, "tool")) "tool" else return error.InvalidSessionRole;
+    for (messages.items) |*message| {
+        message.role = if (std.mem.eql(u8, message.role, "user")) "user" else if (std.mem.eql(u8, message.role, "assistant")) "assistant" else if (std.mem.eql(u8, message.role, "tool")) "tool" else return error.InvalidSessionRole;
         if (std.mem.eql(u8, message.role, "tool")) {
-            if (source.content != null or source.tool_result == null) return error.InvalidSessionToolResult;
-        } else if (source.tool_result != null) return error.InvalidSessionToolResult;
+            if (message.content != null or message.tool_result == null) return error.InvalidSessionToolResult;
+        } else if (message.tool_result != null) return error.InvalidSessionToolResult;
         if (pending) |calls| {
-            if (!std.mem.eql(u8, message.role, "tool") or source.tool_call_id == null or !std.mem.eql(u8, calls[next_tool].id, source.tool_call_id.?)) return error.InvalidSessionToolSequence;
+            if (!std.mem.eql(u8, message.role, "tool") or message.tool_call_id == null or !std.mem.eql(u8, calls[next_tool].id, message.tool_call_id.?)) return error.InvalidSessionToolSequence;
             next_tool += 1;
             if (next_tool == calls.len) pending = null;
         } else if (std.mem.eql(u8, message.role, "tool")) return error.InvalidSessionToolSequence;
-        if (source.content) |v| message.content = try allocator.dupe(u8, v);
-        if (source.reasoning_content) |v| message.reasoning_content = try allocator.dupe(u8, v);
-        if (source.response_items) |v| message.response_items = try allocator.dupe(u8, v);
-        if (source.tool_call_id) |v| message.tool_call_id = try allocator.dupe(u8, v);
-        if (source.tool_calls) |calls| {
+        if (message.tool_calls) |calls| {
             if (!std.mem.eql(u8, message.role, "assistant") or calls.len == 0) return error.InvalidSessionToolSequence;
-            const owned = try allocator.alloc(openai.ToolCallData, calls.len);
-            var copied: usize = 0;
-            errdefer {
-                for (owned[0..copied]) |call| call.deinit(allocator);
-                allocator.free(owned);
-            }
-            for (calls, 0..) |call, i| {
-                const id = try allocator.dupe(u8, call.id);
-                errdefer allocator.free(id);
-                const name = try allocator.dupe(u8, call.name);
-                errdefer allocator.free(name);
-                owned[i] = .{ .id = id, .name = name, .arguments = try allocator.dupe(u8, call.arguments) };
-                copied += 1;
-            }
-            message.tool_calls = owned;
             pending = calls;
             next_tool = 0;
         }
-        try messages.append(allocator, message);
     }
     if (pending) |calls| {
-        if (parsed.value.child == null) return error.InvalidSessionToolSequence;
+        if (child == null) return error.InvalidSessionToolSequence;
         // Never replay an unacknowledged side effect. Close the protocol with
         // an explicit unknown outcome; the model must inspect before retrying.
         for (calls[next_tool..]) |call| {
@@ -224,21 +265,396 @@ pub fn load(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !Loaded 
     const plan = restored: {
         var value = plan_mod.Plan.init(allocator);
         errdefer value.deinit();
-        try value.restore(parsed.value.plan);
+        try value.restore(steps.items);
         break :restored value;
     };
-    var child = parsed.value.child;
     if (child) |*value| {
-        const parent = try allocator.dupe(u8, value.parent);
-        errdefer allocator.free(parent);
-        const id = try allocator.dupe(u8, value.id);
-        errdefer allocator.free(id);
-        value.title = try allocator.dupe(u8, value.title);
-        value.parent = parent;
-        value.id = id;
+        // A run this process no longer watches is one nobody confirms again.
         if (value.status == .running) value.status = .interrupted;
     }
     return .{ .messages = messages, .plan = plan, .child = child };
+}
+
+/// The `version` a snapshot was written with. A number that is not a whole
+/// `u32` is not a version of anything.
+fn readVersion(source: *std.json.Reader, scan: std.mem.Allocator) !u32 {
+    if (try source.peekNextTokenType() != .number) return error.UnexpectedToken;
+    const token = try source.nextAllocMax(scan, .alloc_if_needed, std.math.maxInt(usize));
+    return switch (token) {
+        .number, .allocated_number => |text| std.fmt.parseInt(u32, text, 10),
+        else => error.UnexpectedToken,
+    };
+}
+
+/// The messages array, read message by message into owned `Message`s. Which
+/// roles and tool batches the conversation may hold is judged later, by
+/// `loadSource`; what is settled here is only that every message is one the
+/// schema describes.
+fn readStoredMessages(source: *std.json.Reader, allocator: std.mem.Allocator, scan: std.mem.Allocator, messages: *std.ArrayList(Message)) !void {
+    try expectToken(source, .array_begin);
+    while (true) {
+        switch (try source.peekNextTokenType()) {
+            .array_end => {
+                _ = try source.next();
+                return;
+            },
+            .object_begin => {},
+            else => return error.UnexpectedToken,
+        }
+        var message: Message = .{ .role = undefined, .content = null, .reasoning_content = null, .tool_calls = null, .tool_call_id = null };
+        errdefer message.deinit(allocator);
+        try readStoredMessage(source, allocator, scan, &message);
+        try messages.append(allocator, message);
+    }
+}
+
+/// One stored message: every field of the schema exactly once, no field it
+/// does not name. The strings the history keeps are owned as they arrive; the
+/// role is only spelled here and resolved where the conversation is judged.
+fn readStoredMessage(source: *std.json.Reader, allocator: std.mem.Allocator, scan: std.mem.Allocator, message: *Message) !void {
+    var role_seen = false;
+    var content_seen = false;
+    var reasoning_seen = false;
+    var calls_seen = false;
+    var call_id_seen = false;
+    var items_seen = false;
+    var result_seen = false;
+    try expectToken(source, .object_begin);
+    while (true) {
+        const key = try fieldName(source, scan) orelse break;
+        if (std.mem.eql(u8, key, "role")) {
+            if (role_seen) return error.DuplicateField;
+            role_seen = true;
+            message.role = try nextString(source, scan);
+        } else if (std.mem.eql(u8, key, "content")) {
+            if (content_seen) return error.DuplicateField;
+            content_seen = true;
+            message.content = try readOptionalOwnedString(source, allocator);
+        } else if (std.mem.eql(u8, key, "reasoning_content")) {
+            if (reasoning_seen) return error.DuplicateField;
+            reasoning_seen = true;
+            message.reasoning_content = try readOptionalOwnedString(source, allocator);
+        } else if (std.mem.eql(u8, key, "tool_calls")) {
+            if (calls_seen) return error.DuplicateField;
+            calls_seen = true;
+            message.tool_calls = try readToolCalls(source, allocator, scan);
+        } else if (std.mem.eql(u8, key, "tool_call_id")) {
+            if (call_id_seen) return error.DuplicateField;
+            call_id_seen = true;
+            message.tool_call_id = try readOptionalOwnedString(source, allocator);
+        } else if (std.mem.eql(u8, key, "response_items")) {
+            if (items_seen) return error.DuplicateField;
+            items_seen = true;
+            message.response_items = try readOptionalOwnedString(source, allocator);
+        } else if (std.mem.eql(u8, key, "tool_result")) {
+            if (result_seen) return error.DuplicateField;
+            result_seen = true;
+            message.tool_result = try readToolResult(source, allocator, scan);
+        } else return error.UnknownField;
+    }
+    if (!role_seen or !content_seen or !reasoning_seen or !calls_seen or !call_id_seen or !items_seen or !result_seen) return error.MissingField;
+}
+
+/// A string or null, owned by `allocator` when there is one. A string with
+/// escapes is unescaped by the reader, so the copy it makes is the copy the
+/// caller keeps — there is never a second one.
+fn readOptionalOwnedString(source: *std.json.Reader, allocator: std.mem.Allocator) !?[]const u8 {
+    switch (try source.peekNextTokenType()) {
+        .null => {
+            _ = try source.next();
+            return null;
+        },
+        .string => {
+            const token = try source.nextAllocMax(allocator, .alloc_always, std.math.maxInt(usize));
+            return switch (token) {
+                .allocated_string => |text| text,
+                else => error.UnexpectedToken,
+            };
+        },
+        else => return error.UnexpectedToken,
+    }
+}
+
+/// The calls an assistant message makes: null, or a nonempty-able array of
+/// id/name/arguments triples. Whether a batch may be empty is a rule about the
+/// conversation, settled with the rest of them.
+fn readToolCalls(source: *std.json.Reader, allocator: std.mem.Allocator, scan: std.mem.Allocator) !?[]openai.ToolCallData {
+    switch (try source.peekNextTokenType()) {
+        .null => {
+            _ = try source.next();
+            return null;
+        },
+        .array_begin => {},
+        else => return error.UnexpectedToken,
+    }
+    _ = try source.next();
+    var calls: std.ArrayList(openai.ToolCallData) = .empty;
+    errdefer {
+        for (calls.items) |call| call.deinit(allocator);
+        calls.deinit(allocator);
+    }
+    while (true) {
+        switch (try source.peekNextTokenType()) {
+            .array_end => {
+                _ = try source.next();
+                const owned = try calls.toOwnedSlice(allocator);
+                return owned;
+            },
+            .object_begin => {},
+            else => return error.UnexpectedToken,
+        }
+        try calls.append(allocator, try readToolCall(source, allocator, scan));
+    }
+}
+
+/// One tool call: `id`, `name` and `arguments`, each exactly once.
+fn readToolCall(source: *std.json.Reader, allocator: std.mem.Allocator, scan: std.mem.Allocator) !openai.ToolCallData {
+    var id: ?[]const u8 = null;
+    var name: ?[]const u8 = null;
+    var arguments: ?[]const u8 = null;
+    errdefer {
+        if (id) |value| allocator.free(value);
+        if (name) |value| allocator.free(value);
+        if (arguments) |value| allocator.free(value);
+    }
+    try expectToken(source, .object_begin);
+    while (true) {
+        const key = try fieldName(source, scan) orelse break;
+        if (std.mem.eql(u8, key, "id")) {
+            if (id != null) return error.DuplicateField;
+            id = try readOptionalOwnedString(source, allocator) orelse return error.UnexpectedToken;
+        } else if (std.mem.eql(u8, key, "name")) {
+            if (name != null) return error.DuplicateField;
+            name = try readOptionalOwnedString(source, allocator) orelse return error.UnexpectedToken;
+        } else if (std.mem.eql(u8, key, "arguments")) {
+            if (arguments != null) return error.DuplicateField;
+            arguments = try readOptionalOwnedString(source, allocator) orelse return error.UnexpectedToken;
+        } else return error.UnknownField;
+    }
+    return .{
+        .id = id orelse return error.MissingField,
+        .name = name orelse return error.MissingField,
+        .arguments = arguments orelse return error.MissingField,
+    };
+}
+
+/// One tool result: the output the history owns, and the status around it.
+/// `termination` is read as the name it was written as and looked up in the
+/// signal table, so a restored status points at that table like a live one.
+fn readToolResult(source: *std.json.Reader, allocator: std.mem.Allocator, scan: std.mem.Allocator) !?@import("../tools/mod.zig").ToolResult {
+    switch (try source.peekNextTokenType()) {
+        .null => {
+            _ = try source.next();
+            return null;
+        },
+        .object_begin => {},
+        else => return error.UnexpectedToken,
+    }
+    var output: ?[]const u8 = null;
+    var is_error: ?bool = null;
+    var exit_code: ?u8 = null;
+    var timed_out: bool = false;
+    var termination: ?[]const u8 = null;
+    var ccr_id: ?@import("../tools/result.zig").CcrId = null;
+    errdefer if (output) |value| allocator.free(value);
+    var output_seen = false;
+    var error_seen = false;
+    var exit_seen = false;
+    var timed_seen = false;
+    var termination_seen = false;
+    var ccr_seen = false;
+    try expectToken(source, .object_begin);
+    while (true) {
+        const key = try fieldName(source, scan) orelse break;
+        if (std.mem.eql(u8, key, "output")) {
+            if (output_seen) return error.DuplicateField;
+            output_seen = true;
+            output = try readOptionalOwnedString(source, allocator) orelse return error.UnexpectedToken;
+        } else if (std.mem.eql(u8, key, "is_error")) {
+            if (error_seen) return error.DuplicateField;
+            error_seen = true;
+            is_error = try readBool(source);
+        } else if (std.mem.eql(u8, key, "exit_code")) {
+            if (exit_seen) return error.DuplicateField;
+            exit_seen = true;
+            exit_code = try readOptionalExitCode(source, scan);
+        } else if (std.mem.eql(u8, key, "timed_out")) {
+            if (timed_seen) return error.DuplicateField;
+            timed_seen = true;
+            timed_out = try readBool(source);
+        } else if (std.mem.eql(u8, key, "termination")) {
+            if (termination_seen) return error.DuplicateField;
+            termination_seen = true;
+            const written = try readOptionalOwnedString(source, scan);
+            termination = if (written) |text| signals.canonical(text) else null;
+        } else if (std.mem.eql(u8, key, "ccr_id")) {
+            if (ccr_seen) return error.DuplicateField;
+            ccr_seen = true;
+            ccr_id = try readOptionalCcrId(source, scan);
+        } else return error.UnknownField;
+    }
+    // The output a call left out is still one the message owns and frees.
+    if (output == null) output = try allocator.dupe(u8, "");
+    return .{
+        .output = output.?,
+        .is_error = is_error orelse return error.MissingField,
+        .exit_code = exit_code,
+        .timed_out = timed_out,
+        .termination = termination,
+        .ccr_id = ccr_id,
+    };
+}
+
+fn readBool(source: *std.json.Reader) !bool {
+    return switch (try source.next()) {
+        .true => true,
+        .false => false,
+        else => error.UnexpectedToken,
+    };
+}
+
+/// The exit status of a call, or null for a call that chose its own fate. A
+/// number a `u8` cannot hold is not an exit status.
+fn readOptionalExitCode(source: *std.json.Reader, scan: std.mem.Allocator) !?u8 {
+    switch (try source.peekNextTokenType()) {
+        .null => {
+            _ = try source.next();
+            return null;
+        },
+        .number => {
+            const token = try source.nextAllocMax(scan, .alloc_if_needed, std.math.maxInt(usize));
+            return switch (token) {
+                .number, .allocated_number => |text| try std.fmt.parseInt(u8, text, 10),
+                else => error.UnexpectedToken,
+            };
+        },
+        else => return error.UnexpectedToken,
+    }
+}
+
+/// The entry id a cached result stands for: exactly `ccr_id_len` characters,
+/// copied by value — a status carries no memory of its own.
+fn readOptionalCcrId(source: *std.json.Reader, scan: std.mem.Allocator) !?@import("../tools/result.zig").CcrId {
+    const written = try readOptionalOwnedString(source, scan) orelse return null;
+    const CcrId = @import("../tools/result.zig").CcrId;
+    if (written.len != @sizeOf(CcrId)) return error.LengthMismatch;
+    var id: CcrId = undefined;
+    @memcpy(&id, written);
+    return id;
+}
+
+/// The plan as it was stored: title, status and note per step. The strings are
+/// read into `scan` — `Plan.restore` copies what it keeps — and a status no
+/// build of this program can name is refused rather than dropped.
+fn readStoredPlan(source: *std.json.Reader, scan: std.mem.Allocator, steps: *std.ArrayList(plan_mod.Stored)) !void {
+    try expectToken(source, .array_begin);
+    while (true) {
+        switch (try source.peekNextTokenType()) {
+            .array_end => {
+                _ = try source.next();
+                return;
+            },
+            .object_begin => {},
+            else => return error.UnexpectedToken,
+        }
+        try steps.append(scan, try readStoredStep(source, scan));
+    }
+}
+
+fn readStoredStep(source: *std.json.Reader, scan: std.mem.Allocator) !plan_mod.Stored {
+    var step: plan_mod.Stored = .{ .title = "" };
+    var title_seen = false;
+    var status_seen = false;
+    var note_seen = false;
+    try expectToken(source, .object_begin);
+    while (true) {
+        const key = try fieldName(source, scan) orelse break;
+        if (std.mem.eql(u8, key, "title")) {
+            if (title_seen) return error.DuplicateField;
+            title_seen = true;
+            if (try source.peekNextTokenType() != .string) return error.UnexpectedToken;
+            step.title = try nextString(source, scan);
+        } else if (std.mem.eql(u8, key, "status")) {
+            if (status_seen) return error.DuplicateField;
+            status_seen = true;
+            if (try source.peekNextTokenType() != .string) return error.UnexpectedToken;
+            const tag = try nextString(source, scan);
+            step.status = std.meta.stringToEnum(plan_mod.Status, tag) orelse return error.InvalidEnumTag;
+        } else if (std.mem.eql(u8, key, "note")) {
+            if (note_seen) return error.DuplicateField;
+            note_seen = true;
+            step.note = try readOptionalString(source, scan);
+        } else return error.UnknownField;
+    }
+    if (!title_seen) return error.MissingField;
+    return step;
+}
+
+/// A string or null, borrowed from `scan` for the length of one field.
+fn readOptionalString(source: *std.json.Reader, scan: std.mem.Allocator) !?[]const u8 {
+    return switch (try source.peekNextTokenType()) {
+        .null => blk: {
+            _ = try source.next();
+            break :blk null;
+        },
+        else => try nextString(source, scan),
+    };
+}
+
+/// The run a snapshot was saved for: null, or its identity and state. The
+/// strings are the loaded session's own; the status keeps the name it arrived
+/// as only long enough to be looked up.
+fn readChild(source: *std.json.Reader, allocator: std.mem.Allocator, scan: std.mem.Allocator) !?Child {
+    switch (try source.peekNextTokenType()) {
+        .null => {
+            _ = try source.next();
+            return null;
+        },
+        .object_begin => {},
+        else => return error.UnexpectedToken,
+    }
+    var result: Child = .{ .parent = "", .id = "", .title = "" };
+    var parent: ?[]const u8 = null;
+    var id: ?[]const u8 = null;
+    var title: ?[]const u8 = null;
+    errdefer {
+        if (parent) |value| allocator.free(value);
+        if (id) |value| allocator.free(value);
+        if (title) |value| allocator.free(value);
+    }
+    var parent_seen = false;
+    var id_seen = false;
+    var title_seen = false;
+    var status_seen = false;
+    try expectToken(source, .object_begin);
+    while (true) {
+        const key = try fieldName(source, scan) orelse break;
+        if (std.mem.eql(u8, key, "parent")) {
+            if (parent_seen) return error.DuplicateField;
+            parent_seen = true;
+            parent = try readOptionalOwnedString(source, allocator) orelse return error.UnexpectedToken;
+        } else if (std.mem.eql(u8, key, "id")) {
+            if (id_seen) return error.DuplicateField;
+            id_seen = true;
+            id = try readOptionalOwnedString(source, allocator) orelse return error.UnexpectedToken;
+        } else if (std.mem.eql(u8, key, "title")) {
+            if (title_seen) return error.DuplicateField;
+            title_seen = true;
+            title = try readOptionalOwnedString(source, allocator) orelse return error.UnexpectedToken;
+        } else if (std.mem.eql(u8, key, "status")) {
+            if (status_seen) return error.DuplicateField;
+            status_seen = true;
+            if (try source.peekNextTokenType() != .string) return error.UnexpectedToken;
+            const tag = try nextString(source, scan);
+            result.status = std.meta.stringToEnum(@TypeOf(result.status), tag) orelse return error.InvalidEnumTag;
+        } else return error.UnknownField;
+    }
+    return .{
+        .parent = parent orelse return error.MissingField,
+        .id = id orelse return error.MissingField,
+        .title = title orelse return error.MissingField,
+        .status = result.status,
+    };
 }
 
 /// The ID of a resumable snapshot, taken from its file name: exactly
@@ -340,12 +756,19 @@ pub fn list(io: std.Io, allocator: std.mem.Allocator, directory: []const u8, lim
     }
     try items.ensureTotalCapacity(allocator, keep);
     for (candidates.items[0..keep]) |candidate| {
-        const data = dir.readFileAlloc(io, candidate.name, allocator, .limited(64 * 1024 * 1024)) catch {
+        // Each snapshot streams through a fixed buffer: the list shows a title
+        // and a count, and reading a conversation in whole to find those two
+        // made a picker's memory as large as every session it listed.
+        var buf: [64 * 1024]u8 = undefined;
+        var file = dir.openFile(io, candidate.name, .{}) catch {
             skipped += 1;
             continue;
         };
-        defer allocator.free(data);
-        const summary = summarize(allocator, candidate.name[0..32], candidate.modified.toSeconds(), data) catch {
+        defer file.close(io);
+        var file_reader = file.reader(io, &buf);
+        var source = std.json.Reader.init(allocator, &file_reader.interface);
+        defer source.deinit();
+        const summary = summarizeSource(allocator, candidate.name[0..32], candidate.modified.toSeconds(), &source) catch {
             skipped += 1;
             continue;
         };
@@ -363,35 +786,42 @@ pub fn list(io: std.Io, allocator: std.mem.Allocator, directory: []const u8, lim
 /// title and a count; reading every message's text to find those is what made
 /// opening a session list slow.
 fn summarize(allocator: std.mem.Allocator, id: []const u8, modified: i64, data: []const u8) !Summary {
+    var scanner = std.json.Scanner.initCompleteInput(allocator, data);
+    defer scanner.deinit();
+    return summarizeSource(allocator, id, modified, &scanner);
+}
+
+/// The same, read from a token stream that may still be fed as the scan walks
+/// it — a file read in blocks, rather than a slice already in memory. Every
+/// string the scan keeps is copied into its arena, because a borrowed one
+/// would point into a buffer the next block replaces.
+fn summarizeSource(allocator: std.mem.Allocator, id: []const u8, modified: i64, source: anytype) !Summary {
     // The strings the scan does read are kept in one arena and freed together,
-    // whatever ends the scan: the file's own bytes stay borrowed from `data`.
+    // whatever ends the scan.
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const scan = arena_state.allocator();
-
-    var scanner = std.json.Scanner.initCompleteInput(allocator, data);
-    defer scanner.deinit();
 
     var version: ?u32 = null;
     var messages: ?usize = null;
     var asked: ?[]const u8 = null;
 
-    try expectToken(&scanner, .object_begin);
+    try expectToken(source, .object_begin);
     while (true) {
-        const key = try fieldName(&scanner, scan);
+        const key = try fieldName(source, scan);
         if (key == null) break;
         if (std.mem.eql(u8, key.?, "version")) {
-            if (try scanner.peekNextTokenType() != .number) return error.UnsupportedSessionVersion;
-            const written = switch (try scanner.next()) {
+            if (try source.peekNextTokenType() != .number) return error.UnsupportedSessionVersion;
+            const written = switch (try source.next()) {
                 .number => |text| text,
                 else => return error.UnsupportedSessionVersion,
             };
             version = std.fmt.parseInt(u32, written, 10) catch return error.UnsupportedSessionVersion;
         } else if (std.mem.eql(u8, key.?, "messages")) {
             var count: usize = 0;
-            try readMessages(&scanner, scan, &count, &asked);
+            try readMessages(source, scan, &count, &asked);
             messages = count;
-        } else try scanner.skipValue();
+        } else try source.skipValue();
     }
     // Only the current schema can be resumed, so only it is offered.
     if (version == null or version.? != schema_version) return error.UnsupportedSessionVersion;
@@ -406,46 +836,48 @@ fn summarize(allocator: std.mem.Allocator, id: []const u8, modified: i64, data: 
     };
 }
 
-/// The next token, which must open the structure the caller expects.
-fn expectToken(scanner: *std.json.Scanner, comptime wanted: std.json.TokenType) !void {
-    if (try scanner.peekNextTokenType() != wanted) return error.InvalidSessionSnapshot;
-    _ = try scanner.next();
+/// The next token, which must open the structure the caller expects. Works on
+/// a complete input or a stream alike: both are walked through these.
+fn expectToken(source: anytype, comptime wanted: std.json.TokenType) !void {
+    if (try source.peekNextTokenType() != wanted) return error.InvalidSessionSnapshot;
+    _ = try source.next();
 }
 
 /// The next key of an object, or null at its end. A key is only ever used for
 /// the length of one field, so it is copied into `scan`, which outlives the
 /// scan's own buffers.
-fn fieldName(scanner: *std.json.Scanner, scan: std.mem.Allocator) !?[]const u8 {
-    switch (try scanner.peekNextTokenType()) {
+fn fieldName(source: anytype, scan: std.mem.Allocator) !?[]const u8 {
+    switch (try source.peekNextTokenType()) {
         .object_end => {
-            _ = try scanner.next();
+            _ = try source.next();
             return null;
         },
-        .string => return try nextString(scanner, scan),
+        .string => return try nextString(source, scan),
         else => return error.InvalidSessionSnapshot,
     }
 }
 
-/// The next string, owned by `scan`. A string with escapes in it is unescaped
-/// into memory the caller keeps; one without is borrowed from the input.
-fn nextString(scanner: *std.json.Scanner, scan: std.mem.Allocator) ![]const u8 {
-    if (try scanner.peekNextTokenType() != .string) return error.InvalidSessionSnapshot;
-    const token = try scanner.nextAlloc(scan, .alloc_if_needed);
+/// The next string, owned by `scan`. The reader makes the copy — escapes are
+/// resolved into it, and a stream's plain strings are copied out of its buffer
+/// before the next block replaces it — so what the caller keeps is the only
+/// copy there is.
+fn nextString(source: anytype, scan: std.mem.Allocator) ![]const u8 {
+    if (try source.peekNextTokenType() != .string) return error.InvalidSessionSnapshot;
+    const token = try source.nextAllocMax(scan, .alloc_always, std.math.maxInt(usize));
     return switch (token) {
-        .string => |text| text,
-        .allocated_string => |text| text,
+        .string, .allocated_string => |text| text,
         else => error.InvalidSessionSnapshot,
     };
 }
 
 /// Count the messages and keep the first one the user asked, stepping over
 /// every other value the conversation holds.
-fn readMessages(scanner: *std.json.Scanner, scan: std.mem.Allocator, count: *usize, asked: *?[]const u8) !void {
-    try expectToken(scanner, .array_begin);
+fn readMessages(source: anytype, scan: std.mem.Allocator, count: *usize, asked: *?[]const u8) !void {
+    try expectToken(source, .array_begin);
     while (true) {
-        switch (try scanner.peekNextTokenType()) {
+        switch (try source.peekNextTokenType()) {
             .array_end => {
-                _ = try scanner.next();
+                _ = try source.next();
                 return;
             },
             // An element that is not an object is counted with the rest and
@@ -453,25 +885,25 @@ fn readMessages(scanner: *std.json.Scanner, scan: std.mem.Allocator, count: *usi
             else => {},
         }
         count.* += 1;
-        if (try scanner.peekNextTokenType() != .object_begin) {
-            try scanner.skipValue();
+        if (try source.peekNextTokenType() != .object_begin) {
+            try source.skipValue();
             continue;
         }
-        _ = try scanner.next();
+        _ = try source.next();
         var role: ?[]const u8 = null;
         var content: ?[]const u8 = null;
         // Once the question is found there is nothing else to read in any
         // message: the rest of the conversation is stepped over as bytes.
         const looking = asked.* == null;
         while (true) {
-            const key = try fieldName(scanner, scan) orelse break;
+            const key = try fieldName(source, scan) orelse break;
             if (looking and std.mem.eql(u8, key, "role")) {
-                role = if (try scanner.peekNextTokenType() == .string) try nextString(scanner, scan) else null;
-                if (role == null) try scanner.skipValue();
+                role = if (try source.peekNextTokenType() == .string) try nextString(source, scan) else null;
+                if (role == null) try source.skipValue();
             } else if (looking and std.mem.eql(u8, key, "content")) {
-                content = if (try scanner.peekNextTokenType() == .string) try nextString(scanner, scan) else null;
-                if (content == null) try scanner.skipValue();
-            } else try scanner.skipValue();
+                content = if (try source.peekNextTokenType() == .string) try nextString(source, scan) else null;
+                if (content == null) try source.skipValue();
+            } else try source.skipValue();
         }
         // The first question is what a list of conversations can honestly say
         // about one. A question that says nothing — only blanks — is passed

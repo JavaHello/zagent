@@ -48,6 +48,9 @@ const subagent_deadline_grace_seconds = agent_prompt.subagent_deadline_grace_sec
 /// How long the waiting caller sleeps between looks at its own clocks. The
 /// same order as the supervisor's own poll: these are status checks, not work.
 const subagent_poll_ms: i64 = 100;
+/// How old a pending checkpoint may grow while a turn works before it is
+/// written anyway. See `checkpoint` for what a crash may lose and why.
+const checkpoint_window_ms: i64 = 30 * std.time.ms_per_s;
 const main_omitted = agent_prompt.main_omitted;
 const buildSystemPrompt = agent_prompt.buildSystemPrompt;
 const buildSubagentPrompt = agent_prompt.buildSubagentPrompt;
@@ -83,6 +86,12 @@ pub const Agent = struct {
     io: std.Io,
     client: openai.Client,
     history: std.ArrayList(Message),
+    /// The skills whose instructions the conversation already carries, named
+    /// by the activation block both `$name` and `load_skill` write. Maintained
+    /// as messages join the history, so the question "is this skill already in
+    /// the conversation?" is a lookup instead of a walk of every message and
+    /// tool result in it.
+    skills_in_context: std.StringHashMapUnmanaged(void) = .{},
     /// The terminal ask_user and the choice menus read from.
     linenoise: *Linenoise,
     form_context: ?*anyopaque = null,
@@ -96,6 +105,11 @@ pub const Agent = struct {
     tool_env: *const std.process.Environ.Map,
     session_path: ?[]u8,
     session_id: ?[]u8 = null,
+    /// The snapshot on disk is behind the conversation in memory, and since
+    /// when. What this costs on a crash is the work of this stretch alone —
+    /// see `checkpoint`.
+    session_dirty: bool = false,
+    session_dirty_since: ?std.Io.Timestamp = null,
     child_record: ?@import("../state/session.zig").Child = null,
     /// The working directory commands run in, named in the system prompt.
     workspace: [:0]u8,
@@ -260,6 +274,10 @@ pub const Agent = struct {
         const parent = options.parent;
         const search = if (parent) |p| p.search else tools.detectSearchBackends(io, env);
         var client = openai.Client.init(allocator, io, config.*);
+        // Every other resource this function builds is released on the way
+        // out of a failure; the client is no exception, or its connection pool
+        // and credentials outlive the agent that never was.
+        errdefer client.deinit();
         client.search = search;
         // Each role is described by the few tools it does not get: the caller
         // has no report to hand in, and a sub-agent has neither the call that
@@ -352,6 +370,10 @@ pub const Agent = struct {
     }
 
     pub fn deinit(self: *Agent) void {
+        // Whatever a boundary did not reach yet is written here, before
+        // anything the snapshot reads is freed. A clean session is left
+        // untouched, exactly as it was saved.
+        self.flushCheckpoint() catch |err| self.warnCheckpoint(err);
         // A sub-agent still running would keep its task alive for the life of
         // the process: the caller that was watching it is gone.
         // Whatever is still open is closed here, before anything it borrows.
@@ -365,6 +387,8 @@ pub const Agent = struct {
         self.inbox.deinit(self.allocator);
         self.host.deinit(self.allocator);
         self.scratch.deinit(self.allocator);
+        self.clearSkillTags();
+        self.skills_in_context.deinit(self.allocator);
         self.allocator.free(self.workspace);
         self.allocator.free(self.omit_names);
         self.terminal_title.deinit();
@@ -441,11 +465,23 @@ pub const Agent = struct {
         self.closeRuns();
         for (self.history.items[1..]) |msg| msg.deinit(self.allocator);
         self.history.shrinkRetainingCapacity(1);
-        self.checkpoint() catch {};
+        // The system prompt is all that is left, and it names no skill's
+        // instructions, so nothing is remembered of the conversation that
+        // went.
+        self.clearSkillTags();
+        // The emptied conversation is written out at once: a snapshot that
+        // kept the old history would be read at the next resume as a clear
+        // that never happened. A save that fails is said out loud rather than
+        // dropped on the floor.
+        self.checkpoint();
+        self.flushCheckpoint() catch |err| self.warnCheckpoint(err);
     }
 
     /// Switch only after the new snapshot has been created or fully validated.
     pub fn startSession(self: *Agent, resume_id: ?[]const u8) !void {
+        // Whatever the session being left still holds in memory is written
+        // before the switch: after it, this history belongs to another path.
+        try self.flushCheckpoint();
         const session = @import("../state/session.zig");
         const id = if (resume_id) |value| try self.allocator.dupe(u8, value) else try session.newId(self.io, self.allocator);
         errdefer self.allocator.free(id);
@@ -476,6 +512,9 @@ pub const Agent = struct {
         self.history.shrinkRetainingCapacity(1);
         self.history.appendSliceAssumeCapacity(loaded.messages.items);
         loaded.messages.clearRetainingCapacity();
+        // What the restored conversation carries is read from it now, so the
+        // skill lookup stays a lookup from here on.
+        try self.scanSkillsInHistory();
         // The plan of the session just opened replaces this process's; the old
         // one goes into `loaded` and is freed with it.
         std.mem.swap(plan_mod.Plan, &self.plan, &loaded.plan);
@@ -531,8 +570,50 @@ pub const Agent = struct {
         try self.emit(std.Io.File.stdout(), DIM ++ "  ── End of restored history ──\n\n" ++ RESET, .{});
     }
 
-    fn checkpoint(self: *Agent) !void {
+    /// Note that the conversation or its plan changed since the snapshot was
+    /// written.
+    ///
+    /// The snapshot is the whole conversation, so writing it on every change
+    /// made a session's writes grow with the square of its messages. The write
+    /// is therefore deferred and merged: it happens at the request boundaries
+    /// a turn has (`processQueryInner` before the first request, the final
+    /// answer after the last), when a session is left, and when the agent is
+    /// torn down. A crash loses at most the work of the stretch since the last
+    /// write — the turn in flight, or the last `checkpoint_window_ms` of it at
+    /// worst — never the session before it.
+    fn checkpoint(self: *Agent) void {
+        if (self.session_path == null) return;
+        if (!self.session_dirty) {
+            self.session_dirty = true;
+            self.session_dirty_since = std.Io.Timestamp.now(self.io, .awake);
+            return;
+        }
+        // Merging only goes so far: work that keeps changing for minutes on
+        // end is written at the window's pace, so the loss on a crash stays
+        // bounded no matter how long one turn runs.
+        const since = self.session_dirty_since orelse return;
+        if (since.untilNow(self.io, .awake).toMilliseconds() >= checkpoint_window_ms) {
+            self.flushCheckpoint() catch |err| self.warnCheckpoint(err);
+        }
+    }
+
+    /// Write the snapshot now when it is behind the conversation. Used where
+    /// the record has to be on disk before anything else happens: a request
+    /// boundary, a session being left, a plan reported as cleared, an agent
+    /// closing down.
+    fn flushCheckpoint(self: *Agent) !void {
+        if (!self.session_dirty) return;
         if (self.session_path) |path| try @import("../state/session.zig").saveChild(self.io, self.allocator, path, self.history.items[1..], &self.plan, self.child_record);
+        self.session_dirty = false;
+        self.session_dirty_since = null;
+    }
+
+    /// A snapshot that could not be written is not silent: the conversation
+    /// moved on and the disk copy of it did not, which is a fact the next
+    /// resume will feel.
+    fn warnCheckpoint(self: *Agent, err: anyerror) void {
+        if (self.trace) |trace| trace.note(self.traceCtx(), "warn", "the session snapshot could not be written");
+        self.emit(std.Io.File.stderr(), YELLOW ++ "  ⚠ the session could not be saved: {s}\n" ++ RESET, .{@errorName(err)}) catch {};
     }
 
     /// `/memory`: list what is saved, newest last.
@@ -634,7 +715,8 @@ pub const Agent = struct {
         self.plan.clear();
         // The session snapshot is where the plan lives once this process is
         // gone, so a cleared plan is saved before the command reports success.
-        self.checkpoint() catch |err| {
+        self.checkpoint();
+        self.flushCheckpoint() catch |err| {
             try self.emit(std.Io.File.stderr(), RED ++ "  ✗ plan cleared, but the session was not saved: {s}\n" ++ RESET, .{@errorName(err)});
             return;
         };
@@ -673,10 +755,13 @@ pub const Agent = struct {
             break;
         }
         // The work was stopped, so nothing of it stays on the screen waiting
-        // out the panel's delay.
+        // out the panel's delay. The settled calls go on disk with it: an
+        // interrupted turn is the one most likely to be read back after a
+        // crash, and it must not replay calls nobody answered.
         self.thinking.close(self);
         self.terminal_title.update("ready", self.current_task);
-        try self.checkpoint();
+        self.checkpoint();
+        try self.flushCheckpoint();
     }
 
     fn checkInterrupted(self: *Agent) !void {
@@ -758,7 +843,7 @@ pub const Agent = struct {
         try self.appendUserMessage(aw.written());
         try self.emit(std.Io.File.stderr(), DIM ++ "  ↳ guidance from the terminal added to this task\n" ++ RESET, .{});
         if (self.trace) |trace| trace.note(self.traceCtx(), "info", "guidance typed while the task ran was added to this request");
-        try self.checkpoint();
+        self.checkpoint();
         return true;
     }
 
@@ -828,18 +913,57 @@ pub const Agent = struct {
 
     /// Whether one skill's instructions are somewhere in the conversation: the
     /// activation block `load_skill` returns is the same one a `$name` adds.
+    /// The names are in a set collected as the history grew; see
+    /// `noteSkillTags`.
     fn skillInstructionsInContext(self: *const Agent, name: []const u8) bool {
-        var buffer: [skills_mod.max_name_bytes + 32]u8 = undefined;
-        const tag = std.fmt.bufPrint(&buffer, "<skill_content name=\"{s}\">", .{name}) catch return false;
-        for (self.history.items) |message| {
-            if (message.content) |content| {
-                if (std.mem.indexOf(u8, content, tag) != null) return true;
-            }
-            if (message.tool_result) |result| {
-                if (std.mem.indexOf(u8, result.output, tag) != null) return true;
-            }
+        return self.skills_in_context.contains(name);
+    }
+
+    /// Remember the skill tags a text carries as the text joins the history,
+    /// so `skillInstructionsInContext` never has to look at the messages
+    /// again. Both forms of activation write `\<skill_content name="...">`:
+    /// the block `load` formats, and the copy a `$name` brings with the
+    /// request.
+    fn noteSkillTags(self: *Agent, text: []const u8) !void {
+        const prefix = "<skill_content name=\"";
+        var rest = text;
+        while (std.mem.indexOf(u8, rest, prefix)) |at| {
+            const tail = rest[at + prefix.len ..];
+            const end = std.mem.indexOfScalar(u8, tail, '"') orelse break;
+            // No installed skill has a longer name, so a longer one is not
+            // one this question can be about.
+            if (end <= skills_mod.max_name_bytes) try self.noteSkill(tail[0..end]);
+            rest = tail[end..];
         }
-        return false;
+    }
+
+    /// One skill's name is in the conversation from here on.
+    fn noteSkill(self: *Agent, name: []const u8) !void {
+        if (self.skills_in_context.contains(name)) return;
+        const owned = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(owned);
+        try self.skills_in_context.put(self.allocator, owned, {});
+    }
+
+    /// Read one message for the skill tags it brings, as it joins the history.
+    fn noteMessageSkills(self: *Agent, message: Message) !void {
+        if (message.content) |content| try self.noteSkillTags(content);
+        if (message.tool_result) |result| try self.noteSkillTags(result.output);
+    }
+
+    /// Rebuild the set from the history itself, after messages were taken out
+    /// of it: a tag that was only in what was dropped is not one the next
+    /// request will see.
+    fn scanSkillsInHistory(self: *Agent) !void {
+        self.clearSkillTags();
+        for (self.history.items) |message| try self.noteMessageSkills(message);
+    }
+
+    /// Forget every remembered name.
+    fn clearSkillTags(self: *Agent) void {
+        var keys = self.skills_in_context.keyIterator();
+        while (keys.next()) |key| self.allocator.free(key.*);
+        self.skills_in_context.clearRetainingCapacity();
     }
 
     fn progressOptions(self: *Agent) spinner.Options {
@@ -939,6 +1063,7 @@ pub const Agent = struct {
             child.child_record.?.title = run.title;
             try child.history.appendSlice(self.allocator, loaded.messages.items);
             loaded.messages.clearRetainingCapacity();
+            try child.scanSkillsInHistory();
         }
         // The two ways a run stops for a reason other than its caller's
         // deadline: this process asking for the task to stop, and the child
@@ -1111,16 +1236,18 @@ pub const Agent = struct {
     fn cutRun(self: *Agent, run: *Run) anyerror!tools.ToolResult {
         const start = @min(run.child.capture_mark, run.capture.items.len);
         const said = std.mem.trim(u8, run.capture.items[start..], " \t\r\n");
-        const answer = try self.allocator.dupe(u8, said);
-        defer self.allocator.free(answer);
+        // The result is built before the run is aborted: aborting frees the
+        // capture `said` reads from, and one allocation straight from it is
+        // all the report needs — copying it out first only to copy it again
+        // into the result doubled the work and the peak.
+        const output = if (said.len == 0)
+            try self.allocator.dupe(u8, "The sub-agent passed its deadline and was stopped without a word. Inspect the working directory for what it did.")
+        else
+            try std.fmt.allocPrint(self.allocator, "The sub-agent passed its deadline and was stopped mid-work. This is the last thing it said, not a finished report — what it left undone is unknown until you look:\n{s}", .{said});
         self.abortRun(run);
-        if (answer.len == 0) return .{
-            .output = try self.allocator.dupe(u8, "The sub-agent passed its deadline and was stopped without a word. Inspect the working directory for what it did."),
-            .is_error = true,
-        };
         return .{
-            .output = try std.fmt.allocPrint(self.allocator, "The sub-agent passed its deadline and was stopped mid-work. This is the last thing it said, not a finished report — what it left undone is unknown until you look:\n{s}", .{answer}),
-            .is_error = false,
+            .output = output,
+            .is_error = said.len == 0,
         };
     }
 
@@ -1190,13 +1317,15 @@ pub const Agent = struct {
             try self.emit(std.Io.File.stderr(), DIM ++ "  ↳ a self-check: report progress and carry on\n" ++ RESET, .{});
             if (self.trace) |trace| trace.note(self.traceCtx(), "info", "a self-check: report progress and carry on");
         }
-        try self.checkpoint();
+        self.checkpoint();
     }
 
     fn processQueryInner(self: *Agent, query: []const u8) !void {
         try self.appendUserMessage(query);
         if (self.trace) |trace| trace.query(self.traceCtx(), query);
-        try self.checkpoint();
+        // A request boundary: whatever the last turn left pending is on disk
+        // before this question's work begins, so a crash takes none of it.
+        try self.flushCheckpoint();
         self.terminal_title.update("thinking…", self.current_task);
 
         try self.checkInterrupted();
@@ -1276,7 +1405,9 @@ pub const Agent = struct {
             // when it settles, and the guidance would go with them, so it
             // waits for the first boundary that is not part of a chain.
             if (continuation_start == null) {
-                stream.flushPending() catch {};
+                stream.flushPending() catch {
+                    stream.write_failed = true;
+                };
                 _ = try self.injectSteering();
                 try self.applySupervision();
             }
@@ -1284,7 +1415,9 @@ pub const Agent = struct {
                 // Do not leave a continuation prompt as the last message for
                 // the next request to answer.
                 self.settleContinuations(&continuation_start, carried.items, null) catch {};
-                stream.flushPending() catch {};
+                stream.flushPending() catch {
+                    stream.write_failed = true;
+                };
                 // The reasoning stops where the request did, before the line
                 // that says it failed.
                 self.thinking.close(self);
@@ -1298,9 +1431,9 @@ pub const Agent = struct {
             self.thinking.close(self);
 
             if (std.mem.eql(u8, response.finish_reason, "length")) {
-                // The client already retried with a larger budget where its
-                // cap allowed it. What is left is to keep the text that was
-                // produced and ask for the rest, rather than lose the turn.
+                // Nothing retries with a bigger budget: what is left is to
+                // keep the text that was produced and ask for the rest,
+                // rather than lose the turn.
                 if (response.content) |partial| {
                     if (continuations >= max_continuations) {
                         try self.reportTruncation(stream, &continuation_start, carried.items, partial, response.reasoning_content);
@@ -1339,7 +1472,9 @@ pub const Agent = struct {
                 carried.clearRetainingCapacity();
                 // Any commentary the model streamed before the call is shown;
                 // finish its last line so the tool announcement starts fresh.
-                stream.flushPending() catch {};
+                stream.flushPending() catch {
+                    stream.write_failed = true;
+                };
 
                 // Clone tool calls so the assistant message can own them
                 {
@@ -1362,7 +1497,12 @@ pub const Agent = struct {
 
                 // Every question a call asks is put to the user by the tool
                 // itself, in one form, so the loop just runs the calls.
-                if (self.child_record != null) try self.checkpoint();
+                // A sub-agent's calls are marked for its snapshot before they
+                // run: the run may be resumed by id, and a call that never
+                // returns must be in the record it resumes from. The write
+                // itself follows the checkpoint pacing described on
+                // `checkpoint` — the turn's boundaries, or the window.
+                if (self.child_record != null) self.checkpoint();
                 for (tool_calls) |call| {
                     try self.checkInterrupted();
                     // The call is recorded before it runs, so a call that
@@ -1393,24 +1533,25 @@ pub const Agent = struct {
                         .ccr_id = if (result.ccr_id) |*id| id else null,
                         .ms = tool_started.untilNow(self.io, .awake).toMilliseconds(),
                     });
-                    defer result.deinit(self.allocator);
-
-                    // The history owns the copies once this returns, so a
-                    // checkpoint that fails afterwards cannot free what it now
-                    // owns as well.
-                    try self.appendToolMessage(result, call.id);
+                    // The history takes the result's own buffer as its
+                    // message: a copy of every tool's output here was a
+                    // second full allocation per call, freed again a moment
+                    // later. The hand-over consumes the result whether or not
+                    // the append succeeds, so nothing frees it twice.
+                    try self.appendOwnedToolMessage(result, call.id);
                 }
                 // A sub-agent's report is the reply that stands on its finished
                 // work, not the commentary it wrote before asking for tools:
                 // the next round starts the text the caller reads back.
                 if (self.capture) |sink| self.capture_mark = sink.items.len;
-                // The batch is saved once it is done, not after every result:
-                // a checkpoint rewrites the whole conversation, so saving one
-                // per result made a turn's writes grow with the square of its
-                // results. The calls were saved before the batch ran, so a
-                // crash in the middle loses only this round's results, which
-                // are marked unknown when the session is read.
-                try self.checkpoint();
+                // The batch is noted for saving once it is done, not after
+                // every result: a checkpoint rewrites the whole conversation,
+                // so a write per result made a turn's writes grow with the
+                // square of its results. The write itself is merged into the
+                // pacing `checkpoint` describes, so a crash mid-batch loses
+                // this round at worst — and the calls it cannot confirm are
+                // marked unknown when the session is read.
+                self.checkpoint();
                 made += tool_calls.len;
                 // Continue: call API again with tool results
             } else {
@@ -1459,7 +1600,9 @@ pub const Agent = struct {
                         });
                     }
                 }
-                try self.checkpoint();
+                // The final answer completes the turn: the conversation it
+                // settled is on disk before this turn is over.
+                try self.flushCheckpoint();
                 // A line typed while the answer was being written is part of
                 // this task too. Keep the turn open so the request after the
                 // answer acts on it, rather than handing it to a new task.
@@ -1475,6 +1618,13 @@ pub const Agent = struct {
             .tool_calls = made,
             .ms = if (self.query_started) |started| started.untilNow(self.io, .awake).toMilliseconds() else 0,
         });
+        // The turn is not a finished one when the answer could not be written
+        // out: whatever failed to print was lost where it failed, and saying
+        // "✓ Turn finished" over it would report a success nobody can read.
+        if (stream.write_failed) {
+            self.emit(std.Io.File.stderr(), RED ++ "  ✗ the answer could not be written to the terminal; the turn ends here\n" ++ RESET, .{}) catch {};
+            return error.AnswerWriteFailed;
+        }
     }
 
     /// Put one form of questions to the user and take its answers. A single
@@ -1536,36 +1686,50 @@ pub const Agent = struct {
     /// is the only owner afterwards, so a failed append — the only operation
     /// that can fail here — releases the fields again.
     fn appendOwnedMessage(self: *Agent, message: Message) !void {
+        const content = message.content;
         self.history.append(self.allocator, message) catch |err| {
             message.deinit(self.allocator);
             return err;
         };
+        // The conversation moved, so the snapshot is behind it from here —
+        // whatever else fails on the way out of the turn.
+        self.checkpoint();
+        if (content) |text| try self.noteSkillTags(text);
     }
 
-    /// Record what a tool answered as the history's message for the call.
-    ///
-    /// The history owns the copies afterwards. Nothing here outlives the call,
-    /// so a failure later in the loop — a checkpoint, say — cannot free what
-    /// the history is now the sole owner of.
-    fn appendToolMessage(self: *Agent, result: tools.ToolResult, call_id: []const u8) !void {
+    /// Record what a tool answered as the history's message for the call,
+    /// taking over the result's own buffer. The result is consumed: it must
+    /// not be deinit'ed, whatever this returns — a failure frees the message
+    /// it could not append.
+    fn appendOwnedToolMessage(self: *Agent, result: tools.ToolResult, call_id: []const u8) !void {
+        const output = result.output;
         var message: Message = .{
             .role = "tool",
             .content = null,
             .reasoning_content = null,
             .tool_calls = null,
             .tool_call_id = null,
-            .tool_result = .{
-                .output = try self.allocator.dupe(u8, result.output),
-                .is_error = result.is_error,
-                .exit_code = result.exit_code,
-                .timed_out = result.timed_out,
-                .termination = result.termination,
-                .ccr_id = result.ccr_id,
-            },
+            .tool_result = result,
         };
         errdefer message.deinit(self.allocator);
         message.tool_call_id = try self.allocator.dupe(u8, call_id);
         try self.history.append(self.allocator, message);
+        self.checkpoint();
+        // A `load_skill` brings its instructions as the result itself.
+        try self.noteSkillTags(output);
+    }
+
+    /// The same for a result the caller keeps using afterwards: the history
+    /// owns a copy, and the caller's own result is still theirs to free.
+    fn appendToolMessage(self: *Agent, result: tools.ToolResult, call_id: []const u8) !void {
+        return self.appendOwnedToolMessage(.{
+            .output = try self.allocator.dupe(u8, result.output),
+            .is_error = result.is_error,
+            .exit_code = result.exit_code,
+            .timed_out = result.timed_out,
+            .termination = result.termination,
+            .ccr_id = result.ccr_id,
+        }, call_id);
     }
 
     /// Take a response field out of the response so the history can own it
@@ -1587,6 +1751,8 @@ pub const Agent = struct {
             .tool_calls = null,
             .tool_call_id = null,
         });
+        self.checkpoint();
+        try self.noteSkillTags(owned);
     }
 
     /// Keep an assistant reply fragment in the history, with its chain-of-
@@ -1605,6 +1771,8 @@ pub const Agent = struct {
             .tool_calls = null,
             .tool_call_id = null,
         });
+        self.checkpoint();
+        try self.noteSkillTags(owned);
     }
 
     /// Remove the partial replies and prompts a continuation left in the
@@ -1620,6 +1788,11 @@ pub const Agent = struct {
         }
         start.* = null;
         if (keep.len > 0) try self.appendAssistantFragment(keep, reasoning);
+        // Messages left the history, so what it carries is read again rather
+        // than remembered from what is no longer there — and the snapshot is
+        // behind a conversation that just shrank.
+        self.checkpoint();
+        try self.scanSkillsInHistory();
     }
 
     /// Give up on a reply the token limit keeps cutting short. What was
@@ -2165,7 +2338,11 @@ fn childTurn(child: *Agent, supervisor: *subagent.Supervisor, prompt: []u8) void
     defer child.allocator.free(prompt);
     child.processQuery(prompt) catch |err| {
         if (child.child_record) |*record| record.status = if (err == error.Canceled) .interrupted else .failed;
-        child.checkpoint() catch |checkpoint_err| {
+        // The status change is a change to the snapshot like any other, and
+        // this is the child's last boundary: both are written before the run
+        // is reported over, because the record is what a resume reads.
+        child.checkpoint();
+        child.flushCheckpoint() catch |checkpoint_err| {
             supervisor.finish(checkpoint_err);
             return;
         };
@@ -2173,7 +2350,8 @@ fn childTurn(child: *Agent, supervisor: *subagent.Supervisor, prompt: []u8) void
         return;
     };
     if (child.child_record) |*record| record.status = .completed;
-    child.checkpoint() catch |err| {
+    child.checkpoint();
+    child.flushCheckpoint() catch |err| {
         if (child.child_record) |*record| record.status = .failed;
         supervisor.finish(err);
         return;
@@ -2202,6 +2380,10 @@ const AnswerStream = struct {
     /// "Assistant" header is printed and the spinner is given its line back.
     started: bool = false,
     finished: bool = false,
+    /// Set once a write of the answer failed — the terminal went away, or the
+    /// allocator ran out. The deltas after it are lost, so the turn must not
+    /// end by claiming a finished answer that was never shown.
+    write_failed: bool = false,
     /// The spinner animating the wait for this turn. Stopped on the first
     /// delta so it does not draw over the answer.
     spin: ?*spinner.Spinner = null,
@@ -2252,7 +2434,11 @@ const AnswerStream = struct {
 
     fn onText(context: *anyopaque, delta: []const u8) void {
         const self: *AnswerStream = @ptrCast(@alignCast(context));
-        self.feed(delta) catch {};
+        // A sink cannot report: the write is failed here, and the turn's end
+        // reads the flag and refuses to report a success it cannot show.
+        self.feed(delta) catch {
+            self.write_failed = true;
+        };
     }
 
     fn onReasoning(context: *anyopaque, delta: []const u8) void {
@@ -2277,11 +2463,27 @@ const AnswerStream = struct {
         try self.drainLines();
     }
 
+    /// Emit every complete line `pending` holds, keeping only the tail that
+    /// is still waiting for its newline. A start cursor walks the buffer once
+    /// and the finished part is dropped in one move at the end: shrinking the
+    /// buffer after every line made a document of n lines cost O(n²).
     fn drainLines(self: *AnswerStream) !void {
-        while (std.mem.indexOfScalar(u8, self.pending.items, '\n')) |nl| {
-            const line = self.pending.items[0..nl];
+        var start: usize = 0;
+        // A line that was emitted is consumed even when the one after it fails
+        // to write: the buffer keeps only what has not been seen yet.
+        errdefer if (start > 0) {
+            const rest = self.pending.items[start..];
+            std.mem.copyForwards(u8, self.pending.items[0..rest.len], rest);
+            self.pending.shrinkRetainingCapacity(rest.len);
+        };
+        while (std.mem.indexOfScalar(u8, self.pending.items[start..], '\n')) |relative| {
+            const nl = start + relative;
+            const line = self.pending.items[start..nl];
+            start = nl + 1;
             try self.emitLine(line);
-            const rest = self.pending.items[nl + 1 ..];
+        }
+        if (start > 0) {
+            const rest = self.pending.items[start..];
             std.mem.copyForwards(u8, self.pending.items[0..rest.len], rest);
             self.pending.shrinkRetainingCapacity(rest.len);
         }

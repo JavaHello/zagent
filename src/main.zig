@@ -388,9 +388,13 @@ pub fn main(init: std.process.Init) !void {
     var agent = try Agent.init(allocator, io, &config, &ln, env, &registry, &skills);
     defer agent.deinit();
 
+    // A session that cannot be opened ends the run as an error return, not a
+    // bare `exit`: the defers above have an agent's scratch directory and the
+    // MCP servers' child processes to clean up, and `exit` would skip every
+    // one of them. The error is named here before it travels out of `main`.
     agent.startSession(resume_id) catch |err| {
         try printToStderr(allocator, io, "Cannot open session: {s}\n", .{@errorName(err)});
-        std.process.exit(1);
+        return err;
     };
 
     // The trace is named after the session, so it opens once the session does.
