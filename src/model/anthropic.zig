@@ -18,6 +18,8 @@
 //! rebuilt from the summary fields.
 const std = @import("std");
 const openai = @import("openai.zig");
+const parse_common = @import("parse_common.zig");
+const transient_mod = @import("transient.zig");
 const search_tools = @import("../tools/mod.zig");
 const tool_schema = @import("../tools/schema.zig");
 
@@ -46,6 +48,9 @@ pub const Options = struct {
     stream: bool,
     /// Null asks for no thinking; the API's own default is off.
     thinking_budget: ?u32 = null,
+    /// Where recorded turns are read from when a client keeps them parsed
+    /// between requests. Null parses each recording for this request alone.
+    items_cache: ?*parse_common.ItemsCache = null,
 };
 
 /// One message of the request: a role and the blocks it carries.
@@ -86,14 +91,18 @@ pub fn buildRequest(allocator: std.mem.Allocator, options: Options) ![]u8 {
     var threads: std.ArrayList(OutMessage) = .empty;
     var system: std.ArrayList(u8) = .empty;
     for (options.messages) |message| {
-        if (std.mem.eql(u8, message.role, "system")) {
+        // Standing instructions are hoisted out of the thread, whichever of
+        // the two roles carries them: `developer` speaks for the request the
+        // same way `system` does, and degrading it to a user turn would make
+        // the model answer its own instructions.
+        if (parse_common.carriesInstructions(message.role)) {
             const content = message.content orelse continue;
             if (content.len == 0) continue;
             if (system.items.len > 0) try system.appendSlice(arena, "\n\n");
             try system.appendSlice(arena, content);
             continue;
         }
-        const blocks = try blocksFor(arena, message, thinking);
+        const blocks = try blocksFor(arena, message, thinking, options.items_cache);
         if (blocks.len == 0) continue;
         const role = if (std.mem.eql(u8, message.role, "assistant")) "assistant" else "user";
         try appendThread(arena, &threads, role, blocks);
@@ -130,7 +139,7 @@ fn appendThread(arena: std.mem.Allocator, threads: *std.ArrayList(OutMessage), r
 }
 
 /// The blocks one stored message becomes.
-fn blocksFor(arena: std.mem.Allocator, message: openai.Message, thinking: bool) ![]const std.json.Value {
+fn blocksFor(arena: std.mem.Allocator, message: openai.Message, thinking: bool, items_cache: ?*parse_common.ItemsCache) ![]const std.json.Value {
     var blocks: std.ArrayList(std.json.Value) = .empty;
 
     if (std.mem.eql(u8, message.role, "tool")) {
@@ -144,7 +153,7 @@ fn blocksFor(arena: std.mem.Allocator, message: openai.Message, thinking: bool) 
     if (std.mem.eql(u8, message.role, "assistant")) {
         // The blocks as the model wrote them carry the text, the calls, and the
         // signed thinking that has to travel back with them.
-        if (try replayBlocks(arena, message.response_items, thinking)) |replayed| {
+        if (try replayBlocks(arena, message.response_items, thinking, items_cache)) |replayed| {
             try blocks.appendSlice(arena, replayed);
             return blocks.items;
         }
@@ -165,9 +174,12 @@ fn blocksFor(arena: std.mem.Allocator, message: openai.Message, thinking: bool) 
 /// Blocks from another protocol — a Responses item in a session that switched
 /// providers — are dropped, and thinking is dropped unless this request asks
 /// for it, because the API refuses a signed block it did not ask to receive.
-fn replayBlocks(arena: std.mem.Allocator, items: ?[]const u8, thinking: bool) !?[]const std.json.Value {
+fn replayBlocks(arena: std.mem.Allocator, items: ?[]const u8, thinking: bool, items_cache: ?*parse_common.ItemsCache) !?[]const std.json.Value {
     const recorded = items orelse return null;
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, recorded, .{}) catch return null;
+    // The recording is read through the cache when the caller keeps one: a
+    // conversation replays the same turns on every request, and each of them
+    // parsed again is the whole history parsed again.
+    const parsed = parse_common.itemsValue(arena, items_cache, recorded) catch return null;
     if (parsed != .array) return null;
 
     var blocks: std.ArrayList(std.json.Value) = .empty;
@@ -282,23 +294,16 @@ fn composeUsage(input: ?u64, output: ?u64, cache_read: ?u64, cache_creation: ?u6
     };
 }
 
-fn counter(object: std.json.Value, name: []const u8) ?u64 {
-    if (object != .object) return null;
-    const value = object.object.get(name) orelse return null;
-    if (value != .integer or value.integer < 0) return null;
-    return @intCast(value.integer);
-}
+/// One nonnegative integer counter of a usage object, or null when it is
+/// missing or malformed; the shared reader both protocols count with.
+const counter = parse_common.usageCounter;
 
-fn stringValue(value: ?std.json.Value) ?[]const u8 {
-    const held = value orelse return null;
-    if (held != .string) return null;
-    return held.string;
-}
+/// A string held by a value, or null when the value is absent or not a string.
+const stringValue = parse_common.stringValue;
 
-fn stringField(value: std.json.Value, key: []const u8) ![]const u8 {
-    if (value != .object) return error.InvalidResponse;
-    return stringValue(value.object.get(key)) orelse error.InvalidResponse;
-}
+/// A string member of a reply, or `error.InvalidResponse` for one that is
+/// missing or not a string.
+const stringField = parse_common.stringField;
 
 /// Parse a complete Messages answer, whether the server sent it as JSON or the
 /// streaming accumulator rebuilt it from the events.
@@ -308,7 +313,16 @@ fn stringField(value: std.json.Value, key: []const u8) ![]const u8 {
 pub fn parseResponse(allocator: std.mem.Allocator, body: []const u8) !openai.ApiResponse {
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
     defer parsed.deinit();
-    const root = parsed.value;
+    return parseResponseValue(allocator, parsed.value);
+}
+
+/// The same read from an answer already parsed to a document — a buffered
+/// body, or the message the streaming accumulator assembled.
+///
+/// What the two protocols share — reading a string, a counter, the calls and
+/// their uniqueness, the finish reason — is read by `parse_common`; only the
+/// mapping of content blocks is this protocol's own.
+pub fn parseResponseValue(allocator: std.mem.Allocator, root: std.json.Value) !openai.ApiResponse {
     if (root != .object) return error.InvalidResponse;
     if (root.object.get("error")) |api_error| {
         if (api_error != .null) return error.ApiError;
@@ -325,11 +339,8 @@ pub fn parseResponse(allocator: std.mem.Allocator, body: []const u8) !openai.Api
     defer content.deinit();
     var reasoning: std.Io.Writer.Allocating = .init(allocator);
     defer reasoning.deinit();
-    var calls: std.ArrayList(openai.ToolCallData) = .empty;
-    errdefer {
-        for (calls.items) |call| call.deinit(allocator);
-        calls.deinit(allocator);
-    }
+    var calls: parse_common.CallCollector = .init(allocator);
+    defer calls.deinit();
 
     for (blocks.array.items) |block| {
         if (block != .object) continue;
@@ -347,22 +358,13 @@ pub fn parseResponse(allocator: std.mem.Allocator, body: []const u8) !openai.Api
             const id = try stringField(block, "id");
             const name = try stringField(block, "name");
             if (id.len == 0 or name.len == 0) return error.InvalidResponse;
-            for (calls.items) |call| {
-                if (std.mem.eql(u8, call.id, id)) return error.DuplicateCallId;
-            }
             const input = block.object.get("input") orelse std.json.Value{ .object = .{} };
-            const arguments = try std.json.Stringify.valueAlloc(allocator, input, .{});
-            errdefer allocator.free(arguments);
-            const owned_id = try allocator.dupe(u8, id);
-            errdefer allocator.free(owned_id);
-            const owned_name = try allocator.dupe(u8, name);
-            errdefer allocator.free(owned_name);
-            try calls.append(allocator, .{ .id = owned_id, .name = owned_name, .arguments = arguments });
+            try calls.addInput(id, name, input);
         }
         // Server-side blocks (`web_search_tool_result` and the like) are not
         // used by this client and carry nothing the agent can act on.
     }
-    if (!truncated and calls.items.len == 0 and content.written().len == 0) return error.EmptyResponse;
+    if (!truncated and calls.count() == 0 and content.written().len == 0) return error.EmptyResponse;
 
     const text = if (content.written().len > 0) try content.toOwnedSlice() else null;
     errdefer if (text) |value| allocator.free(value);
@@ -382,12 +384,12 @@ pub fn parseResponse(allocator: std.mem.Allocator, body: []const u8) !openai.Api
         break :blk if (kept) |value| try std.json.Stringify.valueAlloc(allocator, value, .{}) else null;
     };
     errdefer if (items) |value| allocator.free(value);
-    const reason = try allocator.dupe(u8, if (truncated) "length" else if (calls.items.len > 0) "tool_calls" else "stop");
+    const reason = try parse_common.finishReason(allocator, truncated, calls.count() > 0);
     errdefer allocator.free(reason);
     return .{
         .content = text,
         .reasoning_content = thoughts,
-        .tool_calls = if (calls.items.len > 0) try calls.toOwnedSlice(allocator) else null,
+        .tool_calls = try calls.finish(),
         .finish_reason = reason,
         .response_items = items,
         .usage = parseUsage(root),
@@ -402,24 +404,28 @@ const Block = struct {
     id: []const u8 = "",
     name: []const u8 = "",
     start: ?std.json.Value = null,
-    text: std.ArrayList(u8) = .empty,
-    partial: std.ArrayList(u8) = .empty,
-    signature: std.ArrayList(u8) = .empty,
-};
+    /// What the block has accumulated so far. Each is one buffer that grows in
+    /// place on the stream's own allocator — not the arena the answer is kept
+    /// in, where every outgrown buffer would stay — and is released with the
+    /// stream.
+    text: std.Io.Writer.Allocating,
+    partial: std.Io.Writer.Allocating,
+    signature: std.Io.Writer.Allocating,
 
-const UsageOut = struct {
-    input_tokens: ?u64 = null,
-    output_tokens: ?u64 = null,
-    cache_read_input_tokens: ?u64 = null,
-    cache_creation_input_tokens: ?u64 = null,
-};
+    fn init(allocator: std.mem.Allocator, index: u64) Block {
+        return .{
+            .index = index,
+            .text = .init(allocator),
+            .partial = .init(allocator),
+            .signature = .init(allocator),
+        };
+    }
 
-const StreamedMessage = struct {
-    type: []const u8 = "message",
-    role: []const u8 = "assistant",
-    content: []const std.json.Value,
-    stop_reason: ?[]const u8 = null,
-    usage: ?UsageOut = null,
+    fn deinit(self: *Block) void {
+        self.text.deinit();
+        self.partial.deinit();
+        self.signature.deinit();
+    }
 };
 
 /// What a stream has shown so far, and what it still owes the caller.
@@ -438,6 +444,8 @@ pub const Stream = struct {
     /// of them: keeping them here made the stream's memory grow to twice the
     /// answer it was reading.
     scratch: std.heap.ArenaAllocator,
+    /// What the accumulating buffers grow on; see `Block`.
+    backing: std.mem.Allocator,
     blocks: std.ArrayList(Block) = .empty,
     stop_reason: ?[]const u8 = null,
     started: bool = false,
@@ -453,10 +461,11 @@ pub const Stream = struct {
     transient: bool = false,
 
     pub fn init(allocator: std.mem.Allocator) Stream {
-        return .{ .arena = .init(allocator), .scratch = .init(allocator) };
+        return .{ .arena = .init(allocator), .scratch = .init(allocator), .backing = allocator };
     }
 
     pub fn deinit(self: *Stream) void {
+        for (self.blocks.items) |*block| block.deinit();
         self.scratch.deinit();
         self.arena.deinit();
     }
@@ -482,18 +491,18 @@ pub const Stream = struct {
         if (std.mem.eql(u8, kind, "content_block_start")) {
             const index = integer(root.object.get("index")) orelse return;
             // The start of a block is kept whole — a `redacted_thinking` block
-            // is handed back to the API as it arrived — so this one event is
-            // parsed again, into the arena the answer lives in: what the first
-            // parse borrowed is gone with the next event.
-            const block = std.json.parseFromSliceLeaky(std.json.Value, arena, data, .{}) catch return;
-            if (block != .object) return;
-            const kept = block.object.get("content_block") orelse return;
+            // is handed back to the API as it arrived — so the block is copied
+            // into the arena the answer lives in: what the event's parse holds
+            // is gone with the next event, and only this subtree is worth
+            // keeping of it.
+            const kept = root.object.get("content_block") orelse return;
             if (kept != .object) return;
             const entry = try self.blockAt(index);
-            entry.kind = stringValue(kept.object.get("type")) orelse return;
-            entry.start = kept;
-            entry.id = stringValue(kept.object.get("id")) orelse "";
-            entry.name = stringValue(kept.object.get("name")) orelse "";
+            const stored = try parse_common.cloneValue(arena, kept);
+            entry.kind = stringValue(stored.object.get("type")) orelse return;
+            entry.start = stored;
+            entry.id = stringValue(stored.object.get("id")) orelse "";
+            entry.name = stringValue(stored.object.get("name")) orelse "";
             return;
         }
         if (std.mem.eql(u8, kind, "content_block_delta")) {
@@ -517,20 +526,20 @@ pub const Stream = struct {
             }
             if (std.mem.eql(u8, delta_kind, "text_delta")) {
                 const text = stringValue(delta.object.get("text")) orelse return;
-                try entry.text.appendSlice(arena, text);
+                try entry.text.writer.writeAll(text);
                 sink.onText(sink.context, text);
             } else if (std.mem.eql(u8, delta_kind, "thinking_delta")) {
                 // Thinking is narration, not the answer: it reaches the panel
                 // the caller gave for it and nothing else.
                 const text = stringValue(delta.object.get("thinking")) orelse return;
-                try entry.text.appendSlice(arena, text);
+                try entry.text.writer.writeAll(text);
                 if (sink.onReasoning) |onReasoning| onReasoning(sink.context, text);
             } else if (std.mem.eql(u8, delta_kind, "input_json_delta")) {
                 const partial = stringValue(delta.object.get("partial_json")) orelse return;
-                try entry.partial.appendSlice(arena, partial);
+                try entry.partial.writer.writeAll(partial);
             } else if (std.mem.eql(u8, delta_kind, "signature_delta")) {
                 const signature = stringValue(delta.object.get("signature")) orelse return;
-                try entry.signature.appendSlice(arena, signature);
+                try entry.signature.writer.writeAll(signature);
             }
             return;
         }
@@ -591,32 +600,41 @@ pub const Stream = struct {
 
     /// The message the events add up to, as the same JSON a buffered answer
     /// would have been, ready for `parseResponse`.
-    pub fn finish(self: *Stream, allocator: std.mem.Allocator) ![]u8 {
-        // A stream that stopped before the message did has no stop reason and
-        // no complete answer; that is a failure, not a short reply.
+    /// The message the events add up to: the same document a buffered answer
+    /// would have been, as a parsed tree ready for `parseResponseValue`.
+    ///
+    /// A stream that stopped before the message did has no stop reason and
+    /// no complete answer; that is a failure, not a short reply.
+    pub fn finishValue(self: *Stream) !std.json.Value {
         if (!self.stopped and self.stop_reason == null) return error.ResponseNotCompleted;
         const arena = self.arena.allocator();
-        var content: std.ArrayList(std.json.Value) = .empty;
-        for (self.blocks.items) |block| {
+        var content: std.json.Array = .init(arena);
+        for (self.blocks.items) |*block| {
             // An index whose start never arrived has no type and nothing to
             // rebuild it from, so it is not part of the message.
             if (block.kind.len == 0) continue;
-            try content.append(arena, try blockValue(arena, block));
+            try content.append(try blockValue(arena, block));
         }
-        const usage: ?UsageOut = if (self.input_tokens != null or self.output_tokens != null or self.cache_read != null or self.cache_creation != null)
-            .{
-                .input_tokens = self.input_tokens,
-                .output_tokens = self.output_tokens,
-                .cache_read_input_tokens = self.cache_read,
-                .cache_creation_input_tokens = self.cache_creation,
-            }
-        else
-            null;
-        return std.json.Stringify.valueAlloc(allocator, StreamedMessage{
-            .content = content.items,
-            .stop_reason = self.stop_reason,
-            .usage = usage,
-        }, .{ .emit_null_optional_fields = false });
+        var message: std.json.ObjectMap = .{};
+        try message.put(arena, "type", .{ .string = "message" });
+        try message.put(arena, "role", .{ .string = "assistant" });
+        try message.put(arena, "content", .{ .array = content });
+        if (self.stop_reason) |reason| try message.put(arena, "stop_reason", .{ .string = reason });
+        if (self.input_tokens != null or self.output_tokens != null or self.cache_read != null or self.cache_creation != null) {
+            var usage: std.json.ObjectMap = .{};
+            if (self.input_tokens) |value| try usage.put(arena, "input_tokens", .{ .integer = @intCast(value) });
+            if (self.output_tokens) |value| try usage.put(arena, "output_tokens", .{ .integer = @intCast(value) });
+            if (self.cache_read) |value| try usage.put(arena, "cache_read_input_tokens", .{ .integer = @intCast(value) });
+            if (self.cache_creation) |value| try usage.put(arena, "cache_creation_input_tokens", .{ .integer = @intCast(value) });
+            try message.put(arena, "usage", .{ .object = usage });
+        }
+        return .{ .object = message };
+    }
+
+    /// The same message rendered as the JSON a buffered answer arrives as,
+    /// ready for `parseResponse`.
+    pub fn finish(self: *Stream, allocator: std.mem.Allocator) ![]u8 {
+        return std.json.Stringify.valueAlloc(allocator, try self.finishValue(), .{});
     }
 
     /// The block at `index`, created in index order when it is new. Indices are
@@ -627,27 +645,27 @@ pub const Stream = struct {
         for (self.blocks.items, 0..) |*block, i| {
             if (block.index == index) return block;
             if (block.index > index) {
-                try self.blocks.insert(arena, i, .{ .index = index });
+                try self.blocks.insert(arena, i, Block.init(self.backing, index));
                 return &self.blocks.items[i];
             }
         }
-        try self.blocks.append(arena, .{ .index = index });
+        try self.blocks.append(arena, Block.init(self.backing, index));
         return &self.blocks.items[self.blocks.items.len - 1];
     }
 };
 
-fn blockValue(arena: std.mem.Allocator, block: Block) !std.json.Value {
+fn blockValue(arena: std.mem.Allocator, block: *Block) !std.json.Value {
     if (std.mem.eql(u8, block.kind, "text")) {
         var object: std.json.ObjectMap = .{};
         try object.put(arena, "type", .{ .string = "text" });
-        try object.put(arena, "text", .{ .string = block.text.items });
+        try object.put(arena, "text", .{ .string = block.text.written() });
         return .{ .object = object };
     }
     if (std.mem.eql(u8, block.kind, "thinking")) {
         var object: std.json.ObjectMap = .{};
         try object.put(arena, "type", .{ .string = "thinking" });
-        try object.put(arena, "thinking", .{ .string = block.text.items });
-        if (block.signature.items.len > 0) try object.put(arena, "signature", .{ .string = block.signature.items });
+        try object.put(arena, "thinking", .{ .string = block.text.written() });
+        if (block.signature.written().len > 0) try object.put(arena, "signature", .{ .string = block.signature.written() });
         return .{ .object = object };
     }
     if (std.mem.eql(u8, block.kind, "tool_use")) {
@@ -655,7 +673,7 @@ fn blockValue(arena: std.mem.Allocator, block: Block) !std.json.Value {
         try object.put(arena, "type", .{ .string = "tool_use" });
         try object.put(arena, "id", .{ .string = block.id });
         try object.put(arena, "name", .{ .string = block.name });
-        try object.put(arena, "input", try argumentsObject(arena, block.partial.items));
+        try object.put(arena, "input", try argumentsObject(arena, block.partial.written()));
         return .{ .object = object };
     }
     // Anything else — `redacted_thinking`, a server tool's result — arrived
@@ -664,11 +682,11 @@ fn blockValue(arena: std.mem.Allocator, block: Block) !std.json.Value {
 }
 
 /// Whether an error event describes a server that was busy or briefly broken,
-/// which is the same set of conditions the caller retries a request on.
+/// which is the same set of conditions the caller retries a request on. The
+/// types that mean it live with the codes and words the other protocol reads
+/// the same judgment from; see `transient.zig`.
 pub fn isTransientError(kind: []const u8) bool {
-    return std.mem.eql(u8, kind, "overloaded_error") or
-        std.mem.eql(u8, kind, "rate_limit_error") or
-        std.mem.eql(u8, kind, "api_error");
+    return transient_mod.isTransientErrorKind(kind);
 }
 
 fn integer(value: ?std.json.Value) ?u64 {
@@ -737,6 +755,30 @@ test "a request hoists the system prompt, merges tool results and maps the tools
     // A schema without a type is refused by the API, so one is supplied.
     try std.testing.expectEqualStrings("object", tool.get("input_schema").?.object.get("type").?.string);
     try std.testing.expect(tool.get("strict") == null);
+}
+
+test "developer instructions are hoisted with the system prompt" {
+    const a = std.testing.allocator;
+    const messages = [_]openai.Message{
+        .{ .role = "system", .content = "You are zagent.", .reasoning_content = null, .tool_calls = null, .tool_call_id = null },
+        .{ .role = "developer", .content = "Prefer short answers.", .reasoning_content = null, .tool_calls = null, .tool_call_id = null },
+        .{ .role = "user", .content = "go", .reasoning_content = null, .tool_calls = null, .tool_call_id = null },
+    };
+    const body = try buildRequest(a, .{
+        .model = "claude-sonnet-4-5",
+        .max_tokens = 4096,
+        .messages = &messages,
+        .stream = true,
+    });
+    defer a.free(body);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+    defer parsed.deinit();
+    // Both roles stand for the request rather than the conversation, so both
+    // join the system text and neither is sent as a turn the model answers.
+    try std.testing.expectEqualStrings("You are zagent.\n\nPrefer short answers.", parsed.value.object.get("system").?.string);
+    const out = parsed.value.object.get("messages").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), out.len);
+    try std.testing.expectEqualStrings("user", out[0].object.get("role").?.string);
 }
 
 test "recorded blocks are replayed with their signature, and thinking only when asked" {

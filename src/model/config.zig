@@ -25,13 +25,21 @@ pub const ThinkingMode = enum {
 };
 
 /// The most output tokens a request may ask DeepSeek for: its chat models cap
-/// `max_output_tokens` at 8192. The default budget stays inside it, and the
-/// truncation retry in `openai.zig` grows no further.
+/// `max_output_tokens` at 8192. The default budget stays inside it; a reply
+/// the budget cuts off is recovered by continuing it, never by retrying with
+/// a larger one.
 pub const max_output_tokens_ceiling: u32 = 8192;
 
 /// Initial budget per response. Only an endpoint that accepts more than the
 /// ceiling needs a larger value, which `AI_MAX_TOKENS` still provides.
 const default_max_tokens: u32 = max_output_tokens_ceiling;
+
+/// The largest budget `AI_MAX_TOKENS` accepts. Every endpoint caps its output
+/// far below this, and the variable exists for the ones that take more than
+/// the ceiling; this is the line past which a number is a mistake rather than
+/// a large budget. A budget of no tokens at all is refused just as plainly:
+/// one is the smallest request that can answer anything.
+pub const max_tokens_limit: u32 = 1 << 20;
 
 const ConfigFile = struct {
     provider: ?[]u8 = null,
@@ -185,7 +193,11 @@ fn applyConfigValue(allocator: std.mem.Allocator, config: *ConfigFile, key: []co
     } else if (std.ascii.eqlIgnoreCase(key, "AI_PROMPT_CACHE_RETENTION")) {
         try setString(allocator, &config.prompt_cache_retention, value);
     } else if (std.ascii.eqlIgnoreCase(key, "AI_MAX_TOKENS")) {
-        config.max_tokens = std.fmt.parseInt(u32, value, 10) catch default_max_tokens;
+        // A blank value is the setting exported to nothing — unset, like a
+        // blank environment entry. Any other value is the budget the user
+        // asked for and is held to: a silent fallback would size every reply
+        // wrong without saying so.
+        if (value.len > 0) config.max_tokens = try parseMaxTokens(value);
     } else if (std.ascii.eqlIgnoreCase(key, "AI_DEBUG")) {
         config.debug = flagValue(value);
     } else if (std.ascii.eqlIgnoreCase(key, "WEB_SEARCH_URL")) {
@@ -353,6 +365,34 @@ fn resolveU32(
     return file_value orelse fallback;
 }
 
+/// `AI_MAX_TOKENS` as the budget it names: some tokens, but no more than any
+/// endpoint would take.
+fn parseMaxTokens(value: []const u8) !u32 {
+    const parsed = std.fmt.parseInt(u32, value, 10) catch return error.InvalidMaxTokens;
+    return validMaxTokens(parsed);
+}
+
+fn validMaxTokens(value: u32) !u32 {
+    if (value == 0 or value > max_tokens_limit) return error.InvalidMaxTokens;
+    return value;
+}
+
+/// The output budget, from the environment or the file, held to the same rule
+/// wherever it comes from. Unlike `resolveU32`, a value that does not parse is
+/// not quietly replaced by the fallback: the budget sizes every reply, and
+/// `AI_THINKING` sets the house style — say what is wrong at startup.
+fn resolveMaxTokens(
+    allocator: std.mem.Allocator,
+    env: *const std.process.Environ.Map,
+    file_value: ?u32,
+) !u32 {
+    const raw = try envVarOwned(allocator, env, "AI_MAX_TOKENS") orelse
+        return validMaxTokens(file_value orelse default_max_tokens);
+    defer allocator.free(raw);
+    if (raw.len == 0) return validMaxTokens(file_value orelse default_max_tokens);
+    return parseMaxTokens(raw);
+}
+
 /// The client appends its protocol's path ("/responses" or "/messages") to the
 /// base URL, so a trailing slash here would produce a doubled separator. Takes
 /// ownership of `url`.
@@ -444,13 +484,7 @@ fn resolve(
     };
     errdefer allocator.free(api_key);
 
-    const max_tokens = try resolveU32(
-        allocator,
-        env,
-        &.{"AI_MAX_TOKENS"},
-        file_config.max_tokens,
-        default_max_tokens,
-    );
+    const max_tokens = try resolveMaxTokens(allocator, env, file_config.max_tokens);
 
     // The environment wins over the file, as it does for every other setting:
     // `AI_DEBUG=0 zagent --debug` is a trace anyway, because the flag is read
@@ -1320,6 +1354,36 @@ test "a config file key disables autodetection" {
     try std.testing.expectEqualStrings("https://api.openai.com/v1", config.base_url);
     try std.testing.expectEqualStrings("gpt-4o-mini", config.model);
     try std.testing.expectEqualStrings("sk-file", config.api_key);
+}
+
+test "an out-of-range max tokens budget is reported, not silently replaced" {
+    const allocator = std.testing.allocator;
+    // Zero answers nothing, text is not a count, and a number past any
+    // endpoint's own cap is a mistake rather than a large budget. Each is
+    // reported at startup the way an unknown thinking mode is.
+    for ([_][]const u8{ "0", "abc", "-1", "4294967295", "1048577" }) |asked| {
+        var env = try testEnv(allocator, &.{.{ "AI_MAX_TOKENS", asked }});
+        defer env.deinit();
+        var file_config = ConfigFile{};
+        defer file_config.deinit(allocator);
+        try std.testing.expectError(error.InvalidMaxTokens, resolve(allocator, &file_config, &env));
+    }
+    // The file is held to the same rule as the environment.
+    for ([_][]const u8{ "0", "abc" }) |asked| {
+        var env = try testEnv(allocator, &.{});
+        defer env.deinit();
+        var file_config = ConfigFile{};
+        defer file_config.deinit(allocator);
+        try std.testing.expectError(error.InvalidMaxTokens, applyConfigValue(allocator, &file_config, "AI_MAX_TOKENS", asked));
+    }
+    // An endpoint that takes more than the ceiling still gets to say so.
+    var env = try testEnv(allocator, &.{.{ "AI_MAX_TOKENS", "16384" }});
+    defer env.deinit();
+    var file_config = ConfigFile{};
+    defer file_config.deinit(allocator);
+    const config = try resolve(allocator, &file_config, &env);
+    defer config.deinit();
+    try std.testing.expectEqual(@as(u32, 16384), config.max_tokens);
 }
 
 test "max tokens prefer the environment" {

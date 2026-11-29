@@ -1,0 +1,218 @@
+//! Parsing both wire protocols have in common.
+//!
+//! `openai.zig` and `anthropic.zig` read answers whose members differ only in
+//! spelling: a string field, a usage counter, the calls a reply makes, the
+//! reason it stopped. What is identical lives here, so the two readers differ
+//! where the protocols differ — the mapping of content blocks — and nowhere
+//! else. Everything here works on an already-parsed `std.json.Value`, so a
+//! response body is parsed once and read from that one tree.
+const std = @import("std");
+
+/// A string member, or `error.InvalidResponse` for a member that is missing or
+/// not a string. The name of the error is what both parsers have always
+/// reported for a reply that does not shape up.
+pub fn stringField(value: std.json.Value, key: []const u8) ![]const u8 {
+    if (value != .object) return error.InvalidResponse;
+    return stringValue(value.object.get(key)) orelse error.InvalidResponse;
+}
+
+/// A string held by a value, or null when the value is absent or not a string.
+pub fn stringValue(value: ?std.json.Value) ?[]const u8 {
+    const held = value orelse return null;
+    if (held != .string) return null;
+    return held.string;
+}
+
+/// One nonnegative integer counter of a usage object, or null when it is
+/// missing or malformed. Missing counters are zero, never estimates.
+pub fn usageCounter(object: std.json.Value, name: []const u8) ?u64 {
+    if (object != .object) return null;
+    const value = object.object.get(name) orelse return null;
+    if (value != .integer or value.integer < 0) return null;
+    return @intCast(value.integer);
+}
+
+/// Whether a role carries the request's standing instructions rather than the
+/// conversation. Both protocols hoist such text out of the thread: the
+/// Responses API reads it from `instructions`, the Messages API from `system`.
+pub fn carriesInstructions(role: []const u8) bool {
+    return std.mem.eql(u8, role, "system") or std.mem.eql(u8, role, "developer");
+}
+
+/// A tool call as both protocols report it. The id is the call's own (a
+/// `call_id` for Responses, a block `id` for Messages) and is what a result
+/// names; `arguments` is always the call's input as a JSON object's text.
+pub const ToolCallData = struct {
+    id: []const u8,
+    name: []const u8,
+    arguments: []const u8,
+
+    pub fn deinit(self: ToolCallData, allocator: std.mem.Allocator) void {
+        allocator.free(self.id);
+        allocator.free(self.name);
+        allocator.free(self.arguments);
+    }
+};
+
+/// The tool calls of one reply, collected as they are read and owned by the
+/// caller's allocator.
+///
+/// Call ids must be unique within a reply: a result names the call it answers,
+/// and two calls under one id would leave that answer ambiguous. The ids seen
+/// so far are held in a set, so a reply with many calls costs one lookup each
+/// rather than a scan of every call before it.
+pub const CallCollector = struct {
+    allocator: std.mem.Allocator,
+    calls: std.ArrayList(ToolCallData) = .empty,
+    seen: std.StringHashMap(void),
+
+    pub fn init(allocator: std.mem.Allocator) CallCollector {
+        return .{ .allocator = allocator, .seen = .init(allocator) };
+    }
+
+    /// Release every call collected so far. Used on the error path, where the
+    /// partial reply is not handed on.
+    pub fn deinit(self: *CallCollector) void {
+        for (self.calls.items) |call| call.deinit(self.allocator);
+        self.calls.deinit(self.allocator);
+        self.seen.deinit();
+    }
+
+    /// Whether a call with this id was already collected.
+    pub fn has(self: *const CallCollector, id: []const u8) bool {
+        return self.seen.contains(id);
+    }
+
+    /// How many calls have been collected.
+    pub fn count(self: *const CallCollector) usize {
+        return self.calls.items.len;
+    }
+
+    /// Collect one call whose arguments are already the JSON object's text.
+    pub fn add(self: *CallCollector, id: []const u8, name: []const u8, arguments: []const u8) !void {
+        if (self.seen.contains(id)) return error.DuplicateCallId;
+        const owned_args = try self.allocator.dupe(u8, arguments);
+        errdefer self.allocator.free(owned_args);
+        try self.addOwned(id, name, owned_args);
+    }
+
+    /// Collect one call whose arguments are owned by this collector's
+    /// allocator. Ownership moves to the collector on success and stays with
+    /// the caller when the call is refused.
+    pub fn addOwned(self: *CallCollector, id: []const u8, name: []const u8, arguments: []u8) !void {
+        if (self.seen.contains(id)) return error.DuplicateCallId;
+        const owned_id = try self.allocator.dupe(u8, id);
+        errdefer self.allocator.free(owned_id);
+        const owned_name = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(owned_name);
+        // The set's keys are the ids the calls own; both are released by
+        // `deinit`, in one pass over the calls.
+        try self.seen.put(owned_id, {});
+        errdefer _ = self.seen.remove(owned_id);
+        try self.calls.append(self.allocator, .{ .id = owned_id, .name = owned_name, .arguments = arguments });
+    }
+
+    /// Collect one call whose input arrived as a parsed object. The input is
+    /// rendered as the JSON text a call carries only after the id has been
+    /// accepted, so a duplicated id is reported before anything is allocated.
+    pub fn addInput(self: *CallCollector, id: []const u8, name: []const u8, input: std.json.Value) !void {
+        if (self.seen.contains(id)) return error.DuplicateCallId;
+        const arguments = try std.json.Stringify.valueAlloc(self.allocator, input, .{});
+        errdefer self.allocator.free(arguments);
+        try self.addOwned(id, name, arguments);
+    }
+
+    /// The calls as the reply hands them over, or null when it made none.
+    pub fn finish(self: *CallCollector) !?[]ToolCallData {
+        if (self.calls.items.len == 0) return null;
+        return try self.calls.toOwnedSlice(self.allocator);
+    }
+};
+
+/// The reason a reply stopped, as the summary the tool loop reads: a reply the
+/// token limit cut off is `length`, one that made calls is `tool_calls`, and
+/// one that simply ended is `stop`.
+pub fn finishReason(allocator: std.mem.Allocator, truncated: bool, has_calls: bool) ![]u8 {
+    return allocator.dupe(u8, if (truncated) "length" else if (has_calls) "tool_calls" else "stop");
+}
+
+/// A copy of a parsed document in `arena`, strings included: what is kept past
+/// the buffer it was read from has to stop pointing into that buffer.
+///
+/// An event's own parse borrows the event; the block of it the answer keeps is
+/// copied out here, and only it — the rest of the event is free to go.
+pub fn cloneValue(arena: std.mem.Allocator, value: std.json.Value) !std.json.Value {
+    switch (value) {
+        .null, .bool, .integer, .float, .number_string => return value,
+        .string => |text| return .{ .string = try arena.dupe(u8, text) },
+        .array => |items| {
+            var copy: std.json.Array = .init(arena);
+            try copy.ensureTotalCapacity(items.items.len);
+            for (items.items) |item| try copy.append(try cloneValue(arena, item));
+            return .{ .array = copy };
+        },
+        .object => |fields| {
+            var copy: std.json.ObjectMap = .{};
+            try copy.ensureTotalCapacity(arena, fields.count());
+            var it = fields.iterator();
+            while (it.next()) |entry| {
+                try copy.put(arena, try arena.dupe(u8, entry.key_ptr.*), try cloneValue(arena, entry.value_ptr.*));
+            }
+            return .{ .object = copy };
+        },
+    }
+}
+
+/// The recorded items of earlier turns, parsed once and kept.
+///
+/// A reply is stored as the items the server sent, as a serialized document,
+/// and every later request sends those items back. Reading them is what would
+/// parse the whole conversation again on every round of a session; the tree is
+/// kept here instead, so each recording is parsed the first time it is
+/// replayed and never after. The copies held here trade memory for that: one
+/// parsed copy of the recorded turns, for as long as the conversation runs.
+pub const ItemsCache = struct {
+    /// Owns the copies and the trees read out of them.
+    arena: std.heap.ArenaAllocator,
+    entries: std.ArrayList(Entry) = .empty,
+
+    const Entry = struct {
+        hash: u64,
+        /// The recording as it came; the tree is compared against it on a
+        /// lookup, so a recording that changed is parsed again.
+        source: []const u8,
+        value: std.json.Value,
+    };
+
+    pub fn init(allocator: std.mem.Allocator) ItemsCache {
+        return .{ .arena = .init(allocator) };
+    }
+
+    pub fn deinit(self: *ItemsCache) void {
+        self.arena.deinit();
+    }
+
+    /// The parsed items of one recording: the tree kept from an earlier
+    /// request while the recording is unchanged, or a fresh parse kept for the
+    /// requests to come. The tree borrows from this cache and outlives any one
+    /// request.
+    pub fn valueFor(self: *ItemsCache, items: []const u8) !std.json.Value {
+        const hash = std.hash.Wyhash.hash(0, items);
+        for (self.entries.items) |entry| {
+            if (entry.hash == hash and std.mem.eql(u8, entry.source, items)) return entry.value;
+        }
+        const arena = self.arena.allocator();
+        const source = try arena.dupe(u8, items);
+        errdefer arena.free(source);
+        const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, source, .{});
+        try self.entries.append(arena, .{ .hash = hash, .source = source, .value = value });
+        return value;
+    }
+};
+
+/// One recording read through a cache when there is one, and parsed on its own
+/// when there is not.
+pub fn itemsValue(arena: std.mem.Allocator, cache: ?*ItemsCache, items: []const u8) !std.json.Value {
+    if (cache) |cached| return cached.valueFor(items);
+    return std.json.parseFromSliceLeaky(std.json.Value, arena, items, .{});
+}

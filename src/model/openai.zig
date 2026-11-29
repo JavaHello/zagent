@@ -4,6 +4,9 @@ const codex_auth = @import("codex_auth.zig");
 const trace_mod = @import("../debug/trace.zig");
 const anthropic = @import("anthropic.zig");
 const provider = @import("provider.zig");
+const parse_common = @import("parse_common.zig");
+const transient_mod = @import("transient.zig");
+const tools_cache = @import("tools_cache.zig");
 const Config = @import("config.zig").Config;
 const ThinkingMode = @import("config.zig").ThinkingMode;
 pub const tool_schema = @import("../tools/schema.zig");
@@ -156,6 +159,45 @@ test "tool selection distinguishes omitted empty and MCP-only sets" {
     }
 }
 
+test "a cached tool set serves the same build only while its selection is unchanged" {
+    const a = std.testing.allocator;
+    var cache: tools_cache.ToolsCache = .init(a);
+    defer cache.deinit();
+    const x = "{\"name\":\"x\",\"parameters\":{}}";
+    const selection: ToolSelection = .{ .omit = &.{"bash"}, .extra = &.{x} };
+
+    const first = try cache.functionsFor(7, selection, .{});
+    const same = try cache.functionsFor(7, selection, .{});
+    // The second ask of an unchanged selection is the build kept, not a new one.
+    try std.testing.expect(first.ptr == same.ptr);
+
+    // What it serves is what the uncached builder builds.
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const expected = try buildFunctions(arena_state.allocator(), selection, .{});
+    try std.testing.expectEqual(expected.len, first.len);
+    for (expected, first) |want, got| {
+        try std.testing.expectEqualStrings(want.name, got.name);
+    }
+    for (first) |function| try std.testing.expect(!std.mem.eql(u8, function.name, "bash"));
+    try std.testing.expect(std.mem.eql(u8, first[first.len - 1].name, "x"));
+
+    // A bumped generation, or a selection that differs in any of its inputs,
+    // is answered with a fresh build rather than the stale one.
+    const regrown = try cache.functionsFor(8, selection, .{ .rg = true });
+    for (regrown) |function| {
+        try std.testing.expect(std.mem.eql(u8, function.name, "rg") or !std.mem.eql(u8, function.name, "grep"));
+    }
+    const unomitted = try cache.functionsFor(8, .{ .extra = &.{x} }, .{ .rg = true });
+    var saw_bash = false;
+    for (unomitted) |function| {
+        if (std.mem.eql(u8, function.name, "bash")) saw_bash = true;
+    }
+    try std.testing.expect(saw_bash);
+    // A generation that moved on rebuilds even for the selection before it.
+    try std.testing.expect((try cache.functionsFor(9, selection, .{})).len == (try buildFunctions(arena_state.allocator(), selection, .{})).len);
+}
+
 test "tool definitions escape names and descriptions when writing JSON" {
     const a = std.testing.allocator;
     const custom = ToolDefinition{ .name = "custom\"name", .description = "line\n中文", .parameters_json = "{\"type\":\"object\",\"properties\":{}}" };
@@ -168,17 +210,8 @@ test "tool definitions escape names and descriptions when writing JSON" {
     try std.testing.expectEqualStrings(custom.description, tool.get("description").?.string);
 }
 
-pub const ToolCallData = struct {
-    id: []const u8,
-    name: []const u8,
-    arguments: []const u8,
-
-    pub fn deinit(self: ToolCallData, allocator: std.mem.Allocator) void {
-        allocator.free(self.id);
-        allocator.free(self.name);
-        allocator.free(self.arguments);
-    }
-};
+/// A tool call as the reply reports it; the shape both protocols read.
+pub const ToolCallData = parse_common.ToolCallData;
 
 pub const Message = struct {
     role: []const u8,
@@ -412,21 +445,34 @@ const Delivery = struct {
 };
 
 /// What a streaming exchange accumulates while its events arrive: the terminal
-/// body a Responses stream sends outright, or the message a Messages stream has
+/// reply a Responses stream sends outright, or the message a Messages stream has
 /// to be assembled into from its deltas.
 const StreamState = struct {
-    /// Set by the terminal Responses event, which carries the whole reply.
-    completed: ?[]u8 = null,
+    /// Set by the terminal Responses event, which carries the whole reply as
+    /// its `response` object. It is kept as the document it arrived as: the
+    /// reply is read from that one tree, not re-encoded and parsed again.
+    completed: ?std.json.Value = null,
     /// The blocks and counters of a Messages stream.
     messages: anthropic.Stream,
+    /// What one event's parse needs, emptied before the next event. An event's
+    /// JSON is a document per delta, and a long answer sends thousands of
+    /// them: an allocation per event is allocator churn a stream never needs.
+    scratch: std.heap.ArenaAllocator,
+    /// Where the terminal reply is copied to outlive the event it arrived in.
+    kept: std.heap.ArenaAllocator,
 
     fn init(allocator: std.mem.Allocator) StreamState {
-        return .{ .messages = .init(allocator) };
+        return .{
+            .messages = .init(allocator),
+            .scratch = .init(allocator),
+            .kept = .init(allocator),
+        };
     }
 
-    fn deinit(self: *StreamState, allocator: std.mem.Allocator) void {
-        if (self.completed) |body| allocator.free(body);
+    fn deinit(self: *StreamState) void {
         self.messages.deinit();
+        self.scratch.deinit();
+        self.kept.deinit();
     }
 };
 
@@ -500,107 +546,15 @@ fn isTransientStatus(status: std.http.Status) bool {
     };
 }
 
-/// The codes the backends use for "not now, but again in a moment".
-///
-/// They are read from the answer's body because the answer is so often a
-/// successful one: the ChatGPT backend accepts the request, opens the stream,
-/// and only then sheds it, so the status alone (200) says nothing about
-/// whether the model was busy. Every code here is one where sending the same
-/// request again can work; usage and quota limits are not, because waiting out
-/// a billing window is not a retry.
-const transient_error_codes = [_][]const u8{
-    "server_overloaded",
-    "queue_full",
-    "policy_capacity_unavailable",
-    "flex_unavailable",
-    "rate_limit_exceeded",
-    "rate_limit",
-    "retryable_api_error",
-    "connection_timeout",
-    "internal_server_error",
-    "response_stream_disconnected",
-    "overloaded",
-    "timeout",
-};
-
-/// The same failures in the words of a backend that sends no code. Matched
-/// without regard to case: the phrasing is the server's, not this client's.
-const transient_error_phrases = [_][]const u8{
-    "try again later",
-    "at capacity",
-    "overloaded",
-    "temporarily unavailable",
-    "queue is full",
-    "server is busy",
-};
-
-/// How much of a failure body is searched for those words. A backend's refusal
-/// is a line or two; anything longer is not one, and scanning all of it would
-/// cost a request's worth of time on a body that cannot say anything new.
-const max_scanned_error_bytes: usize = 4096;
-
-fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
-    if (needle.len == 0 or needle.len > haystack.len) return false;
-    var i: usize = 0;
-    while (i + needle.len <= haystack.len) : (i += 1) {
-        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
-    }
-    return false;
-}
-
-fn isTransientErrorCode(code: []const u8) bool {
-    for (transient_error_codes) |known| {
-        if (std.ascii.eqlIgnoreCase(code, known)) return true;
-    }
-    return false;
-}
-
-fn isTransientErrorText(text: []const u8) bool {
-    for (transient_error_phrases) |phrase| {
-        if (containsIgnoreCase(text, phrase)) return true;
-    }
-    return false;
-}
-
-/// Whether a failure's body says the server was busy rather than the request
-/// wrong, and is therefore worth sending again.
-///
-/// The prose is searched before the JSON is parsed, so a body that is not JSON
-/// at all is still read for its words. A code is looked for in both shapes the
-/// backends use: an `error` object beside the type, and a whole failed
-/// response whose `error` member is that same object.
-fn isTransientErrorBody(allocator: std.mem.Allocator, body: []const u8) bool {
-    // A refusal is a short answer at the front of the body, and the words of a
-    // web page are not the backend's: a proxy's challenge says "try again
-    // later" about itself, and retrying a turn against it fixes nothing.
-    const head = body[0..@min(body.len, max_scanned_error_bytes)];
-    if (looksLikeHtml(head)) return false;
-    if (isTransientErrorText(head)) return true;
-
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch return false;
-    defer parsed.deinit();
-    if (parsed.value != .object) return false;
-    const holder = blk: {
-        if (parsed.value.object.get("error")) |inner| {
-            if (inner == .object) break :blk inner;
-        }
-        break :blk parsed.value;
-    };
-    for ([_][]const u8{ "code", "type" }) |field| {
-        const value = holder.object.get(field) orelse continue;
-        if (value == .string and isTransientErrorCode(value.string)) return true;
-    }
-    if (holder.object.get("message")) |message| {
-        if (message == .string and isTransientErrorText(message.string)) return true;
-    }
-    return false;
-}
-
-/// Whether the body is a web page rather than the API's own answer.
-fn looksLikeHtml(body: []const u8) bool {
-    const head = body[0..@min(body.len, 256)];
-    return containsIgnoreCase(head, "<html") or containsIgnoreCase(head, "<!doctype html");
-}
+/// Whether a failure is one the network or the server can recover from on
+/// its own. The codes, the words and the error types both protocols use for
+/// it live in `transient.zig`, where that judgment is made in one place and
+/// read from whichever shape a protocol's failure arrives in.
+const isTransientErrorCode = transient_mod.isTransientErrorCode;
+const isTransientErrorText = transient_mod.isTransientErrorText;
+const isTransientErrorBody = transient_mod.isTransientErrorBody;
+const containsIgnoreCase = transient_mod.containsIgnoreCase;
+const looksLikeHtml = transient_mod.looksLikeHtml;
 
 /// The delay a `Retry-After` header asks for, in milliseconds.
 ///
@@ -610,6 +564,9 @@ fn looksLikeHtml(body: []const u8) bool {
 fn parseRetryAfter(value: []const u8) ?i64 {
     const seconds = std.fmt.parseInt(i64, std.mem.trim(u8, value, " \t"), 10) catch return null;
     if (seconds <= 0) return null;
+    // A header the far end controls must not overflow the multiplication
+    // below: a wait this client would cap anyway is answered as the cap.
+    if (seconds > retry_max_delay_ms / 1000) return retry_max_delay_ms;
     return seconds * 1000;
 }
 
@@ -702,6 +659,18 @@ pub const Client = struct {
     /// have every tool. Ignored when `builtin_tools` is set, because an
     /// explicit slice is used unchanged.
     builtin_omit: []const []const u8 = &.{},
+    /// Bumped to say the tool world changed under the client — a reloaded MCP
+    /// registry, a swapped definition list — so the built tool set is stale.
+    /// Anything else is noticed by comparing the selection's own content.
+    tools_generation: u64 = 0,
+    /// The tool set as it was last built, reused while the selection that
+    /// produced it is unchanged. `init` sets it; a client built without one
+    /// simply builds its tools for every request.
+    tools_cache: ?tools_cache.ToolsCache = null,
+    /// The recorded turns of this conversation, parsed once and kept. A
+    /// request replays every earlier turn, and parsing each recording again on
+    /// every round would parse the whole history again, per request.
+    items_cache: ?parse_common.ItemsCache = null,
     /// Set only by tests; see `Transport`.
     transport: ?Transport = null,
     /// Where a debug run records what was sent and what came back. Null unless
@@ -741,6 +710,8 @@ pub const Client = struct {
             .max_tokens = config.max_tokens,
             .protocol = config.protocol,
             .http_error = null,
+            .tools_cache = tools_cache.ToolsCache.init(allocator),
+            .items_cache = parse_common.ItemsCache.init(allocator),
         };
     }
 
@@ -941,10 +912,10 @@ pub const Client = struct {
     }
 
     /// Account before parsing business output, which can fail independently.
-    fn recordResponseUsage(self: *Client, body: []const u8) void {
-        const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, body, .{}) catch return;
-        defer parsed.deinit();
-        self.addUsage(self.parseUsageOf(parsed.value));
+    /// The reply was read as one document, and its counters come out of the
+    /// same tree the business fields do, not a second parse of the same body.
+    fn recordResponseUsage(self: *Client, root: std.json.Value) void {
+        self.addUsage(self.parseUsageOf(root));
     }
 
     /// The token counters of a reply, in the shape this protocol reports them.
@@ -955,19 +926,22 @@ pub const Client = struct {
         };
     }
 
-    /// Parse a complete reply in the shape this protocol sends. Text, calls and
+    /// Read a complete reply in the shape this protocol sends. Text, calls and
     /// the finish reason mean the same thing in both; only the spelling of the
-    /// members differs.
-    fn parseBody(self: *Client, body: []const u8) !ApiResponse {
+    /// members differs. The document was parsed once by the caller, whose tree
+    /// this borrows for as long as the read takes.
+    fn parseBodyValue(self: *Client, root: std.json.Value) !ApiResponse {
         return switch (self.protocol) {
-            .responses => parseResponse(self.allocator, body),
-            .messages => anthropic.parseResponse(self.allocator, body),
+            .responses => parseResponseValue(self.allocator, root),
+            .messages => anthropic.parseResponseValue(self.allocator, root),
         };
     }
 
     pub fn deinit(self: *Client) void {
         if (self.http_error) |message| self.allocator.free(message);
         if (self.credentials) |credentials| credentials.deinit(self.allocator);
+        if (self.tools_cache) |*cache| cache.deinit();
+        if (self.items_cache) |*cache| cache.deinit();
         self.http_client.deinit();
     }
 
@@ -1004,6 +978,14 @@ pub const Client = struct {
         return anthropic.thinkingBudget(self.max_tokens);
     }
 
+    /// The tools a selection offers: the build the cache already holds while
+    /// the selection is unchanged, or a fresh build into `arena` for a client
+    /// that keeps no cache.
+    fn toolFunctions(self: *Client, arena: std.mem.Allocator, selection: ?ToolSelection) ![]const tool_schema.Function {
+        if (self.tools_cache) |*cache| return cache.functionsFor(self.tools_generation, selection, self.search);
+        return buildFunctions(arena, selection, self.search);
+    }
+
     /// The body of one request, in the shape this protocol sends.
     fn buildWireRequest(self: *Client, messages: []const Message, extra_tools: []const []const u8) ![]u8 {
         const selection: ToolSelection = .{ .builtin = self.builtin_tools, .omit = self.builtin_omit, .extra = extra_tools };
@@ -1017,9 +999,10 @@ pub const Client = struct {
                 .model = self.model,
                 .max_tokens = self.max_tokens,
                 .messages = messages,
-                .tools = try buildFunctions(arena, selection, self.search),
+                .tools = try self.toolFunctions(arena, selection),
                 .stream = true,
                 .thinking_budget = self.thinkingBudget(),
+                .items_cache = if (self.items_cache) |*cache| cache else null,
             });
         }
         const codex = self.codex_auth_path != null;
@@ -1033,6 +1016,9 @@ pub const Client = struct {
             .selection = selection,
             .stream = true,
             .search = self.search,
+            .tools_cache = if (self.tools_cache) |*cache| cache else null,
+            .tools_generation = self.tools_generation,
+            .items_cache = if (self.items_cache) |*cache| cache else null,
             .extras = .{
                 .codex = codex,
                 // `reasoning.effort` is a Responses field of its own, so it is
@@ -1252,8 +1238,12 @@ pub const Client = struct {
             defer self.allocator.free(body);
             if (raw) |buffer| buffer.appendSlice(self.allocator, body) catch {};
             self.discardHttpError();
-            self.recordResponseUsage(body);
-            return self.parseBody(body);
+            // The body is parsed once: the usage and the business fields of
+            // the reply are read from the same tree.
+            const parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, body, .{});
+            defer parsed.deinit();
+            self.recordResponseUsage(parsed.value);
+            return self.parseBodyValue(parsed.value);
         }
 
         const uri = try std.Uri.parse(wire.url);
@@ -1327,12 +1317,16 @@ pub const Client = struct {
             defer aw.deinit();
             _ = reader.streamRemaining(&aw.writer) catch {};
             if (raw) |buffer| buffer.appendSlice(self.allocator, aw.written()) catch {};
-            self.recordResponseUsage(aw.written());
             self.last_status = response.head.status;
             // The body decides as well as the status: a failure the server
             // describes as a full queue is worth sending again whatever number
-            // it arrived under.
-            self.recordHttpError(response.head.status, aw.written());
+            // it arrived under. Everything asked of the body — the usage it
+            // reports, its words, its code — is read from one parse of it.
+            var parsed: ?std.json.Parsed(std.json.Value) = std.json.parseFromSlice(std.json.Value, self.allocator, aw.written(), .{}) catch null;
+            defer if (parsed) |*value| value.deinit();
+            const root: std.json.Value = if (parsed) |value| value.value else .{ .null = {} };
+            self.recordResponseUsage(root);
+            self.recordHttpErrorRoot(response.head.status, aw.written(), root);
             return error.ApiError;
         }
 
@@ -1348,9 +1342,13 @@ pub const Client = struct {
                 error.WriteFailed => return error.OutOfMemory,
             };
             if (raw) |buffer| buffer.appendSlice(self.allocator, buffered.written()) catch {};
-            self.recordResponseUsage(buffered.written());
-            return self.parseBody(buffered.written()) catch |err| {
-                if (err == error.ApiError) self.recordHttpError(response.head.status, buffered.written());
+            // The body is parsed once, and its usage and its business fields
+            // are read from that one tree.
+            const parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, buffered.written(), .{});
+            defer parsed.deinit();
+            self.recordResponseUsage(parsed.value);
+            return self.parseBodyValue(parsed.value) catch |err| {
+                if (err == error.ApiError) self.recordHttpErrorRoot(response.head.status, buffered.written(), parsed.value);
                 return err;
             };
         }
@@ -1360,7 +1358,7 @@ pub const Client = struct {
         var data: std.ArrayList(u8) = .empty;
         defer data.deinit(self.allocator);
         var state: StreamState = .init(self.allocator);
-        defer state.deinit(self.allocator);
+        defer state.deinit();
 
         while (true) {
             const avail = reader.buffered();
@@ -1375,15 +1373,17 @@ pub const Client = struct {
                 continue;
             }
             if (raw) |buffer| buffer.appendSlice(self.allocator, avail) catch {};
-            var i: usize = 0;
-            while (i < avail.len) : (i += 1) {
-                const byte = avail[i];
-                if (byte == '\n') {
-                    try self.handleSseLine(line.items, &data, sink, &state);
-                    line.clearRetainingCapacity();
-                } else if (byte != '\r') {
-                    try line.append(self.allocator, byte);
-                }
+            // The buffer is walked by the lines it already holds rather than
+            // by the byte: a line is appended in one piece, and the whole
+            // chunk is handed on without being indexed byte by byte.
+            var rest = avail;
+            while (true) {
+                const end = std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len;
+                try appendSseLine(&line, self.allocator, rest[0..end]);
+                if (end == rest.len) break;
+                try self.handleSseLine(line.items, &data, sink, &state);
+                line.clearRetainingCapacity();
+                rest = rest[end + 1 ..];
             }
             reader.toss(avail.len);
         }
@@ -1395,20 +1395,28 @@ pub const Client = struct {
 
         // A Responses stream hands over its whole reply in the last event; a
         // Messages stream has to be assembled into the message it described.
-        var assembled: ?[]u8 = null;
-        defer if (assembled) |rendered| self.allocator.free(rendered);
-        const final_body = switch (self.protocol) {
+        // Either way the reply is already a parsed document, and is read from
+        // that one tree rather than written out and parsed back.
+        const root: std.json.Value = switch (self.protocol) {
             .responses => state.completed orelse return error.ResponseNotCompleted,
-            .messages => assembled: {
-                assembled = try state.messages.finish(self.allocator);
-                break :assembled assembled.?;
-            },
+            .messages => try state.messages.finishValue(),
         };
-        const parsed = self.parseBody(final_body) catch |err| {
-            if (err == error.ApiError) self.recordHttpError(response.head.status, final_body);
+        return self.parseBodyValue(root) catch |err| {
+            if (err == error.ApiError) self.recordHttpErrorRoot(response.head.status, null, root);
             return err;
         };
-        return parsed;
+    }
+
+    /// Append one line's bytes to the line being assembled, leaving out the
+    /// carriage returns of a `\r\n` ending. A carriage return is not content:
+    /// the JSON of an event cannot hold one outside an escape.
+    fn appendSseLine(line: *std.ArrayList(u8), allocator: std.mem.Allocator, segment: []const u8) !void {
+        var rest = segment;
+        while (std.mem.indexOfScalar(u8, rest, '\r')) |at| {
+            try line.appendSlice(allocator, rest[0..at]);
+            rest = rest[at + 1 ..];
+        }
+        try line.appendSlice(allocator, rest);
     }
 
     fn handleSseLine(
@@ -1459,9 +1467,12 @@ pub const Client = struct {
             return;
         }
 
-        const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, data, .{}) catch return;
-        defer parsed.deinit();
-        const root = parsed.value;
+        // One event's parse goes in the buffer that is emptied for the next:
+        // a long answer is thousands of documents, and each is dropped once
+        // its deltas have been handed on.
+        _ = state.scratch.reset(.retain_capacity);
+        const scratch = state.scratch.allocator();
+        const root = std.json.parseFromSliceLeaky(std.json.Value, scratch, data, .{}) catch return;
         if (root != .object or state.completed != null) return;
 
         // An `error` event is how a stream that was opened and then refused
@@ -1504,10 +1515,12 @@ pub const Client = struct {
             std.mem.eql(u8, kind.string, "response.failed"))) return;
         const response_obj = root.object.get("response") orelse return;
         if (response_obj != .object) return;
-        const encoded = std.json.Stringify.valueAlloc(self.allocator, response_obj, .{}) catch return;
         // Persist usage at the terminal event, even if the connection later fails.
         self.addUsage(parseUsage(response_obj));
-        state.completed = encoded;
+        // The reply is copied out of the event that carried it and kept as the
+        // document it arrived as: the answer is read from this one tree, not
+        // from a re-encoding a later parse would have to undo.
+        state.completed = parse_common.cloneValue(state.kept.allocator(), response_obj) catch return;
     }
 
     /// Report an `error` event, which carries the backend's code and message
@@ -1562,17 +1575,40 @@ pub const Client = struct {
     ///
     /// The status alone is not enough to answer that: the ChatGPT backend sheds
     /// a request it has already accepted, so the answer is a 200 and the
-    /// refusal is in the body.
+    /// refusal is in the body. The body is parsed once here: its words are
+    /// scanned first, and its code and message come out of that one parse.
     fn recordHttpError(self: *Client, status: std.http.Status, body: []const u8) void {
+        var parsed: ?std.json.Parsed(std.json.Value) = std.json.parseFromSlice(std.json.Value, self.allocator, body, .{}) catch null;
+        defer if (parsed) |*value| value.deinit();
+        self.recordHttpErrorRoot(status, body, if (parsed) |value| value.value else .{ .null = {} });
+    }
+
+    /// The same decision for a body the caller has already parsed: `body` is
+    /// its text when there is text to scan, and `root` is the one parse of it
+    /// the code and the message are read from.
+    fn recordHttpErrorRoot(self: *Client, status: std.http.Status, body: ?[]const u8, root: std.json.Value) void {
+        const transient = isTransientStatus(status) or blk: {
+            // A refusal is a short answer at the front of the body, and the
+            // words of a web page are not the backend's: a proxy's challenge
+            // says "try again later" about itself, and retrying a turn against
+            // it fixes nothing.
+            const text = body orelse break :blk transient_mod.isTransientErrorRoot(root);
+            const head = text[0..@min(text.len, transient_mod.max_scanned_error_bytes)];
+            if (looksLikeHtml(head)) break :blk false;
+            if (isTransientErrorText(head)) break :blk true;
+            break :blk transient_mod.isTransientErrorRoot(root);
+        };
+        self.recordHttpFailure(status, apiErrorMessage(self.allocator, root), transient);
+    }
+
+    /// Keep the failure in the shape the caller reports, with the answer to
+    /// whether another attempt may help. Takes over `detail`.
+    fn recordHttpFailure(self: *Client, status: std.http.Status, detail: ?[]u8, transient: bool) void {
         // A failure overwrites the one before it: only the newest request's
         // outcome is being reported.
         if (self.http_error) |previous| self.allocator.free(previous);
-        self.http_error = null;
-        self.retryable_status = isTransientStatus(status) or isTransientErrorBody(self.allocator, body);
-
-        const detail = tryParseApiErrorMessage(self.allocator, body);
         defer if (detail) |message| self.allocator.free(message);
-
+        self.retryable_status = transient;
         self.http_error = if (detail) |message|
             std.fmt.allocPrint(
                 self.allocator,
@@ -1625,12 +1661,14 @@ fn buildInput(
     /// Where the standing instructions go, when this request carries them in a
     /// member of their own instead of in the input.
     instructions: ?*std.Io.Writer.Allocating,
+    /// Where recorded turns are read from when the caller keeps them parsed.
+    items_cache: ?*parse_common.ItemsCache,
 ) ![]const InputItem {
     var input: std.ArrayList(InputItem) = .empty;
     for (messages) |message| {
         if (message.response_items) |items| {
             // Replay opaque items intact, including encrypted reasoning and IDs.
-            const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, items, .{});
+            const parsed = try parse_common.itemsValue(arena, items_cache, items);
             if (parsed != .array) return error.InvalidResponseItems;
             // Content blocks from the other protocol are not Responses items,
             // so such a turn is rebuilt from its summary fields instead.
@@ -1687,10 +1725,8 @@ fn appendTurn(
 }
 
 /// Whether a role carries the request's standing instructions rather than the
-/// conversation.
-fn carriesInstructions(role: []const u8) bool {
-    return std.mem.eql(u8, role, "system") or std.mem.eql(u8, role, "developer");
-}
+/// conversation. The same judgment `anthropic.zig` hoists its system text by.
+const carriesInstructions = parse_common.carriesInstructions;
 
 /// Move an item that carries standing instructions into the request's
 /// `instructions` text, which is where the ChatGPT backend reads it. Answers
@@ -1800,6 +1836,13 @@ const Body = struct {
     selection: ?ToolSelection = null,
     stream: bool = true,
     search: search_tools.SearchBackends = .{},
+    /// Where the tools are taken from when a client keeps them built between
+    /// requests. Null builds them for this request alone.
+    tools_cache: ?*tools_cache.ToolsCache = null,
+    tools_generation: u64 = 0,
+    /// Where recorded turns are read from when a client keeps them parsed
+    /// between requests.
+    items_cache: ?*parse_common.ItemsCache = null,
     extras: Extras = .{},
 };
 
@@ -1862,8 +1905,11 @@ fn buildRequestBody(allocator: std.mem.Allocator, body: Body) ![]u8 {
     // The system text the ChatGPT backend wants in `instructions` is collected
     // while the input is built, from the messages it is not sent in.
     var instructions: std.Io.Writer.Allocating = .init(arena);
-    const input = try buildInput(arena, body.messages, if (body.extras.codex) &instructions else null);
-    const functions = try buildFunctions(arena, body.selection, body.search);
+    const input = try buildInput(arena, body.messages, if (body.extras.codex) &instructions else null, body.items_cache);
+    const functions = if (body.tools_cache) |cache|
+        try cache.functionsFor(body.tools_generation, body.selection, body.search)
+    else
+        try buildFunctions(arena, body.selection, body.search);
     return std.json.Stringify.valueAlloc(allocator, Request{
         .model = body.model,
         .max_output_tokens = if (body.extras.codex) null else body.max_tokens,
@@ -1915,10 +1961,18 @@ pub fn buildFunctions(
             return std.mem.lessThan(u8, a.name, b.name);
         }
     }.lessThan);
-    for (functions.items, 0..) |function, i| {
-        for (functions.items[0..i]) |previous| {
-            if (std.mem.eql(u8, previous.name, function.name)) return error.DuplicateToolName;
+    // One pass to reject a duplicated name: the names are sorted once and
+    // compared side by side, rather than every name against all before it.
+    const names = try arena.alloc([]const u8, functions.items.len);
+    for (functions.items, names) |function, *name| name.* = function.name;
+    std.mem.sort([]const u8, names, {}, struct {
+        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
         }
+    }.lessThan);
+    var i: usize = 1;
+    while (i < names.len) : (i += 1) {
+        if (std.mem.eql(u8, names[i - 1], names[i])) return error.DuplicateToolName;
     }
     return functions.items;
 }
@@ -1931,12 +1985,9 @@ fn isOmitted(omit: []const []const u8, name: []const u8) bool {
     return false;
 }
 
-fn stringField(value: std.json.Value, key: []const u8) ![]const u8 {
-    if (value != .object) return error.InvalidResponse;
-    const item = value.object.get(key) orelse return error.InvalidResponse;
-    if (item != .string) return error.InvalidResponse;
-    return item.string;
-}
+/// A string member of a reply, or `error.InvalidResponse` for one that is
+/// missing or not a string; the shared reader both protocols use.
+const stringField = parse_common.stringField;
 
 fn readFunction(tool: std.json.Value) !tool_schema.Function {
     if (tool != .object) return error.InvalidToolSchema;
@@ -1991,12 +2042,7 @@ fn reasoningText(allocator: std.mem.Allocator, output: std.json.Value) !?[]u8 {
 
 /// Missing or malformed counters are zero, not estimates. A report needs at
 /// least one explicit nonnegative integer counter; an empty object is not one.
-fn usageCounter(object: std.json.Value, name: []const u8) ?u64 {
-    if (object != .object) return null;
-    const value = object.object.get(name) orelse return null;
-    if (value != .integer or value.integer < 0) return null;
-    return @intCast(value.integer);
-}
+const usageCounter = parse_common.usageCounter;
 
 fn parseUsage(root: std.json.Value) ?Usage {
     if (root != .object) return null;
@@ -2022,7 +2068,16 @@ fn parseUsage(root: std.json.Value) ?Usage {
 pub fn parseResponse(allocator: std.mem.Allocator, body: []const u8) !ApiResponse {
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
     defer parsed.deinit();
-    const root = parsed.value;
+    return parseResponseValue(allocator, parsed.value);
+}
+
+/// The same read from an answer already parsed to a document: the text, the
+/// calls and the reason it stopped, as this protocol spells them.
+///
+/// What the two protocols share — reading a string, a counter, the calls and
+/// their uniqueness, the finish reason — is read by `parse_common`; only the
+/// mapping of output items to content is this protocol's own.
+pub fn parseResponseValue(allocator: std.mem.Allocator, root: std.json.Value) !ApiResponse {
     if (root != .object) return error.InvalidResponse;
     if (root.object.get("error")) |api_error| if (api_error != .null) return error.ApiError;
     const status = try stringField(root, "status");
@@ -2040,11 +2095,8 @@ pub fn parseResponse(allocator: std.mem.Allocator, body: []const u8) !ApiRespons
     if (output != .array) return error.InvalidResponse;
     var content: std.Io.Writer.Allocating = .init(allocator);
     defer content.deinit();
-    var calls: std.ArrayList(ToolCallData) = .empty;
-    errdefer {
-        for (calls.items) |call| call.deinit(allocator);
-        calls.deinit(allocator);
-    }
+    var calls: parse_common.CallCollector = .init(allocator);
+    defer calls.deinit();
     for (output.array.items) |item| {
         const kind = try stringField(item, "type");
         const is_message = std.mem.eql(u8, kind, "message");
@@ -2061,14 +2113,7 @@ pub fn parseResponse(allocator: std.mem.Allocator, body: []const u8) !ApiRespons
             const name = try stringField(item, "name");
             const arguments = try stringField(item, "arguments");
             if (id.len == 0 or name.len == 0) return error.InvalidResponse;
-            for (calls.items) |call| if (std.mem.eql(u8, call.id, id)) return error.DuplicateCallId;
-            const owned_id = try allocator.dupe(u8, id);
-            errdefer allocator.free(owned_id);
-            const owned_name = try allocator.dupe(u8, name);
-            errdefer allocator.free(owned_name);
-            const owned_args = try allocator.dupe(u8, arguments);
-            errdefer allocator.free(owned_args);
-            try calls.append(allocator, .{ .id = owned_id, .name = owned_name, .arguments = owned_args });
+            try calls.add(id, name, arguments);
         } else if (is_message) {
             if (!std.mem.eql(u8, try stringField(item, "role"), "assistant")) return error.InvalidResponse;
             const blocks = item.object.get("content") orelse return error.InvalidResponse;
@@ -2083,7 +2128,7 @@ pub fn parseResponse(allocator: std.mem.Allocator, body: []const u8) !ApiRespons
             }
         } else if (!truncated and !std.mem.eql(u8, kind, "reasoning")) return error.UnsupportedOutputItem;
     }
-    if (!truncated and calls.items.len == 0 and content.written().len == 0) return error.EmptyResponse;
+    if (!truncated and calls.count() == 0 and content.written().len == 0) return error.EmptyResponse;
     const text = if (content.written().len > 0) try content.toOwnedSlice() else null;
     errdefer if (text) |value| allocator.free(value);
     // Incomplete output items must not be replayed: a partial call or message
@@ -2104,13 +2149,13 @@ pub fn parseResponse(allocator: std.mem.Allocator, body: []const u8) !ApiRespons
     // be passed back when the next request carries tools.
     const reasoning = try reasoningText(allocator, output);
     errdefer if (reasoning) |value| allocator.free(value);
-    const reason = try allocator.dupe(u8, if (truncated) "length" else if (calls.items.len > 0) "tool_calls" else "stop");
+    const reason = try parse_common.finishReason(allocator, truncated, calls.count() > 0);
     errdefer allocator.free(reason);
     return .{
         .content = text,
         .reasoning_content = reasoning,
         .response_items = raw_items,
-        .tool_calls = if (calls.items.len > 0) try calls.toOwnedSlice(allocator) else null,
+        .tool_calls = try calls.finish(),
         .finish_reason = reason,
         .usage = parseUsage(root),
     };
@@ -2126,11 +2171,11 @@ pub fn extractStringArg(allocator: std.mem.Allocator, arguments_json: []const u8
     return allocator.dupe(u8, val.string);
 }
 
-fn tryParseApiErrorMessage(allocator: std.mem.Allocator, body: []const u8) ?[]const u8 {
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch return null;
-    defer parsed.deinit();
-    if (parsed.value != .object) return null;
-    const err_val = parsed.value.object.get("error") orelse return null;
+/// The server's own message for a failed request, as the answer carries it,
+/// or null when the answer is not shaped like a failure.
+fn apiErrorMessage(allocator: std.mem.Allocator, root: std.json.Value) ?[]u8 {
+    if (root != .object) return null;
+    const err_val = root.object.get("error") orelse return null;
     if (err_val != .object) return null;
     const msg_val = err_val.object.get("message") orelse return null;
     if (msg_val != .string) return null;
@@ -2407,6 +2452,10 @@ test "a retry waits the server's own time when it gave one" {
 
     try std.testing.expectEqual(@as(?i64, 2000), parseRetryAfter("2"));
     try std.testing.expectEqual(@as(?i64, 2000), parseRetryAfter(" 2 "));
+    // A count past the cap is the cap, and the largest number a header can
+    // carry does not overflow its way there: the far end writes this value.
+    try std.testing.expectEqual(@as(?i64, 30_000), parseRetryAfter("31"));
+    try std.testing.expectEqual(@as(?i64, 30_000), parseRetryAfter("9223372036854775807"));
     // A date names a maintenance window rather than a wait, a zero says "now",
     // and a negative count is not a delay at all.
     try std.testing.expectEqual(@as(?i64, null), parseRetryAfter("Wed, 21 Oct 2015 07:28:00 GMT"));
@@ -2448,7 +2497,7 @@ test "an error event ends the stream with the server's own words" {
     var context: u8 = 0;
     const sink = StreamSink{ .context = &context, .onText = UsageTestTransport.onText };
     var state: StreamState = .init(a);
-    defer state.deinit(a);
+    defer state.deinit();
 
     // A stream that was opened and then shed says so in an event of its own.
     const overloaded = "{\"type\":\"error\",\"error\":{\"code\":\"server_overloaded\",\"message\":\"Our servers are currently overloaded. Please try again later.\"}}";
@@ -2717,7 +2766,7 @@ test "sse reasoning deltas reach the sink without counting as answer text" {
     const sink = StreamSink{ .context = &capture, .onText = Capture.onText, .onReasoning = Capture.onReasoning };
 
     var state: StreamState = .init(allocator);
-    defer state.deinit(allocator);
+    defer state.deinit();
 
     // Both shapes the protocol narrates thinking in: the model's own text and
     // the summary a reasoning request asks for.
@@ -2797,7 +2846,7 @@ test "sse deltas stream to the sink and the final event is captured" {
     const sink = StreamSink{ .context = &capture, .onText = Capture.onText };
 
     var state: StreamState = .init(allocator);
-    defer state.deinit(allocator);
+    defer state.deinit();
 
     try client.dispatchSse("{\"type\":\"response.output_text.delta\",\"delta\":\"Hello \"}", sink, &state);
     try client.dispatchSse("{\"type\":\"response.output_text.delta\",\"delta\":\"world\"}", sink, &state);
@@ -2805,7 +2854,7 @@ test "sse deltas stream to the sink and the final event is captured" {
 
     try std.testing.expectEqualStrings("Hello world", capture.seen.items);
     try std.testing.expect(state.completed != null);
-    const parsed = try parseResponse(allocator, state.completed.?);
+    const parsed = try parseResponseValue(allocator, state.completed.?);
     defer parsed.deinit(allocator);
     try std.testing.expectEqualStrings("Hello world", parsed.content.?);
     try std.testing.expectEqual(@as(u64, 12), parsed.usage.?.input_tokens);
@@ -3058,7 +3107,7 @@ test "SSE counts only first terminal usage immediately even when output is inval
     for ([_][]const u8{ "response.completed", "response.incomplete", "response.failed" }) |kind| {
         client.resetTokenCounters();
         var state: StreamState = .init(a);
-        defer state.deinit(a);
+        defer state.deinit();
         try client.dispatchSse("{\"type\":\"response.created\",\"response\":{\"usage\":{\"input_tokens\":900}}}", sink, &state);
         try client.dispatchSse("{\"type\":\"response.in_progress\",\"response\":{\"usage\":{\"input_tokens\":900}}}", sink, &state);
         try client.dispatchSse("{\"type\":\"response.output_text.delta\",\"delta\":\"long text not estimated\"}", sink, &state);
@@ -3074,7 +3123,7 @@ test "SSE counts only first terminal usage immediately even when output is inval
         try std.testing.expectEqual(@as(u64, 1), client.tokenCounts().usage_reports);
         try client.dispatchSse(event, sink, &state);
         try std.testing.expectEqual(@as(u64, 1), client.tokenCounts().usage_reports);
-        try std.testing.expectError(error.InvalidResponse, parseResponse(a, state.completed.?));
+        try std.testing.expectError(error.InvalidResponse, parseResponseValue(a, state.completed.?));
     }
 }
 
