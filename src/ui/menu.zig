@@ -150,14 +150,32 @@ const Form = struct {
     /// allocator of the run it belongs to; the default keeps a form built by a
     /// test that never types from having to name one.
     allocator: std.mem.Allocator = std.heap.page_allocator,
-    /// How tall the form was measured to be, and the width it was measured at.
-    /// Cleared by every key, because a key is what can change what the form
-    /// says and how far the text wraps.
-    measured: ?struct { columns: usize, rows: usize } = null,
+    /// How tall the form was measured to be, the width it was measured at, and
+    /// whether the caret of the typed-into row sat at the end of its text when
+    /// it was measured. Dropped by every key that can change what the form says
+    /// and how far the text wraps — a key that only moves within the text or
+    /// between the rows measures the same thing again. The caret is why its
+    /// place is part of the answer: the typed-into row gives the caret a cell
+    /// of its own, one the text does not have when the caret is at its end.
+    measured: ?struct { columns: usize, rows: usize, caret_at_end: bool } = null,
 
     fn deinit(self: *Form) void {
         self.edit.text.deinit(self.allocator);
         self.edit.text = .empty;
+    }
+
+    /// Drop the measured height: what the form says has changed, so how far it
+    /// wraps has changed with it. Keys that cannot change it — caret moves,
+    /// tab steps, bytes of a key still arriving — leave the answer standing.
+    fn invalidate(self: *Form) void {
+        self.measured = null;
+    }
+
+    /// Whether the caret sits past the last character, where the row draws it
+    /// in a cell of its own. The measured height records this because that
+    /// cell can be what wraps the row onto one more line.
+    fn caretAtEnd(self: *const Form) bool {
+        return self.edit.caret >= self.edit.text.items.len;
     }
 
     const Action = union(enum) {
@@ -178,7 +196,6 @@ const Form = struct {
     };
 
     fn key(self: *Form, byte: u8) !Action {
-        self.measured = null;
         // The free-text row takes the keys it is being typed into: arrows move
         // inside the text there instead of between the rows.
         if (self.typing) return self.editKey(byte);
@@ -219,7 +236,11 @@ const Form = struct {
             '1'...'9' => {
                 const index: usize = byte - '1';
                 if (index >= self.rows()) return .ignore;
-                self.focused().selected = index;
+                const slot = self.focused();
+                if (slot.selected != index) {
+                    slot.selected = index;
+                    self.invalidate();
+                }
             },
             else => return .ignore,
         }
@@ -263,6 +284,7 @@ const Form = struct {
             0x7f, 0x08 => self.deleteBack(),
             // The keys the line editor gives the same meanings to.
             0x15 => {
+                if (self.edit.text.items.len > 0) self.invalidate();
                 self.edit.text.clearRetainingCapacity();
                 self.edit.caret = 0;
             },
@@ -319,14 +341,24 @@ const Form = struct {
 
     /// Hand the bytes of a character that has fully arrived to the text.
     fn releasePending(self: *Form) !void {
-        for (self.edit.pending[0..self.edit.pending_len]) |held| try self.insert(held);
+        const held = self.edit.pending[0..self.edit.pending_len];
         self.edit.pending_len = 0;
+        if (held.len == 0) return;
+        try self.insertBytes(held);
+    }
+
+    /// Put the bytes of one character where the caret is and step over them.
+    /// The bytes go in together: a Chinese character is three insertions'
+    /// worth of shifting otherwise, and one is enough.
+    fn insertBytes(self: *Form, bytes: []const u8) !void {
+        try self.edit.text.insertSlice(self.allocator, self.edit.caret, bytes);
+        self.edit.caret += bytes.len;
+        self.invalidate();
     }
 
     /// Put one byte of text where the caret is and step over it.
     fn insert(self: *Form, byte: u8) !void {
-        try self.edit.text.insert(self.allocator, self.edit.caret, byte);
-        self.edit.caret += 1;
+        try self.insertBytes(&.{byte});
     }
 
     /// The offset the character before `offset` starts at.
@@ -357,6 +389,7 @@ const Form = struct {
         const start = self.codepointStart(self.edit.caret);
         self.edit.text.replaceRangeAssumeCapacity(start, self.edit.caret - start, &.{});
         self.edit.caret = start;
+        self.invalidate();
     }
 
     /// Enter on a row that takes words of the user's own: the keys go to that
@@ -371,6 +404,7 @@ const Form = struct {
         self.edit.slot = self.focus;
         self.edit.caret = @min(self.edit.caret, self.edit.text.items.len);
         self.typing = true;
+        self.invalidate();
     }
 
     /// Esc in that row: back to the rows, with the words kept for another try
@@ -384,6 +418,7 @@ const Form = struct {
         self.escape = .none;
         const slot = self.focused();
         slot.selected = recommendedIndex(slot.options) orelse 0;
+        self.invalidate();
     }
 
     /// Enter in a row being typed into: the words as they stand are the answer.
@@ -401,6 +436,7 @@ const Form = struct {
         self.edit.pending_len = 0;
         self.typing = false;
         self.escape = .none;
+        self.invalidate();
         if (self.onConfirm()) return .{ .supplement = text };
         const index = self.focus;
         const slot = self.focused();
@@ -417,12 +453,20 @@ const Form = struct {
     fn move(self: *Form, delta: isize) Action {
         const slot = self.focused();
         const count: isize = @intCast(slot.rowCount(self.freeText()));
-        slot.selected = @intCast(@mod(@as(isize, @intCast(slot.selected)) + delta, count));
+        const selected: usize = @intCast(@mod(@as(isize, @intCast(slot.selected)) + delta, count));
+        if (slot.selected != selected) {
+            slot.selected = selected;
+            self.invalidate();
+        }
         return .redraw;
     }
 
     fn jump(self: *Form, index: usize) Action {
-        self.focused().selected = index;
+        const slot = self.focused();
+        if (slot.selected != index) {
+            slot.selected = index;
+            self.invalidate();
+        }
         return .redraw;
     }
 
@@ -451,6 +495,9 @@ const Form = struct {
                 return .redraw;
             }
         }
+        // What follows answers a question or submits the form: either way the
+        // form says something new.
+        self.invalidate();
         if (self.onConfirm()) {
             // Submit sends the answers as they stand; the words that go with
             // them are typed into the Supplement row itself.
@@ -569,6 +616,14 @@ const Row = struct {
 /// `max_lines` bounds the height a row may take, and a row that is still not
 /// done when the lines run out ends with an ellipsis: pushing the rows below it
 /// out of the form would hide what the keys act on.
+///
+/// This wrapper and `render.zig`'s `Wrap` both break text into rows and are
+/// kept apart on purpose: a form row is marker-and-sans styling laid out from
+/// a column count, where a tab in an answer or a label is noise the row shows
+/// as one space, while `Wrap` lays out markdown where a tab is alignment and
+/// gets its tab stops. What they must agree on, they do: words break at
+/// spaces, a space a break dropped leaves nothing behind, and text that cannot
+/// break — Chinese, a long path — breaks wherever the line ends.
 fn writeRow(
     w: *std.Io.Writer,
     allocator: std.mem.Allocator,
@@ -577,21 +632,24 @@ fn writeRow(
     indent: usize,
     max_lines: usize,
 ) !Row {
-    return writeRowMarked(w, allocator, spans, columns, indent, max_lines, null);
+    var clean: std.Io.Writer.Allocating = .init(allocator);
+    defer clean.deinit();
+    return writeRowMarked(w, spans, columns, indent, max_lines, null, &clean);
 }
 
 /// `writeRow`, also saying where the first cell of span `mark_span` was drawn.
 /// The row being typed into needs the real cursor on its caret, because the
 /// cell the terminal thinks the cursor is in is where an input method puts its
-/// candidate window.
+/// candidate window. `clean` is scratch space for the sanitised copy of each
+/// span: a caller that draws row after row passes one buffer for them all.
 fn writeRowMarked(
     w: *std.Io.Writer,
-    allocator: std.mem.Allocator,
     spans: []const Span,
     columns: usize,
     indent: usize,
     max_lines: usize,
     mark_span: ?usize,
+    clean: *std.Io.Writer.Allocating,
 ) !Row {
     // The rightmost cell stays empty: a line that fills the terminal leaves it
     // in the pending-wrap state, where the following newline moves down two
@@ -603,8 +661,7 @@ fn writeRowMarked(
     var style: []const u8 = "";
     var clipped = false;
     var mark: ?Cell = null;
-    var clean: std.Io.Writer.Allocating = .init(allocator);
-    defer clean.deinit();
+    clean.clearRetainingCapacity();
     if (limit == 0) {
         // A terminal this narrow has no room for text, and drawing it anyway
         // would wrap the form into rows it never counted.
@@ -824,7 +881,7 @@ fn naturalRows(allocator: std.mem.Allocator, state: *Form, columns: usize) !usiz
     // without a key in between would measure the same thing again. Every key
     // clears the answer, so it is never older than the content it describes.
     if (state.measured) |measured| {
-        if (measured.columns == columns) return measured.rows;
+        if (measured.columns == columns and measured.caret_at_end == state.caretAtEnd()) return measured.rows;
     }
     const focus = state.focus;
     defer state.focus = focus;
@@ -838,7 +895,7 @@ fn naturalRows(allocator: std.mem.Allocator, state: *Form, columns: usize) !usiz
         tallest = @max(tallest, body.lines);
     }
     const rows = @as(usize, @intFromBool(state.tabs() > 1)) + tallest;
-    state.measured = .{ .columns = columns, .rows = rows };
+    state.measured = .{ .columns = columns, .rows = rows, .caret_at_end = state.caretAtEnd() };
     return rows;
 }
 
@@ -1343,8 +1400,23 @@ fn drawBody(
     // The row the keys type into, if this tab has one: a question's free-text
     // row, or the confirmation's Supplement row.
     const editable = state.editRow();
+    const recommended = recommendedIndex(slot.options);
     const shown = @min(visible, count);
     const first = @min(slot.selected -| (shown / 2), count -| shown);
+    // What the rows below hold while they are drawn: one set of buffers for
+    // the whole loop, reused by each row, rather than a set per row. Measuring
+    // the form draws every tab in full, so per-row allocations here are paid
+    // on every key that changes what the form says.
+    var scratch_body: std.Io.Writer.Allocating = .init(allocator);
+    defer scratch_body.deinit();
+    var scratch_caret: std.Io.Writer.Allocating = .init(allocator);
+    defer scratch_caret.deinit();
+    var scratch_after: std.Io.Writer.Allocating = .init(allocator);
+    defer scratch_after.deinit();
+    var scratch_description: std.Io.Writer.Allocating = .init(allocator);
+    defer scratch_description.deinit();
+    var scratch_clean: std.Io.Writer.Allocating = .init(allocator);
+    defer scratch_clean.deinit();
     for (first..first + shown) |i| {
         // A row may take what is left: the focused row is drawn whole before
         // its neighbours get anything, and the caller shrinks the window when
@@ -1355,19 +1427,19 @@ fn drawBody(
         const marker = if (selected) sgr.BOLD_CYAN else "";
         var prefix_buf: [32]u8 = undefined;
         const prefix = try std.fmt.bufPrint(&prefix_buf, "    {s} {d}) ", .{ if (selected) ">" else " ", i + 1 });
-        var body: std.Io.Writer.Allocating = .init(allocator);
-        defer body.deinit();
-        var caret: std.Io.Writer.Allocating = .init(allocator);
-        defer caret.deinit();
-        var after: std.Io.Writer.Allocating = .init(allocator);
-        defer after.deinit();
+        scratch_body.clearRetainingCapacity();
+        const body = &scratch_body.writer;
+        scratch_caret.clearRetainingCapacity();
+        const caret = &scratch_caret.writer;
+        scratch_after.clearRetainingCapacity();
+        const after = &scratch_after.writer;
         var caret_style: []const u8 = "";
         // The style the text after the caret is drawn in: the row's own, with
         // the caret's attribute switched off again for it.
         var style_buf: [64]u8 = undefined;
         var after_style: []const u8 = marker;
-        var description: std.Io.Writer.Allocating = .init(allocator);
-        defer description.deinit();
+        scratch_description.clearRetainingCapacity();
+        const description = &scratch_description.writer;
         if (state.typing and editable == i) {
             // The row being typed into: the words show where they will be
             // answered, and the caret sits in them at a cell of its own, so
@@ -1375,34 +1447,34 @@ fn drawBody(
             // its description, which is what the row asks for until then.
             const text = state.edit.text.items;
             const at = @min(state.edit.caret, text.len);
-            try body.writer.writeAll(text[0..at]);
+            try body.writeAll(text[0..at]);
             if (at < text.len) {
                 const step = term.decodeAt(text, at).len;
-                try caret.writer.writeAll(text[at..][0..step]);
-                try after.writer.writeAll(text[at + step ..]);
+                try caret.writeAll(text[at..][0..step]);
+                try after.writeAll(text[at + step ..]);
                 after_style = try std.fmt.bufPrint(&style_buf, "{s}{s}", .{ sgr.NO_INVERSE, marker });
-            } else try caret.writer.writeAll(" ");
+            } else try caret.writeAll(" ");
             caret_style = sgr.INVERSE;
         } else if (i < slot.options.len) {
             const option = slot.options[i];
-            try body.writer.writeAll(option.label);
-            if (recommendedIndex(slot.options) == i) try body.writer.writeAll(" (recommended)");
-            if (option.description.len > 0) try description.writer.print("  {s}", .{option.description});
-        } else try body.writer.writeAll("Other / 自定义回答");
+            try body.writeAll(option.label);
+            if (recommended == i) try body.writeAll(" (recommended)");
+            if (option.description.len > 0) try description.print("  {s}", .{option.description});
+        } else try body.writeAll("Other / 自定义回答");
 
         const spans = [_]Span{
             .{ .style = marker, .text = prefix },
-            .{ .style = marker, .text = body.written() },
-            .{ .style = if (caret_style.len > 0) caret_style else marker, .text = caret.written() },
-            .{ .style = after_style, .text = after.written() },
-            .{ .style = DIM, .text = description.written() },
+            .{ .style = marker, .text = scratch_body.written() },
+            .{ .style = if (caret_style.len > 0) caret_style else marker, .text = scratch_caret.written() },
+            .{ .style = after_style, .text = scratch_after.written() },
+            .{ .style = DIM, .text = scratch_description.written() },
         };
         // A wrapped label and description line up under the label, past the
         // "   > 1) " marker that tells them apart from the question above.
         // The caret of the row being typed into is the second run after the
         // prefix: where it lands is the cell the real cursor is put on.
         const marked = state.typing and editable == i;
-        const row = try writeRowMarked(w, allocator, &spans, columns, term.width(prefix), remaining, if (marked) 2 else null);
+        const row = try writeRowMarked(w, &spans, columns, term.width(prefix), remaining, if (marked) 2 else null, &scratch_clean);
         if (row.mark) |mark| caret_cell = .{ .line = rows + mark.line, .column = mark.column };
         rows += row.lines;
         if (i == slot.selected) {
