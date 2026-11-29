@@ -73,7 +73,12 @@ pub const Memory = struct {
         };
         errdefer memory.deinit();
         if (memory.path) |file| {
-            load(allocator, io, file, &memory.entries) catch {};
+            load(allocator, io, file, &memory.entries) catch |err| {
+                // The session goes on with empty memory — an aid, not a
+                // dependency — but a file the user keeps notes in that cannot
+                // be read is not something to swallow without a word.
+                reportLoadFailure(allocator, io, file, err);
+            };
         }
         return memory;
     }
@@ -219,6 +224,20 @@ pub const Memory = struct {
         }
     }
 };
+
+/// Say, on the log's own stream, that the memory file could not be read. This
+/// runs while the agent is being built, before anything is drawn over the
+/// terminal, so one line is all the user needs to know their notes are not in
+/// this session.
+fn reportLoadFailure(allocator: std.mem.Allocator, io: std.Io, path: []const u8, err: anyerror) void {
+    const line = std.fmt.allocPrint(
+        allocator,
+        "zagent: memory file '{s}' could not be read: {s}; starting with empty memory\n",
+        .{ path, @errorName(err) },
+    ) catch return;
+    defer allocator.free(line);
+    std.Io.File.stderr().writeStreamingAll(io, line) catch {};
+}
 
 fn resolvePath(allocator: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) !?[]u8 {
     if (env.get("AI_MEMORY_FILE")) |path| {

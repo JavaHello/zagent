@@ -729,8 +729,23 @@ fn writeResources(
         resources.deinit(allocator);
     }
     var extra: usize = 0;
-    collectResources(allocator, io, skill.dir, "", 0, &resources, &extra) catch {};
-    if (resources.items.len == 0) return;
+    // What could not be read is reported at the end of the listing rather than
+    // dropped: the skill itself is all there is to load and its file list is a
+    // bonus, but a directory that will not open is the user's to know about,
+    // and the listing is where they would look for what is bundled.
+    var unreadable = false;
+    const listing = collectResources(allocator, io, skill.dir, "", 0, &resources, &extra, &unreadable);
+    if (listing) |_| {} else |err| {
+        if (resources.items.len == 0) {
+            try w.print("Files bundled with this skill could not be listed ({s}).\n", .{@errorName(err)});
+            return;
+        }
+        unreadable = true;
+    }
+    if (resources.items.len == 0) {
+        if (unreadable) try w.writeAll("Files bundled with this skill could not be listed.\n");
+        return;
+    }
     std.mem.sort([]u8, resources.items, {}, struct {
         fn lessThan(_: void, a: []u8, b: []u8) bool {
             return std.mem.lessThan(u8, a, b);
@@ -739,6 +754,7 @@ fn writeResources(
     try w.writeAll("Files bundled with this skill:\n");
     for (resources.items) |path| try w.print("  {s}\n", .{path});
     if (extra > 0) try w.print("  ... and {d} more\n", .{extra});
+    if (unreadable) try w.writeAll("  (some of the skill's files could not be read)\n");
 }
 
 fn collectResources(
@@ -749,15 +765,24 @@ fn collectResources(
     depth: usize,
     resources: *std.ArrayList([]u8),
     extra: *usize,
+    unreadable: *bool,
 ) !void {
     if (depth > max_resource_depth) return;
     const current = if (prefix.len == 0) base else try std.fs.path.join(allocator, &.{ base, prefix });
     defer if (prefix.len != 0) allocator.free(current);
-    var dir = std.Io.Dir.cwd().openDir(io, current, .{ .iterate = true }) catch return;
+    var dir = std.Io.Dir.cwd().openDir(io, current, .{ .iterate = true }) catch {
+        // A directory that cannot be opened is a fact about the skill's state,
+        // not a crash: it is recorded and the rest is still listed.
+        unreadable.* = true;
+        return;
+    };
     defer dir.close(io);
     var iterator = dir.iterate();
     while (true) {
-        const entry = (iterator.next(io) catch return) orelse break;
+        const entry = (iterator.next(io) catch {
+            unreadable.* = true;
+            break;
+        }) orelse break;
         if (entry.name.len == 0 or entry.name[0] == '.') continue;
         if (prefix.len == 0 and std.mem.eql(u8, entry.name, "SKILL.md")) continue;
         const relative = if (prefix.len == 0)
@@ -767,7 +792,7 @@ fn collectResources(
         switch (entry.kind) {
             .directory => {
                 defer allocator.free(relative);
-                try collectResources(allocator, io, base, relative, depth + 1, resources, extra);
+                try collectResources(allocator, io, base, relative, depth + 1, resources, extra, unreadable);
             },
             .file, .sym_link => {
                 if (resources.items.len >= max_listed_resources) {
