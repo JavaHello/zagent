@@ -141,6 +141,13 @@ fn escapePressed(state: *LinenoiseState, ln: *Linenoise) !void {
     if (!popup_open) try state.refreshLine();
 }
 
+/// The two ends of the wait between ticks: as short as the tick's work makes
+/// it, and as long as an idle prompt may sit through. The slow end is a cap,
+/// not a sleep — whatever happens in the background is at most this late to
+/// the screen when nothing at all has been moving, and a key never waits.
+const tick_fast_ms: i32 = 100;
+const tick_slow_ms: i32 = 500;
+
 fn linenoiseEdit(ln: *Linenoise, in: File, out: File, prompt: []const u8) !?[]const u8 {
     var state = LinenoiseState.init(ln, in, out, prompt);
     defer state.buf.deinit(state.allocator);
@@ -162,13 +169,22 @@ fn linenoiseEdit(ln: *Linenoise, in: File, out: File, prompt: []const u8) !?[]co
 
     // The one byte a reported key stands for, waiting for the loop to act on it.
     var pushed: ?u8 = null;
+    // How long to wait for a key before the tick runs again — the tick's next
+    // due time, tracked by how much it has had to do lately. A tick that
+    // repaints is one with something moving, and more of it is due soon: the
+    // wait stays at the close cadence it always ran at. A run of ticks with
+    // nothing to show is an idle prompt, and the wait doubles up to the slow
+    // end instead of waking ten times a second for nothing. A keypress ends
+    // the wait at once either way.
+    var tick_in_ms: i32 = tick_fast_ms;
 
     while (true) {
         // A question is put to the user in front of this line: hand the
         // terminal over before waiting for a key, keeping what was typed.
         if (try handOff(&state)) return error.Handoff;
         if (ln.tick_callback) |tick| {
-            if (try tick(ln.layout_context)) {
+            const repainted = try tick(ln.layout_context);
+            if (repainted) {
                 // Background repaint is not an edit: do not reopen a popup
                 // just accepted/dismissed between consecutive key presses.
                 if (ln.bottom_anchor) {
@@ -177,11 +193,15 @@ fn linenoiseEdit(ln: *Linenoise, in: File, out: File, prompt: []const u8) !?[]co
                     try state.refreshLine();
                 }
             }
+            tick_in_ms = if (repainted) tick_fast_ms else @min(tick_in_ms * 2, tick_slow_ms);
             // A key already waiting in `pushed` is read at once: polling for
             // the next one would hold it back until the user typed again.
             if (pushed == null and @import("builtin").os.tag != .windows) {
                 var fds = [_]std.posix.pollfd{.{ .fd = in.handle, .events = std.posix.POLL.IN, .revents = 0 }};
-                if (try std.posix.poll(&fds, 100) == 0) continue;
+                if (try std.posix.poll(&fds, tick_in_ms) == 0) continue;
+                // A key is on its way: back to the close cadence, where the
+                // edits it makes are drawn as they land.
+                tick_in_ms = tick_fast_ms;
             }
         }
         // The wait above may have been woken by a question rather than by an
