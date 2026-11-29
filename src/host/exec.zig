@@ -8,6 +8,7 @@
 //! program's whole process group is killed — background children included,
 //! which is what a plain `kill` of the program would leave behind.
 const std = @import("std");
+const builtin = @import("builtin");
 const signals = @import("../util/signals.zig");
 
 /// Which of a program's two output streams a chunk came from.
@@ -91,6 +92,9 @@ pub fn run(io: std.Io, allocator: std.mem.Allocator, options: Options, sink: any
         .pgid = 0,
     });
     defer _ = killGroup(&child, io);
+    // What the program's own exit and the group's remains are keyed on: its
+    // pid, held here because the child forgets it once it is reaped.
+    const child_pid = child.id.?;
 
     var multi_buffer: std.Io.File.MultiReader.Buffer(2) = undefined;
     var multi: std.Io.File.MultiReader = undefined;
@@ -117,6 +121,15 @@ pub fn run(io: std.Io, allocator: std.mem.Allocator, options: Options, sink: any
         if (expired(deadline, io)) return .{ .term = .{ .unknown = 0 }, .timed_out = true };
     }
 
+    // The program is done when its output is done: everything that had the
+    // pipes has closed them. What it has to say for itself is its exit, and
+    // that is taken before any signal goes out — see `reapByDeadline`. What
+    // else is left in the group is work the program backgrounded: it cannot
+    // report anything, and it must not outlive the call that made it.
+    if (reapByDeadline(&child, io, deadline)) |term| {
+        std.posix.kill(-child_pid, .KILL) catch {};
+        return .{ .term = term };
+    }
     return .{ .term = killGroup(&child, io) orelse .{ .unknown = 1 } };
 }
 
@@ -142,11 +155,65 @@ fn drain(io: std.Io, multi: *std.Io.File.MultiReader, sink: anytype) !void {
     }
 }
 
-/// Kill and reap the program and whatever is left of its group.
+/// Kill and reap the program and whatever is left of its group. The kill goes
+/// out first, while the child's pid is still held by its corpse and cannot
+/// have been given to anyone else; then the child is reaped and marked as
+/// such. Marking is what makes a caller's clean-up pass safe — every run ends
+/// with one — because a pid is free once its child is reaped, and a second
+/// kill of "its" group could reach whatever process the kernel has since
+/// handed that number to.
 fn killGroup(child: *std.process.Child, io: std.Io) ?std.process.Child.Term {
     const pid = child.id orelse return null;
     std.posix.kill(-pid, .KILL) catch {};
-    return child.wait(io) catch null;
+    const term = child.wait(io) catch null;
+    child.id = null;
+    return term;
+}
+
+/// The program's own exit, taken as soon as it is there and no later than the
+/// deadline. The call is over when the program's output is over, but the exit
+/// it is on its way to is the status worth reporting: a kill that lands
+/// between the last write and the exit is what the kernel reports, turning a
+/// fast program's clean exit into "killed". So the exit is waited for here
+/// without blocking — a program that closed its output and kept running is
+/// still running, and the deadline is what ends it — and only a deadline that
+/// passed gives up and lets the caller kill.
+fn reapByDeadline(child: *std.process.Child, io: std.Io, deadline: std.Io.Timeout) ?std.process.Child.Term {
+    while (true) {
+        if (reapNoHang(child, io)) |term| return term;
+        if (expired(deadline, io)) return null;
+        // Woken by the clock or cancelled outright; a cancelled wait still
+        // leaves the kill to the caller, which is where it belongs.
+        std.Io.sleep(io, .fromMilliseconds(2), .awake) catch return null;
+    }
+}
+
+/// The exit, if the program has had one: `null` says it is still going. A
+/// reap this way leaves the pipe handles to close here too, since the wait
+/// that would have closed them on the way out is the one being replaced.
+fn reapNoHang(child: *std.process.Child, io: std.Io) ?std.process.Child.Term {
+    const pid = child.id orelse return null;
+    var status: if (builtin.link_libc) c_int else i32 = undefined;
+    const rc = std.posix.system.waitpid(pid, &status, std.posix.W.NOHANG);
+    switch (std.posix.errno(rc)) {
+        .SUCCESS => {},
+        .INTR => return null,
+        // The child is gone from under us; say nothing rather than guess.
+        else => {
+            child.id = null;
+            return .{ .unknown = 1 };
+        },
+    }
+    // Zero from `W.NOHANG` is not an exit: the program has not had one yet.
+    if (rc == 0) return null;
+    if (child.stdin) |stdin| stdin.close(io);
+    child.stdin = null;
+    if (child.stdout) |stdout| stdout.close(io);
+    child.stdout = null;
+    if (child.stderr) |stderr| stderr.close(io);
+    child.stderr = null;
+    child.id = null;
+    return std.Io.Threaded.statusToTerm(@bitCast(status));
 }
 
 // ---------------------------------------------------------------------------
