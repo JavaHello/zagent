@@ -22,15 +22,23 @@ pub const default_timeout_seconds: u32 = 10 * std.time.s_per_min;
 /// The body is the text the command printed: the sanitised and normalised
 /// stdout, then stderr under a label of its own, so a line read back later is
 /// never two streams run together — and a progress bar redrawn in place is not
-/// one line per redraw. It is the whole of what the command said, held in this
-/// process until the command ends: a long output is trimmed by the cache every
-/// tool's result goes through, not here, so what this collector keeps is what
-/// the machine can hold, and a command that never stops printing is ended by
-/// the deadline rather than by a limit on what it may say.
+/// one line per redraw. A long output is trimmed by the cache every tool's
+/// result goes through, not here; what is bounded here is only how much this
+/// process will hold for a command that never stops printing. Past the ceiling
+/// the rest is drained and dropped — the pipe still has to be emptied for the
+/// command to end — and the body says where it was cut, so a result that stops
+/// early is not read as the command's last word.
+const max_body_bytes: usize = 32 * 1024 * 1024;
+
+/// Stands at the end of a body cut at `max_body_bytes`.
+const truncated_marker = "\n[Output truncated at 32 MiB.]\n";
+
 const Collector = struct {
     allocator: std.mem.Allocator,
     body: std.ArrayList(u8) = .empty,
     labelled: bool = false,
+    /// Whether the ceiling has been reached and everything since dropped.
+    truncated: bool = false,
     /// Sanitising state of each stream: text arrives in pieces, and a sequence
     /// or a character cut in half by a chunk boundary is finished by the next.
     sanitizers: [2]sanitize.Chunked = .{ .{}, .{} },
@@ -81,6 +89,16 @@ const Collector = struct {
 
     fn append(self: *Collector, data: []const u8) !void {
         if (data.len == 0) return;
+        if (self.truncated) return;
+        const room = max_body_bytes - self.body.items.len;
+        if (data.len > room) {
+            // Keep the beginning, say where it stops, and let the rest pass:
+            // what a caller cannot hold is dropped rather than held anyway.
+            try self.body.appendSlice(self.allocator, data[0..room]);
+            self.truncated = true;
+            try self.body.appendSlice(self.allocator, truncated_marker);
+            return;
+        }
         try self.body.appendSlice(self.allocator, data);
     }
 
@@ -212,44 +230,77 @@ fn writeSummary(ctx: tool.Context, w: *std.Io.Writer, arguments: []const u8) !bo
 }
 
 fn run(ctx: tool.Context, arguments: []const u8) !ToolResult {
-    const command = args_mod.requiredString(ctx.allocator, arguments, "command") catch
-        return ctx.refuse("Error: missing 'command' argument");
-    defer ctx.allocator.free(command);
-    const cwd = parseCwd(ctx.allocator, arguments) catch
-        return ctx.refuse("Invalid cwd: it is a directory path, as a string.");
-    defer if (cwd) |path| ctx.allocator.free(path);
-    const timeout_seconds = parseTimeout(ctx.allocator, arguments) catch
-        return ctx.refuse("Invalid timeout_seconds: use a whole number of seconds, at least 1.");
-    return executeShellTimed(ctx.io, ctx.allocator, command, cwd, ctx.env, timeout_seconds);
+    const call = Call.parse(ctx.allocator, arguments) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.MissingCommand => return ctx.refuse("Error: missing 'command' argument"),
+        error.InvalidCwd => return ctx.refuse("Invalid cwd: it is a directory path, as a string."),
+        error.InvalidTimeout => return ctx.refuse("Invalid timeout_seconds: use a whole number of seconds, at least 1."),
+    };
+    defer call.deinit(ctx.allocator);
+    return executeShellTimed(ctx.io, ctx.allocator, call.command, call.cwd, ctx.env, call.timeout_seconds);
 }
 
-/// The directory a call named, owned by the caller, or null when it named none:
-/// the command then runs where this process does. An empty string counts as no
-/// directory, so a model that sends `"cwd": ""` runs in the working directory
-/// rather than being refused for it.
-fn parseCwd(allocator: std.mem.Allocator, arguments: []const u8) !?[]const u8 {
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, arguments, .{});
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidArguments;
-    return args_mod.optionalString(allocator, parsed.value.object.get("cwd"));
-}
+/// One call: its command, the directory it runs in and how long it may run,
+/// read out of a single parse of the arguments.
+///
+/// The three fields are questions about one JSON document, and each used to
+/// read the document again: a call was parsed three times before anything ran.
+/// Which question a bad argument fails is kept distinct, because the message
+/// that refuses the call names it.
+const Call = struct {
+    /// Owned until `deinit`.
+    command: []const u8,
+    /// Where the command runs; null runs it where this process does.
+    cwd: ?[]const u8,
+    timeout_seconds: u32,
+
+    fn parse(allocator: std.mem.Allocator, arguments: []const u8) !Call {
+        const parsed = std.json.parseFromSlice(std.json.Value, allocator, arguments, .{}) catch
+            return error.MissingCommand;
+        defer parsed.deinit();
+        const object = switch (parsed.value) {
+            .object => |object| object,
+            else => return error.MissingCommand,
+        };
+        const command = switch (object.get("command") orelse return error.MissingCommand) {
+            .string => |text| try allocator.dupe(u8, text),
+            else => return error.MissingCommand,
+        };
+        errdefer allocator.free(command);
+        // An empty string counts as no directory, so a model that sends
+        // `"cwd": ""` runs in the working directory rather than being refused
+        // for it.
+        const cwd = args_mod.optionalString(allocator, object.get("cwd")) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidCwd,
+        };
+        errdefer if (cwd) |path| allocator.free(path);
+        return .{
+            .command = command,
+            .cwd = cwd,
+            .timeout_seconds = try parseTimeoutField(object.get("timeout_seconds")),
+        };
+    }
+
+    fn deinit(self: Call, allocator: std.mem.Allocator) void {
+        allocator.free(self.command);
+        if (self.cwd) |path| allocator.free(path);
+    }
+};
 
 /// The deadline a call asked for, in seconds, or the default when it names
-/// none. Arguments that do not parse, and a number below one second, are
-/// refused rather than defaulted: a command that runs longer than the caller
-/// meant is worse than a failed call.
+/// none. A number that is not a whole number of seconds at least one, and a
+/// number of seconds this cannot hold, are refused rather than defaulted: a
+/// command that runs longer than the caller meant is worse than a failed call.
 ///
 /// The tool sets no ceiling of its own — a call may wait as long as it says it
 /// needs, since only the caller knows whether a build outlasts the default.
 /// What is left is the width of the field: a number of seconds this cannot
 /// hold is refused like any other, and no one reaches it.
-fn parseTimeout(allocator: std.mem.Allocator, arguments: []const u8) !u32 {
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, arguments, .{});
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidArguments;
-    const value = parsed.value.object.get("timeout_seconds") orelse return default_timeout_seconds;
-    if (value != .integer or value.integer < 1) return error.InvalidTimeout;
-    return std.math.cast(u32, value.integer) orelse error.InvalidTimeout;
+fn parseTimeoutField(value: ?std.json.Value) !u32 {
+    const field = value orelse return default_timeout_seconds;
+    if (field != .integer or field.integer < 1) return error.InvalidTimeout;
+    return std.math.cast(u32, field.integer) orelse error.InvalidTimeout;
 }
 
 /// One command run at the default deadline, in the working directory: what the
@@ -262,14 +313,14 @@ test "a call's cwd is read from its arguments and shown on its line" {
     const a = std.testing.allocator;
     const arguments = "{\"command\":\"pwd\",\"cwd\":\"src\",\"timeout_seconds\":30}";
 
-    const cwd = (try parseCwd(a, arguments)).?;
+    const cwd = (try cwdOf(a, arguments)).?;
     defer a.free(cwd);
     try std.testing.expectEqualStrings("src", cwd);
     // An empty string is no directory, not one called "": the command runs
     // where this process does.
-    try std.testing.expect((try parseCwd(a, "{\"command\":\"pwd\",\"cwd\":\"\"}")) == null);
+    try std.testing.expect((try cwdOf(a, "{\"command\":\"pwd\",\"cwd\":\"\"}")) == null);
     // A cwd that is not a string is refused rather than guessed at.
-    try std.testing.expectError(error.InvalidArguments, parseCwd(a, "{\"command\":\"pwd\",\"cwd\":7}"));
+    try std.testing.expectError(error.InvalidCwd, cwdOf(a, "{\"command\":\"pwd\",\"cwd\":7}"));
 
     // Where a command runs is part of which command it is, so the line says it.
     const ctx: tool.Context = .{ .io = std.testing.io, .allocator = a };
@@ -292,12 +343,12 @@ test "a call's cwd is read from its arguments and shown on its line" {
 test "a call's deadline is the default when it names none, or whatever longer it named" {
     const a = std.testing.allocator;
     // Silence means the default: the long command is the one that says nothing.
-    try std.testing.expectEqual(@as(u32, 600), try parseTimeout(a, "{\"command\":\"pwd\"}"));
+    try std.testing.expectEqual(@as(u32, 600), try timeoutOf(a, "{\"command\":\"pwd\"}"));
     // Nothing above it is the tool's business: a build that outlasts the
     // default says how long it needs, and the call is honoured rather than
     // capped.
-    try std.testing.expectEqual(@as(u32, 7200), try parseTimeout(a, "{\"command\":\"pwd\",\"timeout_seconds\":7200}"));
-    try std.testing.expectEqual(@as(u32, 604800), try parseTimeout(a, "{\"command\":\"pwd\",\"timeout_seconds\":604800}"));
+    try std.testing.expectEqual(@as(u32, 7200), try timeoutOf(a, "{\"command\":\"pwd\",\"timeout_seconds\":7200}"));
+    try std.testing.expectEqual(@as(u32, 604800), try timeoutOf(a, "{\"command\":\"pwd\",\"timeout_seconds\":604800}"));
     // A deadline is a whole number of seconds, and at least one of them.
     for ([_][]const u8{
         "{\"command\":\"pwd\",\"timeout_seconds\":0}",
@@ -307,8 +358,23 @@ test "a call's deadline is the default when it names none, or whatever longer it
         // Wider than the field it is read into: refused like any other.
         "{\"command\":\"pwd\",\"timeout_seconds\":4294967296}",
     }) |arguments| {
-        try std.testing.expectError(error.InvalidTimeout, parseTimeout(a, arguments));
+        try std.testing.expectError(error.InvalidTimeout, timeoutOf(a, arguments));
     }
+}
+
+/// The directory of one call, owned by the caller, read the way `run` reads
+/// it: out of a single parse of the arguments.
+fn cwdOf(allocator: std.mem.Allocator, arguments: []const u8) !?[]u8 {
+    const call = try Call.parse(allocator, arguments);
+    defer call.deinit(allocator);
+    return if (call.cwd) |path| try allocator.dupe(u8, path) else null;
+}
+
+/// The deadline of one call, read the way `run` reads it.
+fn timeoutOf(allocator: std.mem.Allocator, arguments: []const u8) !u32 {
+    const call = try Call.parse(allocator, arguments);
+    defer call.deinit(allocator);
+    return call.timeout_seconds;
 }
 
 test "a command runs in the directory its call names, and only there" {
@@ -429,7 +495,7 @@ test "both streams reach the result in full, stdout before stderr" {
 test "a command that prints without end is ended by its deadline" {
     const a = std.testing.allocator;
     // Printing slowly keeps the test about the deadline rather than about how
-    // much this machine can hold: what the collector keeps is not bounded.
+    // much the collector keeps: a slow line does not reach the ceiling.
     const result = try executeShellTimed(std.testing.io, a, "while :; do sleep 0.05; printf 'y\\n'; done", null, null, 1);
     defer result.deinit(a);
     try std.testing.expect(result.is_error and result.timed_out);

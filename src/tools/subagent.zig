@@ -15,35 +15,37 @@ pub const spec: tool.Tool = .{
     .delegated = true,
 };
 
-const openai = @import("../model/openai.zig");
 
 fn writeRunName(ctx: tool.Context, w: *std.Io.Writer, arguments: []const u8) !bool {
-    const title = openai.extractStringArg(ctx.allocator, arguments, "title") catch null;
-    defer if (title) |value| ctx.allocator.free(value);
-    const named = if (title) |value| std.mem.trim(u8, value, " \t\r\n") else "";
+    // The call's JSON is read once and the name is built from that reading.
+    // This runs on the call's line and again on the progress line, and each
+    // run used to read the whole document three times over — once per field.
+    const parsed = std.json.parseFromSlice(std.json.Value, ctx.allocator, arguments, .{}) catch return false;
+    defer parsed.deinit();
+    const object = switch (parsed.value) {
+        .object => |object| object,
+        else => return false,
+    };
+
+    const named = std.mem.trim(u8, stringArg(object.get("title")) orelse "", " \t\r\n");
     if (named.len > 0) {
         try writeCallBrief(w, named);
         return true;
     }
-    const id = openai.extractStringArg(ctx.allocator, arguments, "id") catch null;
-    defer if (id) |value| ctx.allocator.free(value);
-    if (id) |value| {
-        const run_id = std.mem.trim(u8, value, " \t\r\n");
-        if (run_id.len > 0) {
-            if (ctx.agent) |agent| {
-                if (agent.findRun(run_id)) |run_state| {
-                    if (run_state.title.len > 0) {
-                        try writeCallBrief(w, run_state.title);
-                        return true;
-                    }
+    const run_id = std.mem.trim(u8, stringArg(object.get("id")) orelse "", " \t\r\n");
+    if (run_id.len > 0) {
+        if (ctx.agent) |agent| {
+            if (agent.findRun(run_id)) |run_state| {
+                if (run_state.title.len > 0) {
+                    try writeCallBrief(w, run_state.title);
+                    return true;
                 }
             }
-            try writeCallBrief(w, run_id);
-            return true;
         }
+        try writeCallBrief(w, run_id);
+        return true;
     }
-    const task = openai.extractStringArg(ctx.allocator, arguments, "task") catch return false;
-    defer ctx.allocator.free(task);
+    const task = stringArg(object.get("task")) orelse return false;
     const trimmed = std.mem.trim(u8, task, " \t\r\n");
     if (trimmed.len == 0) return false;
     try writeCallBrief(w, trimmed);
@@ -56,6 +58,15 @@ fn writeProgress(ctx: tool.Context, buf: *std.Io.Writer.Allocating, arguments: [
     buf.clearRetainingCapacity();
     try buf.writer.writeAll("subagent…");
     return buf.written();
+}
+
+/// A string field of the call's arguments, or null when it named none: absent,
+/// null and a value that is not a string all say the same thing on a run name.
+fn stringArg(value: ?std.json.Value) ?[]const u8 {
+    return switch (value orelse return null) {
+        .string => |text| text,
+        else => null,
+    };
 }
 
 /// Flatten and truncate model-provided run names on a UTF-8 boundary.

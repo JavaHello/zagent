@@ -26,7 +26,12 @@ pub fn parseReadPage(allocator: std.mem.Allocator, arguments: []const u8) !ReadP
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, arguments, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidArguments;
-    const fields = parsed.value.object;
+    return readPageOf(parsed.value.object);
+}
+
+/// The page out of an arguments object that has already been parsed: the
+/// offsets are questions about one document, and the document is read once.
+fn readPageOf(fields: std.json.ObjectMap) !ReadPage {
     return .{
         .offset = (try optionalUnsigned(fields.get("offset"), 1)) orelse 1,
         .limit = try optionalUnsigned(fields.get("limit"), 1),
@@ -128,10 +133,21 @@ fn writeSummary(ctx: tool.Context, w: *std.Io.Writer, arguments: []const u8) !bo
 }
 
 fn run(ctx: tool.Context, arguments: []const u8) !ToolResult {
-    const path = args_mod.requiredString(ctx.allocator, arguments, "path") catch
+    // The call's JSON is read once: the path and the page are two questions
+    // about one document, and the document is not re-read to answer them.
+    const parsed = std.json.parseFromSlice(std.json.Value, ctx.allocator, arguments, .{}) catch
         return ctx.refuse("Error: missing 'path' argument");
+    defer parsed.deinit();
+    const object = switch (parsed.value) {
+        .object => |object| object,
+        else => return ctx.refuse("Error: missing 'path' argument"),
+    };
+    const path = switch (object.get("path") orelse return ctx.refuse("Error: missing 'path' argument")) {
+        .string => |text| try ctx.allocator.dupe(u8, text),
+        else => return ctx.refuse("Error: missing 'path' argument"),
+    };
     defer ctx.allocator.free(path);
-    const page = parseReadPage(ctx.allocator, arguments) catch return ctx.refuse(
+    const page = readPageOf(object) catch return ctx.refuse(
         "Error: read takes a path plus an optional 'offset' (1-based first line) and 'limit' (line count), both integers of at least 1",
     );
     const result = try readFilePage(ctx.io, ctx.allocator, path, page);
@@ -139,10 +155,11 @@ fn run(ctx: tool.Context, arguments: []const u8) !ToolResult {
     if (result.is_error) return result;
     // Read is the one tool whose output a later call can repeat, so the second
     // copy is folded away here, where the page that was asked for and the
-    // history it repeats are both at hand.
+    // history it repeats are both at hand. The key is hashed from what this
+    // call already parsed: the arguments are one document and are read once.
     defer ctx.allocator.free(result.output);
     return .{
-        .output = try deduplicateReadResult(ctx.allocator, history(ctx), arguments, result.output),
+        .output = try deduplicateKeyed(ctx.allocator, history(ctx), readKeyOf(path, page, result.output), result.output),
         .is_error = false,
     };
 }
@@ -170,23 +187,39 @@ pub fn deduplicateReadResult(
     arguments: []const u8,
     content: []const u8,
 ) ![]u8 {
-    if (try readKey(allocator, arguments, content)) |digest| {
+    return deduplicateKeyed(allocator, messages, try readKey(allocator, arguments, content), content);
+}
+
+/// The same, for a caller that has the key already: `digest` is what the call
+/// that produced `content` hashes to, or null when it cannot be hashed and so
+/// cannot be recognised as a repeat of anything.
+fn deduplicateKeyed(
+    allocator: std.mem.Allocator,
+    messages: []const openai.Message,
+    digest: ?[32]u8,
+    content: []const u8,
+) ![]u8 {
+    if (digest) |key| {
         for (messages, 0..) |message, index| {
             if (!std.mem.eql(u8, message.role, "tool")) continue;
             const id = message.tool_call_id orelse continue;
             const previous_content = (message.tool_result orelse continue).output;
-            // A duplicate marker cannot stand in for a full result.
+            // A duplicate marker cannot stand in for a full result. A length
+            // that differs settles it before any of the bytes are compared.
+            if (previous_content.len != content.len) continue;
             if (!std.mem.eql(u8, previous_content, content)) continue;
             var previous_index = index;
-            while (previous_index > 0) {
+            scan: while (previous_index > 0) {
                 previous_index -= 1;
                 const calls = messages[previous_index].tool_calls orelse continue;
                 for (calls) |previous_call| {
                     if (!std.mem.eql(u8, previous_call.id, id)) continue;
-                    // Only a read can repeat a read.
-                    if (!std.mem.eql(u8, previous_call.name, spec.name)) break;
-                    const previous_key = try readKey(allocator, previous_call.arguments, previous_content) orelse break;
-                    if (std.mem.eql(u8, &digest, &previous_key)) {
+                    // Only a read can repeat a read — and a call id is
+                    // answered once, so the call has been found now and the
+                    // history behind it holds nothing more to find.
+                    if (!std.mem.eql(u8, previous_call.name, spec.name)) break :scan;
+                    const previous_key = try readKey(allocator, previous_call.arguments, previous_content) orelse break :scan;
+                    if (std.mem.eql(u8, &key, &previous_key)) {
                         var content_digest: [32]u8 = undefined;
                         std.crypto.hash.sha2.Sha256.hash(content, &content_digest, .{});
                         const marker = try std.fmt.allocPrint(allocator, duplicate_marker, .{ std.fmt.bytesToHex(content_digest, .lower), id });
@@ -194,7 +227,7 @@ pub fn deduplicateReadResult(
                         allocator.free(marker);
                         return allocator.dupe(u8, content);
                     }
-                    break;
+                    break :scan;
                 }
             }
         }
@@ -202,27 +235,37 @@ pub fn deduplicateReadResult(
     return allocator.dupe(u8, content);
 }
 
-/// Hash the effective read arguments plus output, not the JSON spelling.
-/// Path spelling is intentionally exact: resolving aliases could conflate
-/// paths whose targets change between reads.
+/// The key of a call given as JSON arguments, or null when the arguments name
+/// no page this tool could have read. The arguments are one document and are
+/// read once, however much the key asks of them.
 fn readKey(allocator: std.mem.Allocator, arguments: []const u8, content: []const u8) !?[32]u8 {
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, arguments, .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return null,
     };
     defer parsed.deinit();
-    if (parsed.value != .object) return null;
-    const path = parsed.value.object.get("path") orelse return null;
-    if (path != .string) return null;
-    const page = parseReadPage(allocator, arguments) catch |err| switch (err) {
-        error.OutOfMemory => return err,
+    const object = switch (parsed.value) {
+        .object => |object| object,
         else => return null,
     };
+    const path = object.get("path") orelse return null;
+    if (path != .string) return null;
+    // The path and the page come out of the one parse above: this key is a
+    // question about the call's arguments, and they are one document.
+    const page = readPageOf(object) catch return null;
+    return readKeyOf(path.string, page, content);
+}
+
+/// Hash the effective read arguments plus output — not the JSON spelling: the
+/// path and the page a call named, and what it produced. Path spelling is
+/// intentionally exact: resolving aliases could conflate paths whose targets
+/// change between reads.
+fn readKeyOf(path: []const u8, page: ReadPage, content: []const u8) [32]u8 {
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    hash.update(path.string);
+    hash.update(path);
     // A length prefix prevents a path from being confused with page bytes.
     var fields: [24]u8 = undefined;
-    std.mem.writeInt(u64, fields[0..8], @intCast(path.string.len), .little);
+    std.mem.writeInt(u64, fields[0..8], @intCast(path.len), .little);
     std.mem.writeInt(u64, fields[8..16], @intCast(page.offset), .little);
     // 0 is a limit no caller can ask for, so it marks the page that has none.
     std.mem.writeInt(u64, fields[16..24], @intCast(page.limit orelse 0), .little);

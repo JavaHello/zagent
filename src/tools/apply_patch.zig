@@ -2,7 +2,6 @@ const std = @import("std");
 const diff = @import("../diff/mod.zig");
 const result_mod = @import("result.zig");
 const tool = @import("tool.zig");
-const args_mod = @import("args.zig");
 const util = @import("util.zig");
 
 const ToolResult = result_mod.ToolResult;
@@ -27,7 +26,7 @@ pub const spec: tool.Tool = .{
     .name = "apply_patch",
     .description = "Apply a Git unified diff patch: per file a '--- a/path' header, a '+++ b/path' header, then hunks headed '@@ -old_start,old_count +new_start,new_count @@' whose every line starts with ' ' (context, exactly as the file has it), '-' or '+'. A minimal patch, changing one line of an existing file:\n" ++
         example ++
-        "\nA new file is '--- /dev/null' with '+++ b/path' and a hunk adding every line; a deletion is '+++ /dev/null' with a hunk removing them. The '*** Begin Patch' / '*** Update File: path' sentinel format is not a Git diff and is refused. For one exact block of text, edit is the shorter call: no line numbers and no counts.",
+        "\nA new file is '--- /dev/null' with '+++ b/path' and a hunk adding every line; a deletion is '+++ /dev/null' with a hunk removing them. A patch wrapped in '*** Begin Patch' / '*** End Patch' sentinels is applied from inside that envelope; the block format that writes '*** Update File: path' is not a Git diff and is refused. For one exact block of text, edit is the shorter call: no line numbers and no counts.",
     .parameters_json =
     \\{"type":"object","properties":{"patch":{"type":"string","description":"The Git Unified Diff to apply, with its newlines: one or more file sections, each a header pair `--- a/old_path` and `+++ b/new_path` (`--- /dev/null` creates a file, `+++ /dev/null` deletes one), then hunks headed `@@ -old_start,old_count +new_start,new_count @@` whose lines start with a space for context, `-` for removed and `+` for added text"}},"required":["patch"]}
     ,
@@ -38,18 +37,31 @@ pub const spec: tool.Tool = .{
 };
 
 fn writeSummary(ctx: tool.Context, w: *std.Io.Writer, arguments: []const u8) !bool {
-    const patch = args_mod.requiredString(ctx.allocator, arguments, "patch") catch return false;
-    defer ctx.allocator.free(patch);
-    try diff.render(w, patch);
+    const parsed = patchOf(ctx.allocator, arguments) catch return false;
+    defer parsed.deinit();
+    try diff.render(w, parsed.value.patch);
     return true;
 }
 
 fn run(ctx: tool.Context, arguments: []const u8) !ToolResult {
-    const patch_text = args_mod.requiredString(ctx.allocator, arguments, "patch") catch
+    const parsed = patchOf(ctx.allocator, arguments) catch
         return ctx.refuse("Error: missing 'patch' argument; it has to hold a unified diff");
-    defer ctx.allocator.free(patch_text);
-    return applyPatch(ctx.io, ctx.allocator, patch_text);
+    defer parsed.deinit();
+    return applyPatch(ctx.io, ctx.allocator, parsed.value.patch);
 }
+
+/// The call's one argument, read once. The patch is the whole of what the call
+/// carries — it can be a whole file of changes — so it is taken as what the
+/// parse already holds rather than copied out of it again.
+fn patchOf(allocator: std.mem.Allocator, arguments: []const u8) !std.json.Parsed(Arguments) {
+    return std.json.parseFromSlice(Arguments, allocator, arguments, parse_options);
+}
+
+const Arguments = struct {
+    patch: []const u8,
+};
+
+const parse_options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
 
 /// Apply a unified diff to the files it names.
 ///
