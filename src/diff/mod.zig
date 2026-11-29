@@ -144,9 +144,15 @@ pub fn apply(allocator: std.mem.Allocator, io: std.Io, patch_text: []const u8) !
         allocator.free(stats);
     }
     for (plans.items, 0..) |plan, i| {
+        // Each name is taken before the entry is built: a second dupe that
+        // fails must not strand the first one, which the entry it was meant
+        // for never came to hold.
+        const path = try allocator.dupe(u8, plan.path);
+        errdefer allocator.free(path);
+        const from = if (plan.old_path) |old| try allocator.dupe(u8, old) else null;
         stats[i] = .{
-            .path = try allocator.dupe(u8, plan.path),
-            .from = if (plan.old_path) |old| try allocator.dupe(u8, old) else null,
+            .path = path,
+            .from = from,
             .action = plan.action,
             .added = plan.added,
             .removed = plan.removed,
@@ -369,58 +375,10 @@ fn planFile(
     var source = try readLines(allocator, original);
     defer source.deinit(allocator);
 
-    var out: std.ArrayList([]const u8) = .empty;
+    var out: std.ArrayList(OutLine) = .empty;
     defer out.deinit(allocator);
 
-    // How far the hunks have read into the original, and what the rebuilt file
-    // ends with — which is what decides whether it ends with a newline.
-    var consumed: usize = 0;
-    var ending: Ending = .original;
-    var added: usize = 0;
-    var removed: usize = 0;
-    // The last matched hunk anchors stale line numbers in the same file.
-    var anchor: ?HunkAnchor = null;
-
-    for (file.hunks) |hunk| {
-        // A zero-length old range names the line *before* an insertion.
-        const stated = if (oldSideLen(hunk) == 0)
-            hunk.header.old_start
-        else if (hunk.header.old_start > 0)
-            hunk.header.old_start - 1
-        else
-            0;
-        // `locate` has more than one way to find nothing, and each explains
-        // itself; `describeMiss` is for the one that has nothing to say yet.
-        const already_said = diag.written().len;
-        const at = locate(diag, original_path, source.lines.items, consumed, hunk, stated, anchor) orelse {
-            if (diag.written().len == already_said) describeMiss(diag, original_path, source.lines.items, hunk, stated);
-            return error.BadPatch;
-        };
-        if (oldSideLen(hunk) > 0) anchor = .{ .stated = stated, .actual = at };
-
-        try out.appendSlice(allocator, source.lines.items[consumed..at]);
-        if (at > consumed) ending = .original;
-
-        for (hunk.lines) |line| switch (line.kind) {
-            .context => {
-                try out.append(allocator, line.text);
-                ending = if (line.no_newline) .patched_without_newline else .patched_with_newline;
-            },
-            .remove => removed += 1,
-            .add => {
-                added += 1;
-                try out.append(allocator, line.text);
-                ending = if (line.no_newline) .patched_without_newline else .patched_with_newline;
-            },
-        };
-
-        consumed = at + oldSideLen(hunk);
-    }
-
-    if (consumed < source.lines.items.len) {
-        try out.appendSlice(allocator, source.lines.items[consumed..]);
-        ending = .original;
-    }
+    const outcome = try applyHunks(allocator, diag, original_path, source, file.hunks, &out);
 
     if (action == .deleted and out.items.len != 0) {
         diag.say("the patch deletes '{s}' without removing all of it: a deletion has to account for every line", .{path});
@@ -430,26 +388,10 @@ fn planFile(
     // A deletion writes nothing, so its contents are not built at all.
     var content: ?[]u8 = null;
     if (action != .deleted) {
-        var joined: std.Io.Writer.Allocating = .init(allocator);
-        errdefer joined.deinit();
-
-        const newline: []const u8 = if (source.crlf) "\r\n" else "\n";
-        for (out.items, 0..) |line, i| {
-            if (i > 0) try writeOrFail(&joined.writer, newline);
-            try writeOrFail(&joined.writer, line);
-        }
-        if (out.items.len > 0 and switch (ending) {
-            .original => source.trailing_newline,
-            .patched_with_newline => true,
-            .patched_without_newline => false,
-        }) {
-            try writeOrFail(&joined.writer, newline);
-        }
-
-        content = try joined.toOwnedSlice();
+        content = try joinLines(allocator, out.items, outcome.ending, source.trailing_newline);
     }
 
-    return buildPlan(allocator, path, if (action == .renamed) original_path else null, action, content, added, removed, mode);
+    return buildPlan(allocator, path, if (action == .renamed) original_path else null, action, content, outcome.added, outcome.removed, mode);
 }
 
 /// The plan for one file, taking its own copy of both names.
@@ -464,6 +406,7 @@ fn buildPlan(
     mode: ?u32,
 ) error{OutOfMemory}!Plan {
     const owned_path = try allocator.dupe(u8, path);
+    errdefer allocator.free(owned_path);
     const owned_old = if (old_path) |old| try allocator.dupe(u8, old) else null;
     return .{
         .path = owned_path,
@@ -481,43 +424,180 @@ fn buildPlan(
 /// last came from the patch takes that line's `\ No newline at end of file`.
 const Ending = enum { original, patched_with_newline, patched_without_newline };
 
+/// The two line endings, named so a rebuilt file's choice between them is
+/// visible at the point it is made.
+const crlf_ending: []const u8 = "\r\n";
+const lf_ending: []const u8 = "\n";
+
+/// One line of the rebuilt file: its text, and whether the ending after it is
+/// CRLF. A line copied from the original keeps the ending it had there, so a
+/// file whose lines do not all agree comes back with its untouched lines byte
+/// for byte; a line the patch supplies takes the ending of the original line
+/// it stands by.
+const OutLine = struct {
+    text: []const u8,
+    crlf: bool,
+};
+
+/// Copy a run of the original's lines into the rebuilt file, each keeping the
+/// ending it had there.
+fn copyLines(out: *std.ArrayList(OutLine), allocator: std.mem.Allocator, source: TextFile, from: usize, to: usize) !void {
+    for (from..to) |i| try out.append(allocator, .{ .text = source.lines.items[i], .crlf = source.endings.items[i] });
+}
+
+/// What applying a file's hunks to its lines came to.
+const HunkOutcome = struct {
+    added: usize,
+    removed: usize,
+    ending: Ending,
+};
+
+/// Apply every hunk to the original's lines, in order, or explain which one
+/// does not fit and why. `locate` and `describeMiss` say what they know of a
+/// hunk that matched nothing, so by the time one returns here the diagnosis is
+/// written and only the failure is left to carry.
+fn applyHunks(
+    allocator: std.mem.Allocator,
+    diag: *Diagnostic,
+    path: []const u8,
+    source: TextFile,
+    hunks: []const Hunk,
+    out: *std.ArrayList(OutLine),
+) (error{ OutOfMemory, BadPatch })!HunkOutcome {
+    // How far the hunks have read into the original, and what the rebuilt file
+    // ends with — which is what decides whether it ends with a newline.
+    var consumed: usize = 0;
+    var ending: Ending = .original;
+    var added: usize = 0;
+    var removed: usize = 0;
+    // The ending of the last original line the hunks have gone past.
+    var last_old_crlf: ?bool = null;
+    // The last matched hunk anchors stale line numbers in the same file.
+    var anchor: ?HunkAnchor = null;
+
+    for (hunks) |hunk| {
+        // A zero-length old range names the line *before* an insertion.
+        const stated = if (oldSideLen(hunk) == 0)
+            hunk.header.old_start
+        else if (hunk.header.old_start > 0)
+            hunk.header.old_start - 1
+        else
+            0;
+        // `locate` has more than one way to find nothing, and each explains
+        // itself; `describeMiss` is for the one that has nothing to say yet.
+        const already_said = diag.written().len;
+        const at = locate(diag, path, source.lines.items, consumed, hunk, stated, anchor) orelse {
+            if (diag.written().len == already_said) describeMiss(diag, path, source.lines.items, hunk, stated);
+            return error.BadPatch;
+        };
+        if (oldSideLen(hunk) > 0) anchor = .{ .stated = stated, .actual = at };
+
+        try copyLines(out, allocator, source, consumed, at);
+        if (at > consumed) ending = .original;
+
+        // Where in the original the hunk's old side stands, and the ending of
+        // the last original line it has gone past: a line the patch adds has
+        // none of its own and takes that one.
+        var old_at = at;
+        for (hunk.lines) |line| switch (line.kind) {
+            .context => {
+                try out.append(allocator, .{ .text = line.text, .crlf = source.endings.items[old_at] });
+                last_old_crlf = source.endings.items[old_at];
+                old_at += 1;
+                ending = if (line.no_newline) .patched_without_newline else .patched_with_newline;
+            },
+            .remove => {
+                last_old_crlf = source.endings.items[old_at];
+                old_at += 1;
+                removed += 1;
+            },
+            .add => {
+                added += 1;
+                try out.append(allocator, .{ .text = line.text, .crlf = last_old_crlf orelse source.crlf });
+                ending = if (line.no_newline) .patched_without_newline else .patched_with_newline;
+            },
+        };
+
+        consumed = at + oldSideLen(hunk);
+    }
+
+    if (consumed < source.lines.items.len) {
+        try copyLines(out, allocator, source, consumed, source.lines.items.len);
+        ending = .original;
+    }
+
+    return .{ .added = added, .removed = removed, .ending = ending };
+}
+
+/// The rebuilt file's bytes: the lines joined by the endings they kept or were
+/// given, with a closing newline only for a file that ends with one.
+fn joinLines(allocator: std.mem.Allocator, out: []const OutLine, ending: Ending, trailing_newline: bool) ![]u8 {
+    var joined: std.Io.Writer.Allocating = .init(allocator);
+    errdefer joined.deinit();
+
+    for (out, 0..) |line, i| {
+        if (i > 0) try writeOrFail(&joined.writer, if (out[i - 1].crlf) crlf_ending else lf_ending);
+        try writeOrFail(&joined.writer, line.text);
+    }
+    if (out.len > 0 and switch (ending) {
+        .original => trailing_newline,
+        .patched_with_newline => true,
+        .patched_without_newline => false,
+    }) {
+        try writeOrFail(&joined.writer, if (out[out.len - 1].crlf) crlf_ending else lf_ending);
+    }
+
+    return joined.toOwnedSlice();
+}
+
 /// A file split into lines, borrowing the bytes it was read into.
 const TextFile = struct {
     lines: std.ArrayList([]const u8),
+    /// For each line, whether it was terminated by CRLF rather than LF. A file
+    /// whose lines do not all agree is written back with each line's own
+    /// ending: one ending chosen for the whole file would rewrite every line
+    /// the patch never touched.
+    endings: std.ArrayList(bool),
     /// Whether the last line is terminated.
     trailing_newline: bool,
-    /// Whether the lines are separated by CRLF. The file is written back the
-    /// way it came in: a patch that touches one line of a CRLF file must not
-    /// turn every other line into a change as well.
+    /// Whether any line is separated by CRLF. The ending a line the patch
+    /// supplies takes, for want of an original line to copy one from.
     crlf: bool,
 
     fn deinit(self: *TextFile, allocator: std.mem.Allocator) void {
         self.lines.deinit(allocator);
+        self.endings.deinit(allocator);
     }
 };
 
 /// Split a file into lines. Line endings are not part of a line: they are the
-/// two facts reported alongside, so that a line of a patch is compared as its
-/// text whatever kind of file it came from.
+/// facts reported alongside, so that a line of a patch is compared as its text
+/// whatever kind of file it came from.
 fn readLines(allocator: std.mem.Allocator, content: []const u8) !TextFile {
     var lines: std.ArrayList([]const u8) = .empty;
     errdefer lines.deinit(allocator);
+    var endings: std.ArrayList(bool) = .empty;
+    errdefer endings.deinit(allocator);
 
     var crlf = false;
     var start: usize = 0;
     while (start < content.len) {
         const end = std.mem.indexOfScalarPos(u8, content, start, '\n') orelse content.len;
         var line = content[start..end];
+        var line_crlf = false;
         if (std.mem.endsWith(u8, line, "\r")) {
             line = line[0 .. line.len - 1];
+            line_crlf = true;
             crlf = true;
         }
         try lines.append(allocator, line);
+        try endings.append(allocator, line_crlf);
         start = end + 1;
     }
 
     return .{
         .lines = lines,
+        .endings = endings,
         .trailing_newline = content.len > 0 and std.mem.endsWith(u8, content, "\n"),
         .crlf = crlf,
     };
@@ -532,9 +612,10 @@ fn oldSideLen(hunk: Hunk) usize {
     return count;
 }
 
-/// Whether a hunk's old side is the text of the file at `at`.
-fn matchesAt(lines: []const []const u8, at: usize, hunk: Hunk) bool {
-    const need = oldSideLen(hunk);
+/// Whether a hunk's old side is the text of the file at `at`. `need` is what
+/// `oldSideLen` counted for this hunk, held by the caller so the fallback scan
+/// below does not recount it at every position.
+fn matchesAt(lines: []const []const u8, at: usize, hunk: Hunk, need: usize) bool {
     // Written as a subtraction because `at` comes from a number the patch
     // chose, and `at + need` on a number that large wraps.
     if (at > lines.len or need > lines.len - at) return false;
@@ -577,10 +658,21 @@ fn locate(diag: *Diagnostic, path: []const u8, lines: []const []const u8, consum
         return stated;
     }
 
-    if (stated >= consumed and matchesAt(lines, stated, hunk)) return stated;
+    if (stated >= consumed and matchesAt(lines, stated, hunk, need)) return stated;
     if (anchor) |previous| {
         if (previous.predict(stated)) |predicted| {
-            if (predicted >= consumed and matchesAt(lines, predicted, hunk)) return predicted;
+            if (predicted >= consumed and matchesAt(lines, predicted, hunk, need)) return predicted;
+        }
+    }
+
+    // The first old-side line the hunk looks for: a position whose line is not
+    // that one cannot be a match, and ruling it out here is one comparison
+    // instead of walking the whole old side at every position of the scan.
+    var first_text: []const u8 = "";
+    for (hunk.lines) |line| {
+        if (line.kind != .add) {
+            first_text = line.text;
+            break;
         }
     }
 
@@ -588,7 +680,8 @@ fn locate(diag: *Diagnostic, path: []const u8, lines: []const []const u8, consum
     var second: ?usize = null;
     var at = consumed;
     while (at <= lines.len) : (at += 1) {
-        if (!matchesAt(lines, at, hunk)) continue;
+        if (at < lines.len and !std.mem.eql(u8, lines[at], first_text)) continue;
+        if (!matchesAt(lines, at, hunk, need)) continue;
         if (first == null) {
             first = at;
         } else {
@@ -1131,12 +1224,9 @@ fn parseFile(
         .mode = section.givenMode(),
         .hunks = &.{},
     };
-    errdefer {
-        if (file.old_path) |path| allocator.free(path);
-        if (file.new_path) |path| allocator.free(path);
-        for (file.hunks) |hunk| hunk.deinit(allocator);
-        allocator.free(file.hunks);
-    }
+    // The same cleanup `FilePatch.deinit` does, called by name so the two
+    // cannot drift apart as fields are added to it.
+    errdefer file.deinit(allocator);
 
     const plus_line = cursor.take() orelse {
         diag.say("the patch ends on the '---' on line {d}: a file header needs the '+++ b/path' line that follows it", .{header_number});
@@ -1544,19 +1634,16 @@ fn parseRange(line: []const u8, i: *usize) ?Range {
 /// anything else printed: an escape sequence inside a "source line" is text
 /// here, not a command, and it cannot end the colour early either.
 pub fn render(w: *std.Io.Writer, patch_text: []const u8) !void {
-    // Counted first so that a patch cut short for the terminal says how much of
-    // it was left out, rather than trailing off as though that were all of it.
-    // One line per newline, plus the last line when the text does not end in
-    // one — which is the same walk the loop below makes.
-    const total = lineCount(patch_text);
-
+    // How many lines the whole patch holds is only needed when the terminal's
+    // cap cuts it short, so the count is taken at that point rather than
+    // walked over every patch that draws in full.
     var it = std.mem.splitScalar(u8, patch_text, '\n');
     var drawn: usize = 0;
 
     while (it.next()) |raw| {
         if (raw.len == 0 and it.peek() == null) break; // the text's own last newline
         if (drawn == render_max_lines) {
-            try noteWithheld(w, total - drawn);
+            try noteWithheld(w, lineCount(patch_text) - drawn);
             break;
         }
         drawn += 1;
@@ -1620,8 +1707,8 @@ pub fn renderEdits(w: *std.Io.Writer, path: []const u8, starts: []const ?usize, 
         // in its place.
         const removed_shown = @min(removed, if (removed + added <= per_hunk) per_hunk else per_hunk / 2);
         const added_shown = @min(added, per_hunk - removed_shown);
-        try writeBlock(w, '-', old_text, sgr.DIM ++ sgr.RED, removed_shown);
-        try writeBlock(w, '+', new_text, sgr.GREEN, added_shown);
+        try writeBlock(w, '-', old_text, sgr.DIM ++ sgr.RED, removed_shown, removed);
+        try writeBlock(w, '+', new_text, sgr.GREEN, added_shown, added);
     }
 }
 
@@ -1637,8 +1724,9 @@ fn writeHeader(w: *std.Io.Writer, marker: []const u8, path: []const u8) !void {
 
 /// Draw up to `shown` lines of one block, under the marker that makes each of
 /// them a removal or an addition, and say how many of the block's lines were
-/// held back.
-fn writeBlock(w: *std.Io.Writer, marker: u8, text: []const u8, style: []const u8, shown: usize) !void {
+/// held back. `total` is the block's line count, which the caller already has
+/// from counting the block's text for the hunk header.
+fn writeBlock(w: *std.Io.Writer, marker: u8, text: []const u8, style: []const u8, shown: usize, total: usize) !void {
     var it = std.mem.splitScalar(u8, text, '\n');
     var drawn: usize = 0;
     while (drawn < shown) : (drawn += 1) {
@@ -1646,8 +1734,7 @@ fn writeBlock(w: *std.Io.Writer, marker: u8, text: []const u8, style: []const u8
         if (raw.len == 0 and it.peek() == null) break; // the block's own last newline
         try drawLine(w, marker, stripCarriageReturn(raw), style);
     }
-    const lines = lineCount(text);
-    if (lines > drawn) try noteWithheld(w, lines - drawn);
+    if (total > drawn) try noteWithheld(w, total - drawn);
 }
 
 /// Say how much of a preview the terminal's cap held back. It is drawn rather
@@ -1674,9 +1761,15 @@ fn drawLine(w: *std.Io.Writer, marker: ?u8, line: []const u8, style: []const u8)
     if (marker) |mark| try w.writeByte(mark);
 
     // Cut on a codepoint boundary: half of a UTF-8 sequence would be
-    // printed as an escape, which is noise rather than a shorter line.
+    // printed as an escape, which is noise rather than a shorter line. Only
+    // the tail of one sequence can straddle the cut, so stepping back over the
+    // at most three continuation bytes it can end in finds the boundary —
+    // revalidating the whole prefix per step would cost the square of the cut.
     var cut = @min(line.len, render_max_line_bytes);
-    while (cut > 0 and cut < line.len and !std.unicode.utf8ValidateSlice(line[0..cut])) cut -= 1;
+    if (cut < line.len) {
+        var back: usize = 0;
+        while (back < 3 and cut > 0 and (line[cut] & 0xc0) == 0x80) : (back += 1) cut -= 1;
+    }
     try sanitize.writeSanitized(w, line[0..cut]);
     if (cut < line.len) try w.writeAll("…");
 
@@ -2732,6 +2825,33 @@ test "a CRLF file is written back with its own line endings" {
     // Every line, not just the patched one: a hunk that touched one line must
     // not turn the rest of the file into a change as well.
     try expectFileContent(allocator, &tmp, "dos.txt", "one\r\nTWO\r\n");
+}
+
+test "a file with mixed line endings keeps the untouched lines as they were" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "mixed.txt", .data = "one\r\ntwo\nthree\r\n" });
+
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = try fixturePath(&tmp, &buf);
+
+    const patch = try patchFor(allocator, dir,
+        \\--- {0s}/mixed.txt
+        \\+++ {0s}/mixed.txt
+        \\@@ -1,3 +1,3 @@
+        \\ one
+        \\-two
+        \\+TWO
+        \\ three
+    );
+    defer allocator.free(patch);
+
+    const outcome = try applyOk(allocator, patch);
+    defer outcome.deinit(allocator);
+    // One ending chosen for the whole file would rewrite the CRLF lines the
+    // patch never touched: each line keeps the ending it came with.
+    try expectFileContent(allocator, &tmp, "mixed.txt", "one\r\nTWO\nthree\r\n");
 }
 
 test "two hunks apply with the offsets the first one moved" {
