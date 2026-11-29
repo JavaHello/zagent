@@ -239,11 +239,19 @@ const Wrap = struct {
         try self.ensureLine();
         try self.flushSpaces();
         try self.setStyle(s);
-        var i: usize = 0;
-        while (i < count) : (i += 1) {
-            try self.w.writeAll(glyph);
-            self.col += term.width(glyph);
+        // Written in batches: a rule is one call per cell otherwise, and a
+        // terminal line is easily a hundred cells.
+        var buf: [256]u8 = undefined;
+        var left = count;
+        while (left > 0) {
+            var filled: usize = 0;
+            while (left > 0 and filled + glyph.len <= buf.len) : (left -= 1) {
+                @memcpy(buf[filled..][0..glyph.len], glyph);
+                filled += glyph.len;
+            }
+            try self.w.writeAll(buf[0..filled]);
         }
+        self.col += term.width(glyph) * count;
     }
 
     /// Emit `run`, breaking it at spaces so wrapping happens between words.
@@ -263,7 +271,9 @@ const Wrap = struct {
 
     /// Emit one unbreakable run, hard-splitting it if it cannot fit on a line
     /// by itself. Tabs are expanded here so that every caller gets tab stops
-    /// without having to know about them.
+    /// without having to know about them. `menu.zig`'s row wrapper flattens a
+    /// tab to one space instead — deliberately: see the note on `writeRowMarked`
+    /// for why the two differ and what they still share.
     fn word(self: *Wrap, s: Style, bytes: []const u8) !void {
         var rest = bytes;
         while (std.mem.indexOfScalar(u8, rest, '\t')) |idx| {
@@ -1020,8 +1030,19 @@ pub const Renderer = struct {
         try self.wrap.beginRaw(indent);
         for (0..cols) |c| {
             try self.wrap.setStyle(self.theme.rule);
+            // Batched like `repeat`: one writer call per cell of the rule is
+            // one too many.
+            const glyph = self.theme.rule_glyph;
+            var buf: [256]u8 = undefined;
             var n: usize = 0;
-            while (n < widths[c]) : (n += 1) try self.wrap.w.writeAll(self.theme.rule_glyph);
+            while (n < widths[c]) {
+                var filled: usize = 0;
+                while (n < widths[c] and filled + glyph.len <= buf.len) : (n += 1) {
+                    @memcpy(buf[filled..][0..glyph.len], glyph);
+                    filled += glyph.len;
+                }
+                try self.wrap.w.writeAll(buf[0..filled]);
+            }
             try self.wrap.setStyle(.{});
             if (c + 1 < cols) try self.wrap.writeSpaces(table_gap);
         }
@@ -1232,8 +1253,11 @@ fn parseAlignment(cell: []const u8) ?Alignment {
 
 /// Display width of a cell once rendered, with its markers removed. Measured by
 /// running the real inline scanner into a discarding writer, so the width a
-/// column is sized from cannot drift from what is actually emitted.
+/// column is sized from cannot drift from what is actually emitted. A cell the
+/// scanner has nothing to do in renders as itself, so its width is the width of
+/// its text and no scan is needed.
 fn measureCell(theme: Theme, cell: []const u8) usize {
+    if (isPlainCell(cell)) return term.width(cell);
     var sink: [1]u8 = undefined;
     var discarding: std.Io.Writer.Discarding = .init(&sink);
     var wrap = Wrap{
@@ -1248,6 +1272,25 @@ fn measureCell(theme: Theme, cell: []const u8) usize {
     var scanner = Inline{ .wrap = &wrap, .theme = theme };
     scanner.run(cell) catch {};
     return wrap.col;
+}
+
+/// Whether the inline scanner would pass every byte of the cell through
+/// unchanged. Anything it reacts to — a marker, a control, an escape, an
+/// invalid sequence — sends the cell to the scanner instead; a cell trimmed of
+/// its edge spaces is required too, because the wrapper holds trailing spaces
+/// back and the scanner's width would not count them.
+fn isPlainCell(cell: []const u8) bool {
+    if (cell.len == 0) return true;
+    if (cell[0] == ' ' or cell[cell.len - 1] == ' ') return false;
+    if (!std.unicode.utf8ValidateSlice(cell)) return false;
+    for (cell) |byte| {
+        switch (byte) {
+            0x00...0x1f, 0x7f => return false,
+            '\\', '`', '*', '_', '~', '[', '!' => return false,
+            else => {},
+        }
+    }
+    return true;
 }
 
 /// Render one cell, wrapped at `width`, into `buf`. Returns the bytes written,
@@ -1305,16 +1348,20 @@ fn fitColumns(widths: []usize, avail: usize) void {
     for (widths) |*w| w.* = @max(min_column_width, w.* * room / total);
 
     // Rounding down usually lands under `room`; the floor can push it back
-    // over, so shave the widest column until it fits.
-    while (true) {
-        var sum: usize = 0;
+    // over, so shave the widest column until it fits. Each pass takes as much
+    // as it can from one column, so the passes are bounded by the columns
+    // rather than by how much has to come off.
+    var sum: usize = 0;
+    for (widths) |w| sum += w;
+    while (sum > room) {
         var widest: usize = 0;
         for (widths, 0..) |w, i| {
-            sum += w;
             if (w > widths[widest]) widest = i;
         }
-        if (sum <= room or widths[widest] <= min_column_width) return;
-        widths[widest] -= 1;
+        const shave = @min(sum - room, widths[widest] -| min_column_width);
+        if (shave == 0) return;
+        widths[widest] -= shave;
+        sum -= shave;
     }
 }
 

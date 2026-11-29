@@ -114,6 +114,17 @@ pub const Screen = struct {
     thinking_rows: usize = 0,
     /// The reasoning text as it is drawn. Only the tail is kept.
     thinking: std.ArrayList(u8) = .empty,
+    /// What `thinking` holds, counted by changes: the wrapped rows below are
+    /// good only for the text they were wrapped from.
+    thinking_version: u64 = 0,
+    /// The rows `thinking` wraps to at the panel's width, kept between
+    /// repaints. The panel is redrawn on every poll tick while the model
+    /// thinks, and the text between arrivals of new reasoning does not change.
+    /// The line slices point into `thinking.items` and are dropped by the next
+    /// change to that text.
+    thinking_wrapped: std.ArrayList([]const u8) = .empty,
+    thinking_wrapped_version: u64 = 0,
+    thinking_wrapped_width: usize = 0,
     /// Where a worker publishes reasoning as it arrives. The foreground moves
     /// it into `thinking` and draws it, the way the progress line is published:
     /// a worker never writes to the terminal itself.
@@ -170,6 +181,13 @@ pub const Screen = struct {
             if (m.release) {
                 self.dragging = false;
                 if (self.selection_end > self.selection_start) try self.copySelection();
+            } else {
+                // A drag is redrawn when the pointer lets go rather than at
+                // every motion report: each redraw repaints the whole
+                // viewport, and reports arrive faster than the screen can show
+                // them. The selection is kept as it moves either way, so the
+                // release draws and copies the whole of it.
+                return;
             }
         } else return;
         self.dirty = true;
@@ -311,6 +329,7 @@ pub const Screen = struct {
         self.pending_thinking_rows = 0;
         self.thinking_rows = 0;
         self.thinking.clearRetainingCapacity();
+        self.thinking_version += 1;
         self.pending_thinking.clearRetainingCapacity();
         self.thinking_dirty = false;
         self.dirty = true;
@@ -390,13 +409,17 @@ pub const Screen = struct {
         // makes the next layout draw the whole conversation again.
         if (self.pending_thinking_rows != self.thinking_rows) {
             self.thinking_rows = self.pending_thinking_rows;
-            if (self.thinking_rows == 0) self.thinking.clearRetainingCapacity();
+            if (self.thinking_rows == 0) {
+                self.thinking.clearRetainingCapacity();
+                self.thinking_version += 1;
+            }
             changed = true;
         }
         if (self.pending_thinking.items.len > 0) {
             self.thinking.appendSlice(self.allocator, self.pending_thinking.items) catch {};
             self.pending_thinking.clearRetainingCapacity();
             trimThinking(&self.thinking);
+            self.thinking_version += 1;
             self.thinking_dirty = true;
             changed = true;
         }
@@ -460,6 +483,7 @@ pub const Screen = struct {
         self.row_starts.deinit(self.allocator);
         self.queued.deinit(self.allocator);
         self.thinking.deinit(self.allocator);
+        self.thinking_wrapped.deinit(self.allocator);
         self.pending_thinking.deinit(self.allocator);
     }
 
@@ -593,6 +617,11 @@ pub const Screen = struct {
     }
 
     /// Append to the conversation and show it.
+    ///
+    /// The transcript's newlines reach the terminal as CRLF: the editor turns
+    /// output post-processing off, so the translation cannot be left to the
+    /// terminal here the way a shell's cooked mode would do it, and a write
+    /// that arrives while the editor holds the screen must not staircase.
     pub fn writeLog(self: *Screen, bytes: []const u8) !void {
         if (!self.active or bytes.len == 0) return;
         if (self.buffered) {
@@ -604,7 +633,10 @@ pub const Screen = struct {
         if (self.dirty or repaintPending()) try self.replay();
         try self.transcript.appendSlice(self.allocator, bytes);
         self.trimTranscript();
-        try self.out.writeStreamingAll(self.io, bytes);
+        var buf: [8192]u8 = undefined;
+        var fw = self.out.writerStreaming(self.io, &buf);
+        try writeCrlf(&fw.interface, bytes);
+        try fw.interface.flush();
         self.painted = true;
         self.rendered_len = self.transcript.items.len;
     }
@@ -636,6 +668,7 @@ pub const Screen = struct {
         // The panel belonged to the conversation being left like everything
         // else on the screen, and its rows go back to the log.
         self.thinking.clearRetainingCapacity();
+        self.thinking_version += 1;
         self.pending_thinking.clearRetainingCapacity();
         self.thinking_rows = 0;
         self.pending_thinking_rows = 0;
@@ -704,20 +737,32 @@ pub const Screen = struct {
         const available = self.cols -| 1;
         const indent = thinking_indent[0..@min(thinking_indent.len, available)];
         const width = available - indent.len;
-        var lines = try wrapThinking(self.allocator, self.thinking.items, @max(width, 1));
-        defer lines.deinit(self.allocator);
+        // The wrapping stands until the text or the width changes: the panel
+        // is redrawn on every wake-up while the model thinks, and re-wrapping
+        // unchanged text on each of them is work no one sees.
+        const wrapped_width = @max(width, 1);
+        if (self.thinking_wrapped_version != self.thinking_version or self.thinking_wrapped_width != wrapped_width) {
+            self.thinking_wrapped.deinit(self.allocator);
+            self.thinking_wrapped = wrapThinking(self.allocator, self.thinking.items, wrapped_width) catch |err| {
+                self.thinking_wrapped = .empty;
+                return err;
+            };
+            self.thinking_wrapped_version = self.thinking_version;
+            self.thinking_wrapped_width = wrapped_width;
+        }
+        const lines = self.thinking_wrapped.items;
 
         // The window shows the newest rows; the rest scroll off the top. Blank
         // rows were dropped by the wrapper, since in one row an empty one is a
         // row of the model's thought that is not shown.
-        const shown = @min(rows, lines.items.len);
-        const first = lines.items.len - shown;
+        const shown = @min(rows, lines.len);
+        const first = lines.len - shown;
         const top = self.thinkingTop();
         var row: usize = 0;
         while (row + shown < rows) : (row += 1) {
             try w.print(ansi.ROW_START ++ ansi.CLEAR_LINE, .{top + row});
         }
-        for (lines.items[first..]) |line| {
+        for (lines[first..]) |line| {
             try w.print(ansi.ROW_START ++ ansi.CLEAR_LINE, .{top + row});
             try w.writeAll(ansi.DIM);
             try w.writeAll(indent);
@@ -760,14 +805,7 @@ pub const Screen = struct {
         const w = &fw.interface;
         try w.writeAll(HIDE_CURSOR ++ RESTORE_CURSOR);
         const bytes = self.transcript.items[self.rendered_len..];
-        var start: usize = 0;
-        for (bytes, 0..) |byte, i| {
-            if (byte != '\n') continue;
-            try w.writeAll(bytes[start..i]);
-            try w.writeAll("\r\n");
-            start = i + 1;
-        }
-        try w.writeAll(bytes[start..]);
+        try writeCrlf(w, bytes);
         try w.writeAll(SAVE_CURSOR);
         try w.flush();
         self.painted = true;
@@ -820,30 +858,45 @@ pub const Screen = struct {
         const view_end = if (end_row < offsets.len) offsets[end_row] else self.transcript.items.len;
         const end = if (end_row < offsets.len and view_end > view_start and self.transcript.items[view_end - 1] == '\n') view_end - 1 else view_end;
         const view = self.transcript.items[view_start..end];
-        try restoreRendition(w, self.transcript.items[0..view_start]);
+        // The rendition the viewport starts in is the one the layout recorded
+        // at its first row, not another walk over everything above it.
+        try restoreRendition(w, self.row_starts.sgrBefore(first_row));
+        // Runs of text are written whole; the cursor-state changes cut them —
+        // an escape, a newline, or the edge of the selection. One write per
+        // run rather than per codepoint is what keeps a long replay cheap.
         var index: usize = 0;
+        var run_start: usize = 0;
         var inverse = false;
         while (index < view.len) {
             if (view[index] == 0x1b) {
+                try w.writeAll(view[run_start..index]);
                 const next = escapes.skipAnsiEscape(view, index);
                 try w.writeAll(view[index..next]);
                 if (inverse) try w.writeAll(ansi.INVERSE);
                 index = next;
+                run_start = index;
                 continue;
             }
             const selected = view_start + index >= self.selection_start and view_start + index < self.selection_end;
-            if (selected != inverse) try w.writeAll(if (selected) ansi.INVERSE else ansi.NO_INVERSE);
-            inverse = selected;
+            if (selected != inverse) {
+                try w.writeAll(view[run_start..index]);
+                try w.writeAll(if (selected) ansi.INVERSE else ansi.NO_INVERSE);
+                inverse = selected;
+                run_start = index;
+            }
             const cp = term.decodeAt(view, index);
             if (view[index] == '\n') {
+                try w.writeAll(view[run_start..index]);
                 if (inverse) try w.writeAll(ansi.NO_INVERSE);
                 inverse = false;
                 try w.writeAll("\r\n");
+                index += cp.len;
+                run_start = index;
             } else {
-                try w.writeAll(view[index..][0..cp.len]);
+                index += cp.len;
             }
-            index += cp.len;
         }
+        try w.writeAll(view[run_start..index]);
         if (inverse) try w.writeAll(ansi.NO_INVERSE);
         try w.writeAll(SAVE_CURSOR);
         try w.print(ansi.ROW_START ++ ansi.CLEAR_SCREEN_END, .{top});
@@ -1000,6 +1053,22 @@ fn wrapThinking(allocator: std.mem.Allocator, text: []const u8, width: usize) !s
     return lines;
 }
 
+/// Write transcript bytes to the terminal with every `\n` as `\r\n`. The
+/// transcript keeps the newlines its writers gave it — a row start is found by
+/// them — but the terminal cannot be relied on to move the carriage with the
+/// line feed: the editor turns that post-processing off and the screen is
+/// written to in both modes.
+fn writeCrlf(w: *std.Io.Writer, bytes: []const u8) !void {
+    var start: usize = 0;
+    for (bytes, 0..) |byte, i| {
+        if (byte != '\n') continue;
+        try w.writeAll(bytes[start..i]);
+        try w.writeAll("\r\n");
+        start = i + 1;
+    }
+    try w.writeAll(bytes[start..]);
+}
+
 /// A viewport can start inside a styled span (including a soft-wrapped line).
 /// Reconstruct its SGR state, but never replay cursor movement or OSC commands
 /// from the hidden history. Start from defaults so redraws are deterministic.
@@ -1033,9 +1102,18 @@ const Rows = struct {
     column: usize = 0,
     /// The width they were laid out at; a different one needs a fresh layout.
     cols: usize = 0,
+    /// The SGR sequences the transcript holds before each row start, gathered
+    /// while the layout scans: a replay begins inside whatever style the
+    /// viewport starts in, and walking the whole transcript again to find that
+    /// style is what made every frame cost the size of the conversation.
+    /// `sgr_lens[i]` is how much of `sgr` precedes `starts[i]`.
+    sgr: std.ArrayList(u8) = .empty,
+    sgr_lens: std.ArrayList(usize) = .empty,
 
     fn deinit(self: *Rows, a: std.mem.Allocator) void {
         self.starts.deinit(a);
+        self.sgr.deinit(a);
+        self.sgr_lens.deinit(a);
     }
 
     /// The row starts of `bytes` laid out `cols` wide.
@@ -1045,13 +1123,23 @@ const Rows = struct {
     fn of(self: *Rows, a: std.mem.Allocator, bytes: []const u8, cols: usize) ![]const usize {
         if (self.cols != cols or self.scanned > bytes.len) {
             self.starts.clearRetainingCapacity();
+            self.sgr.clearRetainingCapacity();
+            self.sgr_lens.clearRetainingCapacity();
             try self.starts.append(a, 0);
+            try self.sgr_lens.append(a, 0);
             self.scanned = 0;
             self.column = 0;
             self.cols = cols;
         }
         try self.scan(a, bytes, cols);
         return self.starts.items;
+    }
+
+    /// The SGR sequences before row `row`, in the order the transcript wrote
+    /// them: replaying them restores the rendition a viewport starting on that
+    /// row lands in.
+    fn sgrBefore(self: *const Rows, row: usize) []const u8 {
+        return self.sgr.items[0..self.sgr_lens.items[row]];
     }
 
     /// Forget the scan, so the next layout starts at the first byte.
@@ -1063,6 +1151,7 @@ const Rows = struct {
     /// row begins.
     fn scan(self: *Rows, a: std.mem.Allocator, bytes: []const u8, cols: usize) !void {
         const kept = self.starts.items.len;
+        const kept_sgr = self.sgr.items.len;
         var column = self.column;
         var i = self.scanned;
         errdefer {
@@ -1070,6 +1159,8 @@ const Rows = struct {
             // dropping them leaves `scanned` and `column` describing what the
             // kept rows cover, so a later attempt resumes in the same place.
             self.starts.shrinkRetainingCapacity(kept);
+            self.sgr_lens.shrinkRetainingCapacity(kept);
+            self.sgr.shrinkRetainingCapacity(kept_sgr);
         }
         const height = @max(cols, 1);
         while (i < bytes.len) {
@@ -1078,13 +1169,19 @@ const Rows = struct {
                 // A sequence the end of the transcript cuts in half belongs to
                 // the bytes still to come: laying out what follows it now
                 // would count the rest of the sequence as text.
-                i = escapes.sequenceEnd(bytes, i) orelse break;
+                const next = escapes.sequenceEnd(bytes, i) orelse break;
+                // The rendition sequences are gathered as they go by, under
+                // the same rule `restoreRendition` replays them by.
+                if (next >= i + 3 and bytes[i + 1] == '[' and bytes[next - 1] == 'm')
+                    try self.sgr.appendSlice(a, bytes[i..next]);
+                i = next;
                 continue;
             }
             if (byte == '\n') {
                 i += 1;
                 column = 0;
                 try self.starts.append(a, i);
+                try self.sgr_lens.append(a, self.sgr.items.len);
                 continue;
             }
             if (byte == '\r') {
@@ -1096,6 +1193,7 @@ const Rows = struct {
             const width = term.codepointWidth(cp);
             if (width > 0 and column + width > height) {
                 try self.starts.append(a, i);
+                try self.sgr_lens.append(a, self.sgr.items.len);
                 column = 0;
             }
             column += width;
@@ -1768,11 +1866,13 @@ test "the conversation is drawn in a region above the reserved input row" {
     defer allocator.free(written);
     // Rows 1..22 are the log, row 23 is status, row 24 is the prompt.
     try expect(std.mem.indexOf(u8, written, "\x1b[1;22r") != null);
-    try expect(std.mem.indexOf(u8, written, "hello\nworld\n") != null);
+    // Every newline reaches the terminal as CRLF, written and repainted
+    // alike: the editor turns off output post-processing, so a bare newline
+    // would not return to column 1.
+    try expect(std.mem.indexOf(u8, written, "hello\r\nworld\r\n") != null);
     try expect(std.mem.indexOf(u8, written, "\x1b[23;1H\x1b[0J") != null);
 
-    // A later repaint writes the transcript with CRLF: the editor turns off
-    // output post-processing, so a bare newline would not return to column 1.
+    // A repaint writes the same bytes the direct write did.
     try s.reserveInput(3, false);
     const repainted = try readOutput(tmp.dir, allocator);
     defer allocator.free(repainted);
@@ -1802,7 +1902,7 @@ test "the conversation is drawn in a region above the reserved input row" {
     try s.writeLog("hello\n");
     const echoed = try readOutput(tmp.dir, allocator);
     defer allocator.free(echoed);
-    try expect(std.mem.endsWith(u8, echoed, "\x1b[24;1H\x1b[0J\x1b8hello\n"));
+    try expect(std.mem.endsWith(u8, echoed, "\x1b[24;1H\x1b[0J\x1b8hello\r\n"));
 }
 
 test "a multi-row input is handed back and the next write repaints the log" {
@@ -1834,7 +1934,7 @@ test "a multi-row input is handed back and the next write repaints the log" {
     defer allocator.free(repainted);
     try expect(std.mem.indexOf(u8, repainted, "\x1b[1;22r") != null);
     try expect(std.mem.indexOf(u8, repainted, "question\r\n") != null);
-    try expect(std.mem.endsWith(u8, repainted, "answer\n"));
+    try expect(std.mem.endsWith(u8, repainted, "answer\r\n"));
 }
 
 test "a taller input repaints the log in a shorter region" {
@@ -1856,9 +1956,9 @@ test "a taller input repaints the log in a shorter region" {
     const written = try readOutput(tmp.dir, allocator);
     defer allocator.free(written);
     try expect(std.mem.indexOf(u8, written, "\x1b[1;20r") != null);
-    // The transcript is written again so the newest line stays above the input.
-    try expectEqual(1, std.mem.count(u8, written, "answer\r\n"));
-    try expectEqual(1, std.mem.count(u8, written, "answer\n"));
+    // The transcript is written again so the newest line stays above the
+    // input: the direct write and the repaint alike end the line with CRLF.
+    try expectEqual(2, std.mem.count(u8, written, "answer\r\n"));
     try expect(std.mem.indexOf(u8, written, "\x1b[21;1H\x1b[0J") != null);
 }
 
