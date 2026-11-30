@@ -337,6 +337,13 @@ const Stall = struct {
     tick_ms: i64 = stall_tick_ms,
     /// Set by the request whenever bytes arrived.
     bytes: std.atomic.Value(bool) = .init(true),
+    /// The flag the person's stop sets, when the request belongs to a turn that
+    /// has one: the watch is the one thing that can end a read nobody is going
+    /// to answer, and a stopped turn is a read nobody is going to answer.
+    abort: ?*const std.atomic.Value(bool) = null,
+    /// Set when the shutdown was the person's stop rather than a silence, so
+    /// that the retry loop around the request can tell the two apart.
+    stopped: ?*std.atomic.Value(bool) = null,
     /// Clear once the request is over: a shutdown must never land on the
     /// connection the next request is given.
     armed: std.atomic.Value(bool) = .init(false),
@@ -369,16 +376,44 @@ const Stall = struct {
     }
 
     /// The watch itself, on its own thread.
+    ///
+    /// It looks for the person's stop before every tick as well as after it: a
+    /// stop is felt in the second it was asked for, and none of the limit below
+    /// is owed to a request nobody is waiting for any more.
     fn run(self: *Stall) void {
         var deadline = std.Io.Timestamp.addDuration(std.Io.Timestamp.now(self.io, .awake), .fromMilliseconds(self.idle_ms));
         while (self.armed.load(.acquire)) {
+            if (self.stoppedByUser()) return self.stopForUser();
             self.io.sleep(.fromMilliseconds(self.tick_ms), .awake) catch return;
             if (!self.armed.load(.acquire)) return;
+            if (self.stoppedByUser()) return self.stopForUser();
             if (!self.ranOut(std.Io.Timestamp.now(self.io, .awake), &deadline)) continue;
             self.expired.store(true, .release);
             self.stream.shutdown(self.io, .both) catch {};
             return;
         }
+    }
+
+    /// Whether the person stopped the turn this request belongs to. A request
+    /// without a turn to stop — a test, a one-shot call — has no flag and is
+    /// never stopped this way.
+    fn stoppedByUser(self: *Stall) bool {
+        const flag = self.abort orelse return false;
+        return flag.load(.acquire);
+    }
+
+    /// End the request in flight because it was stopped: the reason is recorded
+    /// where the retry loop around the request reads it, and the connection is
+    /// shut down under the read the request is waiting in.
+    fn stopForUser(self: *Stall) void {
+        self.recordStop();
+        self.stream.shutdown(self.io, .both) catch {};
+    }
+
+    /// Records the stop where the retry loop reads it. Kept apart from the
+    /// shutdown so the decision can be tested without a connection to shut.
+    fn recordStop(self: *Stall) void {
+        if (self.stopped) |stopped| stopped.store(true, .release);
     }
 
     /// Whether the limit has run out by `now`, which is where the decision to
@@ -630,6 +665,19 @@ pub const Client = struct {
     /// while the request reads, so it is atomic; the retry loop around the
     /// request reads it once, and reports `error.RequestTimeout` for it.
     stall_expired: std.atomic.Value(bool) = .init(false),
+    /// The flag that says the person stopped the work, set by the agent before
+    /// every request and read by the watch below.
+    ///
+    /// A request waits on a socket for as long as the backend takes, and that
+    /// wait is not a boundary a stopped turn can be noticed at: cancelling the
+    /// task only asks it to stop, and it cannot act on the request until the
+    /// read it is inside returns. Only shutting the connection down ends it,
+    /// which is what the watch does when this flag is set.
+    stop_flag: ?*const std.atomic.Value(bool) = null,
+    /// Set by the watch when the connection was shut down for that reason, and
+    /// read once by the retry loop: a stop outranks a silence, and a stopped
+    /// request is not sent again.
+    stopped: std.atomic.Value(bool) = .init(false),
     search: search_tools.SearchBackends = .{},
     /// Borrowed definitions; callers may replace this slice between requests.
     /// The slice and its strings must remain valid for each request's duration.
@@ -1135,7 +1183,9 @@ pub const Client = struct {
     ///
     /// A request the backend leaves silent for ten minutes is neither retried
     /// nor waited on: its watch shuts the connection down, and the turn ends
-    /// with `error.RequestTimeout`.
+    /// with `error.RequestTimeout`. A request the person stops waits for
+    /// nothing at all: its watch shuts the connection down the second the stop
+    /// is set, and the turn ends with `error.Canceled`.
     fn exchangeStreaming(self: *Client, wire: *const Wire, req_json: []const u8, sink: StreamSink, raw: ?*std.ArrayList(u8)) !ApiResponse {
         var attempt: usize = 0;
         while (true) : (attempt += 1) {
@@ -1152,6 +1202,13 @@ pub const Client = struct {
                 if (self.stall_expired.swap(false, .acq_rel)) {
                     self.resetHttpClient();
                     return error.RequestTimeout;
+                }
+                // The person stopped the turn: the watch shut the connection
+                // down under this attempt, and what it ended on is not sent
+                // again — the work is off, not slow.
+                if (self.stopped.swap(false, .acq_rel)) {
+                    self.resetHttpClient();
+                    return error.Canceled;
                 }
                 // A failure that came off the socket is the transport's,
                 // whatever name it came back under, and the connection it
@@ -1253,6 +1310,8 @@ pub const Client = struct {
             .io = self.io,
             .stream = req.connection.?.stream_reader.stream,
             .expired = &self.stall_expired,
+            .abort = self.stop_flag,
+            .stopped = &self.stopped,
         };
         stall.watch();
         defer stall.stop();
@@ -3160,4 +3219,42 @@ test "a request that is still receiving starts its limit again" {
     try std.testing.expect(!stall.ranOut(std.Io.Timestamp.addDuration(start, .fromMilliseconds(stall.idle_ms)), &deadline));
     try std.testing.expect(!stall.ranOut(std.Io.Timestamp.addDuration(start, .fromMilliseconds(2 * stall.idle_ms - 1)), &deadline));
     try std.testing.expect(stall.ranOut(std.Io.Timestamp.addDuration(start, .fromMilliseconds(2 * stall.idle_ms)), &deadline));
+}
+
+test "a request the person stopped is one the watch ends instead of waiting out" {
+    const io = std.testing.io;
+    var expired: std.atomic.Value(bool) = .init(false);
+    var stopped: std.atomic.Value(bool) = .init(false);
+    var stop: std.atomic.Value(bool) = .init(false);
+    var stall: Stall = .{
+        .io = io,
+        .stream = silentStream(),
+        .expired = &expired,
+        .abort = &stop,
+        .stopped = &stopped,
+    };
+    defer stall.stop();
+
+    // Nobody has asked for the work to stop, so the watch has no reason to
+    // end anything: what it does then is wait out the limit below.
+    try std.testing.expect(!stall.stoppedByUser());
+    // Esc is read here, on the watch's thread, while the request it belongs to
+    // is still inside a read the stop cannot reach any other way.
+    stop.store(true, .release);
+    try std.testing.expect(stall.stoppedByUser());
+    // The shutdown itself needs a connection, so the watch's own thread does it
+    // in `run`; what the retry loop ends the turn on is recorded here.
+    stall.recordStop();
+    try std.testing.expect(stopped.load(.acquire));
+    // A stop is not a silence: no limit was spent on it.
+    try std.testing.expect(!expired.load(.acquire));
+}
+
+test "a request with no stop flag is judged on its silence alone" {
+    const io = std.testing.io;
+    var expired: std.atomic.Value(bool) = .init(false);
+    var stall: Stall = .{ .io = io, .stream = silentStream(), .expired = &expired, .idle_ms = 60_000 };
+    defer stall.stop();
+
+    try std.testing.expect(!stall.stoppedByUser());
 }

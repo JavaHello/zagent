@@ -18,6 +18,8 @@ from mock_api import send_response, trust_workspace
 
 blocked = threading.Event()
 release = threading.Event()
+stream_started = threading.Event()
+stream_hold = threading.Event()
 requests = []
 asked = False
 
@@ -40,6 +42,28 @@ class API(http.server.BaseHTTPRequestHandler):
             if 'network wait' in query:
                 blocked.set()
                 release.wait(20)
+            elif 'wait in a stream' in query or 'stream wait' in query:
+                # The answer starts and then stops arriving. The client is now
+                # inside the body's read, which is where a cancelled task can
+                # do nothing about the request: only shutting the connection
+                # down ends the wait, which is what ESC has to cause.
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream')
+                self.send_header('Transfer-Encoding', 'chunked')
+                self.end_headers()
+                event = b'data: {"type":"response.output_text.delta","delta":"half"}\n\n'
+                try:
+                    self.wfile.write(b'%x\r\n' % len(event) + event + b'\r\n')
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+                stream_started.set()
+                stream_hold.wait(20)
+                return
+            elif 'subagent wait' in query:
+                output = [{'type': 'function_call', 'call_id': 'child', 'name': 'subagent',
+                           'arguments': json.dumps({'task': 'wait in a stream',
+                                                    'title': 'stream waiter'})}]
             elif 'slow tool' in query:
                 output = [{'type': 'function_call', 'call_id': 'slow', 'name': 'bash',
                            'arguments': json.dumps({'command': 'echo STARTED > started; sleep 3; echo BAD > survived'})}]
@@ -142,6 +166,25 @@ try:
             recover()
             time.sleep(3.2)
             assert not Path(directory, 'survived').exists(), 'tool descendant survived ESC'
+            # ESC while this turn's own answer is half-way through its stream:
+            # the read is inside the body, and the stop has to reach it there.
+            send(b'stream wait\r')
+            wait_for(stream_started.is_set)
+            stop()
+            stream_hold.set()
+            recover()
+            # ESC while a sub-agent is parked in the same read. The caller is
+            # waiting for the child, and the child is waiting for a body that
+            # is not coming: only shutting the child's connection down ends it,
+            # and nothing else about the stop reaches that read at all. Without
+            # that, the caller waits out the whole silence and this times out.
+            stream_started.clear()
+            stream_hold.clear()
+            send(b'subagent wait\r')
+            wait_for(stream_started.is_set)
+            stop()
+            stream_hold.set()
+            recover()
             send(b'choose now\r')
             until(b'Enter confirm')
             # A question is no exception to Esc: it cancels the questions and
@@ -158,9 +201,11 @@ try:
             until(b'Goodbye!')
             assert process.wait(timeout=5) == 0
             assert termios.tcgetattr(slave) == original
-            print('PASS: ESC cancels API and process group, stops the run at a question too; replay and recovery work')
+            print('PASS: ESC cancels API and process group, ends a request mid-stream, '
+                  'stops the run at a question too; replay and recovery work')
         finally:
             release.set()
+            stream_hold.set()
             if process.poll() is None:
                 process.kill()
                 process.wait()

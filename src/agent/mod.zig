@@ -1345,6 +1345,13 @@ pub const Agent = struct {
     fn chatAnimated(self: *Agent, messages: []const Message, stream: *AnswerStream) !openai.ApiResponse {
         try self.checkInterrupted();
         self.terminal_title.update("thinking…", self.current_task);
+        // The request below waits on a socket for as long as the backend takes,
+        // and that wait is not a boundary `checkInterrupted` can be felt at: a
+        // cancelled task only asks to stop, and it cannot act on the request
+        // until the read it is inside returns. The watch that bounds the
+        // request reads this flag and shuts the connection down instead, which
+        // is what makes Esc felt while a request is waiting.
+        self.client.stop_flag = &self.interrupted;
         var spin = spinner.Spinner.start(self.io, std.Io.File.stderr(), "thinking…", self.progressOptions());
         defer spin.stop();
         // The streamer stops the animation as soon as the first text arrives,
