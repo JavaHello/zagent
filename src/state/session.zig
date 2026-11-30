@@ -138,6 +138,10 @@ pub fn saveChild(io: std.Io, allocator: std.mem.Allocator, path: []const u8, mes
         .child = child,
     }, .{}, &file_writer.interface);
     try file_writer.interface.flush();
+    // The bytes have to be on the disk before the name points at them: a
+    // rename that lands while the data is still in the cache leaves a new
+    // session file whose contents a power loss never wrote.
+    try file.sync(io);
     try cwd.rename(temporary, cwd, path, io);
 }
 

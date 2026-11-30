@@ -176,6 +176,9 @@ pub const Memory = struct {
         defer file.close(self.io);
         errdefer cwd.deleteFile(self.io, temporary) catch {};
         try file.writeStreamingAll(self.io, aw.written());
+        // The notes have to be on the disk before the name points at them,
+        // or a power loss leaves a memory file the rename already published.
+        try file.sync(self.io);
         try cwd.rename(temporary, cwd, path, self.io);
     }
 

@@ -235,13 +235,26 @@ fn setMode(io: std.Io, path: []const u8, mode: u32) !void {
 }
 
 fn writeBytes(io: std.Io, path: []const u8, content: []const u8, permissions: ?std.Io.Dir.Permissions) !void {
+    const cwd = std.Io.Dir.cwd();
     if (std.Io.Dir.path.dirname(path)) |dir_path| {
-        std.Io.Dir.cwd().createDirPath(io, dir_path) catch {};
+        cwd.createDirPath(io, dir_path) catch {};
     }
-    const file = try std.Io.Dir.cwd().createFile(io, path, .{});
-    defer file.close(io);
-    try file.writeStreamingAll(io, content);
-    if (permissions) |perms| file.setPermissions(io, perms) catch {};
+    // A patch that names no mode leaves the file with the mode it already
+    // has, which a truncate in place would have kept; only a file being
+    // created gets the default a plain create would have given it.
+    const perms: std.Io.Dir.Permissions = permissions orelse blk: {
+        if (cwd.statFile(io, path, .{})) |stat| break :blk stat.permissions else |_| break :blk .default_file;
+    };
+    // The bytes go into a temporary file that replaces `path` only once it
+    // holds all of them, so a write that fails part way leaves the file it
+    // would have replaced untouched — and the permission is set on that
+    // temporary file, where a failure to set it is an error rather than
+    // being swallowed.
+    var atomic = try cwd.createFileAtomic(io, path, .{ .replace = true, .permissions = perms });
+    defer atomic.deinit(io);
+    try atomic.file.writeStreamingAll(io, content);
+    try atomic.file.setPermissions(io, perms);
+    try atomic.replace(io);
 }
 
 /// Whether two paths name one file on disk. Only a rename asks: it is what keeps
