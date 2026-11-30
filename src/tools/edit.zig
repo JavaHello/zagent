@@ -61,12 +61,20 @@ fn startLines(io: std.Io, allocator: std.mem.Allocator, path: []const u8, text: 
     };
     defer allocator.free(original);
     var from: usize = 0;
+    // The line the search resumes at, so a hit's line is counted from the
+    // last hit rather than re-counted from the top of the file: a short
+    // pattern against a 1 MiB file hits often enough that re-counting every
+    // time from the start is the cost of the whole summary.
+    var last_pos: usize = 0;
+    var last_newlines: usize = 0;
     while (std.mem.indexOfPos(u8, original, from, text)) |position| {
-        try starts.append(allocator, std.mem.count(u8, original[0..position], "\n") + 1);
+        try starts.append(allocator, last_newlines + std.mem.count(u8, original[last_pos..position], "\n") + 1);
         if (!replace_all) break;
         // Replacements do not overlap: the text a call has just replaced is not
         // searched again, or new text holding the old would be replaced twice.
         from = position + text.len;
+        last_newlines += std.mem.count(u8, original[last_pos..from], "\n");
+        last_pos = from;
     }
     if (starts.items.len == 0) try starts.append(allocator, null);
     return starts.toOwnedSlice(allocator);
