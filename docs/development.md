@@ -55,7 +55,7 @@ src/
     prompt.zig   — The system prompt, the sub-agent prompt, and their limits
     subagent.zig — What a caller and its sub-agent share: self-checks, deadline
   cli/           — The terminal session around the loop
-    commands.zig — Slash commands
+    commands.zig — The slash-command list and completion over it
     completion.zig — Command and @-path completion
     fzy.zig      — The fuzzy scoring used to rank @-path completion
     history.zig  — Prompt history: where it is stored, and when it is saved
@@ -67,9 +67,14 @@ src/
     config.zig   — Configuration loading from the config file and environment
     codex_auth.zig — ChatGPT/Codex device login and token refresh
     status.zig   — Status and quota formatting
+    parse_common.zig — Parsing both wire protocols have in common
+    tools_cache.zig — The tool set a request offers, built once and reused
+    transient.zig — Whether a failure is one a retry can fix
   tools/         — The built-in tools, one file per tool
     mod.zig      — Re-exports the tool API the rest of the program uses
     tool.zig     — What a built-in tool is: name, description, schema, label, run
+    announce_task.zig — announce_task: the title and description shown when work starts
+    ask_user.zig — ask_user: a form of questions put to the user
     bash.zig     — bash
     read.zig     — read: one numbered page of a file, a repeat folded into a marker
     write.zig    — write: whole-file writes
@@ -80,6 +85,12 @@ src/
     grep.zig     — grep
     fd.zig       — fd
     find.zig     — find
+    plan.zig     — plan: reading and changing the session plan, one line per change
+    memory_save.zig — memory_save: add, replace or delete one durable note
+    memory_search.zig — memory_search: durable notes found by keyword
+    report.zig   — report: a sub-agent's status line, printed while the task carries on
+    subagent.zig — subagent: hand one self-contained task to a second agent
+    load_mcp_tools.zig — load_mcp_tools: a service's tools, loaded on demand
     web_fetch.zig — web_fetch: a page read as text, or saved to a file
     web_search.zig — web_search: a query and its results
     load_skill.zig — load_skill: a skill's instructions, its directory and its files
@@ -109,7 +120,6 @@ src/
     spinner.zig  — The animation shown while a request or tool runs
     banner.zig   — The startup wordmark: letterforms, palette, plain-text fallback
     term.zig     — Raw mode, size, cursor and escape sequences
-    style.zig    — The SGR codes and styles everything else draws with
     selection.zig — Turning a drag into the text to copy
   diff/          — Unified diffs: reading one, applying one, drawing one (mod.zig)
   debug/         — The record a `--debug` run keeps, and its report
@@ -123,7 +133,11 @@ src/
     workspace.zig — Trusted directories and the state directory inside them
     scratch.zig  — The per-run scratch directory
   util/          — Small shared modules
+    style.zig    — The SGR codes and styles everything else draws with
     text.zig     — Text helpers that are about bytes: compile-time repetition
+    paths.zig    — Where zagent's own files live: config, history, state
+    deadline.zig — An `Io` that bounds every socket operation by a deadline
+    signals.zig  — The names of the signals that end a program
     terminal/    — Everything printed from text this program did not write
       ansi.zig   — Recognising the ANSI/VT sequences and character sets a terminal acts on
       sanitize.zig — UTF-8, control bytes and one-line flattening
@@ -133,7 +147,7 @@ src/
     state.zig    — One edit in progress: buffer, cursor, rows and popup
     history.zig  — Prompt history: storage format and saving
     term.zig     — Raw mode, key reads and terminal size
-    unicode.zig  — Moving by character and word across UTF-8
+    unicode.zig  — The editor's cell width: measuring styled text, cutting at a cell
   unicode_width/ — Terminal character widths and Unicode tables
     wcwidth.zig  — wcwidth, the printable width of one code point
     manual.zig, table_wide.zig, table_zero.zig — The width tables
