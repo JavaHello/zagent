@@ -17,6 +17,7 @@
 const std = @import("std");
 const args_mod = @import("args.zig");
 const result_mod = @import("result.zig");
+const parse_common = @import("../model/parse_common.zig");
 const tool = @import("tool.zig");
 const read = @import("read.zig");
 const summary = @import("summary.zig");
@@ -46,7 +47,7 @@ const id_bytes = id_len / 2;
 /// directory, and the model is handed a preview of it instead. It is a rule of
 /// the cache, not a limit a tool holds its result to — a producer hands over
 /// its complete output and the hook decides what to do with it.
-pub const max_output_bytes: usize = 8 * 1024;
+pub const max_output_bytes = parse_common.max_output_bytes;
 /// The preview a cached result is handed in place of its body: enough to tell
 /// what the output is about, small enough that caching an 8 KiB result is worth
 /// the call it costs.

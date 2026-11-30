@@ -67,7 +67,7 @@ src/
     config.zig   — Configuration loading from the config file and environment
     codex_auth.zig — ChatGPT/Codex device login and token refresh
     status.zig   — Status and quota formatting
-    parse_common.zig — Parsing both wire protocols have in common
+    parse_common.zig — Parsing both wire protocols have in common, and the shared wire types
     tools_cache.zig — The tool set a request offers, built once and reused
     transient.zig — Whether a failure is one a retry can fix
   tools/         — The built-in tools, one file per tool
@@ -98,7 +98,7 @@ src/
     web.zig      — The HTTP client both web tools ask through, and its deadline
     html.zig     — HTML read as text: markdown for a page, a fragment for a title
     search.zig   — What the four search tools share: backends, arguments, paging
-    result.zig   — The shape of a result: its text, status and header
+    result.zig   — Re-exports the tool result and wire types that live in model/parse_common.zig
     ccr.zig      — The output cache: its sizes, the notice a cut result ends with, a preview and its id, and ccr_retrieve
     dispatch.zig — Sending one call to the tool that answers it, statically, in this process
     args.zig     — Reading a call's JSON arguments

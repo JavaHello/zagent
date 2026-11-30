@@ -5,13 +5,13 @@
 //! entry per `- ` line; comments and blank lines are ignored. A failed read
 //! or write never takes the agent down: memory is an aid, not a dependency.
 const std = @import("std");
-const tools = @import("../tools/mod.zig");
+const parse_common = @import("../model/parse_common.zig");
 
 pub const max_entries: usize = 200;
 pub const max_entry_bytes: usize = 500;
 /// Maximum bytes returned by a memory lookup: the same limit one tool result is
 /// held to, so a lookup the model asked for is not cut down after it is built.
-pub const search_budget: usize = tools.max_output_bytes;
+pub const search_budget: usize = parse_common.max_output_bytes;
 
 fn containsFolded(text: []const u8, term: []const u8) bool {
     if (term.len > text.len) return false;

@@ -1,18 +1,18 @@
 //! Durable conversations. API configuration and credentials are excluded.
 const std = @import("std");
-const openai = @import("../model/openai.zig");
+const parse_common = @import("../model/parse_common.zig");
 const plan_mod = @import("plan.zig");
 const signals = @import("../util/signals.zig");
-const Message = openai.Message;
+const Message = parse_common.Message;
 // Persist the current structure only; historical layouts are not supported.
 const StoredMessage = struct {
     role: []const u8,
     content: ?[]const u8,
     reasoning_content: ?[]const u8,
-    tool_calls: ?[]openai.ToolCallData,
+    tool_calls: ?[]parse_common.ToolCallData,
     tool_call_id: ?[]const u8,
     response_items: ?[]const u8,
-    tool_result: ?@import("../tools/mod.zig").ToolResult,
+    tool_result: ?parse_common.ToolResult,
 };
 /// The plan travels with the conversation: it is state of the session, not a
 /// file of its own, so the snapshot carries it next to the messages.
@@ -77,7 +77,7 @@ test "child pending tools become unknown outcomes and running becomes interrupte
     defer a.free(path);
     var plan = plan_mod.Plan.init(a);
     defer plan.deinit();
-    var calls = [_]openai.ToolCallData{.{ .id = "unknown", .name = "bash", .arguments = "{}" }};
+    var calls = [_]parse_common.ToolCallData{.{ .id = "unknown", .name = "bash", .arguments = "{}" }};
     var messages = [_]Message{.{ .role = "assistant", .content = null, .reasoning_content = "thinking", .tool_calls = &calls, .tool_call_id = null }};
     try saveChild(io, a, path, &messages, &plan, .{ .parent = "parent", .id = "s7", .title = "child title" });
     var loaded = try load(io, a, path);
@@ -232,7 +232,7 @@ fn loadSource(io: std.Io, allocator: std.mem.Allocator, source: *std.json.Reader
     if (!std.mem.eql(u8, workspace_path, written_workspace)) return error.SessionWorkspaceMismatch;
 
     // Only checkpoint complete tool batches: unmatched calls indicate corrupt input.
-    var pending: ?[]openai.ToolCallData = null;
+    var pending: ?[]parse_common.ToolCallData = null;
     var next_tool: usize = 0;
     for (messages.items) |*message| {
         message.role = if (std.mem.eql(u8, message.role, "user")) "user" else if (std.mem.eql(u8, message.role, "assistant")) "assistant" else if (std.mem.eql(u8, message.role, "tool")) "tool" else return error.InvalidSessionRole;
@@ -378,7 +378,7 @@ fn readOptionalOwnedString(source: *std.json.Reader, allocator: std.mem.Allocato
 /// The calls an assistant message makes: null, or a nonempty-able array of
 /// id/name/arguments triples. Whether a batch may be empty is a rule about the
 /// conversation, settled with the rest of them.
-fn readToolCalls(source: *std.json.Reader, allocator: std.mem.Allocator, scan: std.mem.Allocator) !?[]openai.ToolCallData {
+fn readToolCalls(source: *std.json.Reader, allocator: std.mem.Allocator, scan: std.mem.Allocator) !?[]parse_common.ToolCallData {
     switch (try source.peekNextTokenType()) {
         .null => {
             _ = try source.next();
@@ -388,7 +388,7 @@ fn readToolCalls(source: *std.json.Reader, allocator: std.mem.Allocator, scan: s
         else => return error.UnexpectedToken,
     }
     _ = try source.next();
-    var calls: std.ArrayList(openai.ToolCallData) = .empty;
+    var calls: std.ArrayList(parse_common.ToolCallData) = .empty;
     errdefer {
         for (calls.items) |call| call.deinit(allocator);
         calls.deinit(allocator);
@@ -408,7 +408,7 @@ fn readToolCalls(source: *std.json.Reader, allocator: std.mem.Allocator, scan: s
 }
 
 /// One tool call: `id`, `name` and `arguments`, each exactly once.
-fn readToolCall(source: *std.json.Reader, allocator: std.mem.Allocator, scan: std.mem.Allocator) !openai.ToolCallData {
+fn readToolCall(source: *std.json.Reader, allocator: std.mem.Allocator, scan: std.mem.Allocator) !parse_common.ToolCallData {
     var id: ?[]const u8 = null;
     var name: ?[]const u8 = null;
     var arguments: ?[]const u8 = null;
@@ -441,7 +441,7 @@ fn readToolCall(source: *std.json.Reader, allocator: std.mem.Allocator, scan: st
 /// One tool result: the output the history owns, and the status around it.
 /// `termination` is read as the name it was written as and looked up in the
 /// signal table, so a restored status points at that table like a live one.
-fn readToolResult(source: *std.json.Reader, allocator: std.mem.Allocator, scan: std.mem.Allocator) !?@import("../tools/mod.zig").ToolResult {
+fn readToolResult(source: *std.json.Reader, allocator: std.mem.Allocator, scan: std.mem.Allocator) !?parse_common.ToolResult {
     switch (try source.peekNextTokenType()) {
         .null => {
             _ = try source.next();
@@ -455,7 +455,7 @@ fn readToolResult(source: *std.json.Reader, allocator: std.mem.Allocator, scan: 
     var exit_code: ?u8 = null;
     var timed_out: bool = false;
     var termination: ?[]const u8 = null;
-    var ccr_id: ?@import("../tools/result.zig").CcrId = null;
+    var ccr_id: ?parse_common.CcrId = null;
     errdefer if (output) |value| allocator.free(value);
     var output_seen = false;
     var error_seen = false;
@@ -534,9 +534,9 @@ fn readOptionalExitCode(source: *std.json.Reader, scan: std.mem.Allocator) !?u8 
 
 /// The entry id a cached result stands for: exactly `ccr_id_len` characters,
 /// copied by value — a status carries no memory of its own.
-fn readOptionalCcrId(source: *std.json.Reader, scan: std.mem.Allocator) !?@import("../tools/result.zig").CcrId {
+fn readOptionalCcrId(source: *std.json.Reader, scan: std.mem.Allocator) !?parse_common.CcrId {
     const written = try readOptionalOwnedString(source, scan) orelse return null;
-    const CcrId = @import("../tools/result.zig").CcrId;
+    const CcrId = parse_common.CcrId;
     if (written.len != @sizeOf(CcrId)) return error.LengthMismatch;
     var id: CcrId = undefined;
     @memcpy(&id, written);
@@ -1010,7 +1010,7 @@ test "session roundtrip retains tool calls, reasoning and the plan" {
         .{ .title = "read the code", .status = .completed },
         .{ .title = "write the module", .status = .in_progress, .note = "half way" },
     });
-    var calls = [_]openai.ToolCallData{
+    var calls = [_]parse_common.ToolCallData{
         .{ .id = "1", .name = "shell", .arguments = "{}" },
         .{ .id = "2", .name = "bash", .arguments = "{}" },
     };
@@ -1044,7 +1044,7 @@ test "snapshots reject removed fields and require the current schema" {
     // A status no longer carries `truncated`: an old one is refused rather
     // than read as a status that never said where the rest of its result went.
     try std.testing.expectError(error.UnknownField, std.json.parseFromSlice(
-        @import("../tools/mod.zig").ToolResult,
+        parse_common.ToolResult,
         a,
         "{\"is_error\":false,\"exit_code\":null,\"timed_out\":false,\"truncated\":true}",
         .{},
@@ -1134,7 +1134,7 @@ test "sessions reject orphaned reordered and interrupted tool results" {
     defer a.free(path);
     var plan = plan_mod.Plan.init(a);
     defer plan.deinit();
-    var calls = [_]openai.ToolCallData{
+    var calls = [_]parse_common.ToolCallData{
         .{ .id = "first", .name = "read_file", .arguments = "{}" },
         .{ .id = "second", .name = "shell", .arguments = "{}" },
     };

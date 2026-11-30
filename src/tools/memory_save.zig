@@ -2,7 +2,7 @@
 
 const std = @import("std");
 const memory_mod = @import("../state/memory.zig");
-const openai = @import("../model/openai.zig");
+const args_mod = @import("args.zig");
 const Agent = @import("../agent/mod.zig").Agent;
 const summary = @import("summary.zig");
 const tool = @import("tool.zig");
@@ -37,7 +37,7 @@ pub fn execute(self: *Agent, arguments: []const u8) !tool.ToolResult {
             .is_error = true,
         };
     }
-    const note = openai.extractStringArg(self.allocator, arguments, "text") catch {
+    const note = args_mod.requiredString(self.allocator, arguments, "text") catch {
         return .{
             .output = try self.allocator.dupe(u8, "Error: memory_save needs a non-empty 'text' string"),
             .is_error = true,

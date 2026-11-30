@@ -216,33 +216,9 @@ test "tool definitions escape names and descriptions when writing JSON" {
 /// A tool call as the reply reports it; the shape both protocols read.
 pub const ToolCallData = parse_common.ToolCallData;
 
-pub const Message = struct {
-    role: []const u8,
-    content: ?[]const u8,
-    reasoning_content: ?[]const u8,
-    tool_calls: ?[]ToolCallData,
-    tool_call_id: ?[]const u8,
-    /// The reply's own items, exactly as the server sent them: Responses output
-    /// items with their encrypted reasoning, or Messages content blocks with
-    /// their signed thinking. Replaying them keeps the turn as the model wrote
-    /// it; `content`, `reasoning_content` and `tool_calls` are the summary the
-    /// terminal and the tool loop read.
-    response_items: ?[]const u8 = null,
-    /// Sole owner of tool output and execution metadata; content stays null.
-    tool_result: ?search_tools.ToolResult = null,
-
-    pub fn deinit(self: Message, allocator: std.mem.Allocator) void {
-        if (self.content) |c| allocator.free(c);
-        if (self.tool_result) |result| result.deinit(allocator);
-        if (self.reasoning_content) |c| allocator.free(c);
-        if (self.tool_calls) |calls| {
-            for (calls) |call| call.deinit(allocator);
-            allocator.free(calls);
-        }
-        if (self.tool_call_id) |id| allocator.free(id);
-        if (self.response_items) |items| allocator.free(items);
-    }
-};
+/// One message of the conversation, in the common shape both protocols reduce
+/// to. Defined in `parse_common.zig`, the leaf both `model/` and `tools/` import.
+pub const Message = parse_common.Message;
 
 /// Token usage the server reported for one request. Optional because a failed
 /// or cut-off request may not carry it.
@@ -2164,16 +2140,6 @@ pub fn parseResponseValue(allocator: std.mem.Allocator, root: std.json.Value) !A
     };
 }
 
-/// Extract a string field from a JSON arguments object (e.g., tool call arguments).
-pub fn extractStringArg(allocator: std.mem.Allocator, arguments_json: []const u8, key: []const u8) ![]const u8 {
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, arguments_json, .{});
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidArguments;
-    const val = parsed.value.object.get(key) orelse return error.MissingField;
-    if (val != .string) return error.InvalidFieldType;
-    return allocator.dupe(u8, val.string);
-}
-
 /// The server's own message for a failed request, as the answer carries it,
 /// or null when the answer is not shaped like a failure.
 fn apiErrorMessage(allocator: std.mem.Allocator, root: std.json.Value) ?[]u8 {
@@ -2295,13 +2261,6 @@ test "cache retention is borrowed and projected identically for ordinary and Cod
             }
         }
     }
-}
-
-test "extract string arg" {
-    const allocator = std.testing.allocator;
-    const result = try extractStringArg(allocator, "{\"command\":\"ls -la\"}", "command");
-    defer allocator.free(result);
-    try std.testing.expectEqualStrings("ls -la", result);
 }
 
 test "a failed request is sent again only when that can work" {

@@ -1,4 +1,4 @@
-//! Parsing both wire protocols have in common.
+//! Parsing both wire protocols have in common, and the shared wire types.
 //!
 //! `openai.zig` and `anthropic.zig` read answers whose members differ only in
 //! spelling: a string field, a usage counter, the calls a reply makes, the
@@ -6,6 +6,10 @@
 //! where the protocols differ — the mapping of content blocks — and nowhere
 //! else. Everything here works on an already-parsed `std.json.Value`, so a
 //! response body is parsed once and read from that one tree.
+//!
+//! The message, tool-call and tool-result types also live here: they are what
+//! both protocols carry, and what `model/`, `tools/` and `state/` need without
+//! any of them importing another.
 const std = @import("std");
 
 /// A string member, or `error.InvalidResponse` for a member that is missing or
@@ -51,6 +55,101 @@ pub const ToolCallData = struct {
         allocator.free(self.id);
         allocator.free(self.name);
         allocator.free(self.arguments);
+    }
+};
+
+/// The name `ccr` gives a cached entry: twelve hex characters, drawn at random
+/// so two entries of one run cannot collide.
+pub const ccr_id_len: usize = 12;
+pub const CcrId = [ccr_id_len]u8;
+
+/// How many bytes of a tool result are kept inline before the output cache
+/// takes over; the cache and a search budget share this one ceiling.
+pub const max_output_bytes: usize = 8 * 1024;
+
+/// A silent tool returns an empty output string; status carries its outcome.
+pub const no_output = "";
+
+/// Serialize the complete result, including the CCR identity, for the model.
+pub fn formatToolOutput(allocator: std.mem.Allocator, result: ToolResult) ![]u8 {
+    return std.json.Stringify.valueAlloc(allocator, result, .{});
+}
+
+/// The shape of a tool result: the text a tool hands the agent, how the call
+/// ended, and the JSON object the model receives. Nothing is cleaned, clipped
+/// or cached here; a tool's text is the tool's own answer.
+pub const ToolResult = struct {
+    output: []const u8 = "",
+    is_error: bool,
+    exit_code: ?u8 = null,
+    timed_out: bool = false,
+    /// The signal that ended the program, for a tool that ran one: a name from
+    /// the table in `util/signals.zig`, never owned and never freed with the
+    /// result. Null for a tool that ran nothing and for a program that chose
+    /// its own exit status.
+    termination: ?[]const u8 = null,
+    /// The entry this content stands for, when it stands for one: `ccr` names
+    /// the entry it just wrote, in place of a body too long to hand over.
+    ccr_id: ?CcrId = null,
+
+    /// A tool response is a single JSON object, not a status header and body.
+    pub fn jsonStringify(self: ToolResult, jw: anytype) !void {
+        try jw.write(.{
+            .output = self.output,
+            .is_error = self.is_error,
+            .exit_code = self.exit_code,
+            .timed_out = self.timed_out,
+            .termination = self.termination,
+            .ccr_id = if (self.ccr_id) |*id| @as(?[]const u8, id) else null,
+        });
+    }
+
+    pub fn deinit(self: ToolResult, allocator: std.mem.Allocator) void {
+        allocator.free(self.output);
+    }
+};
+
+/// A result from text the caller already owns and hands over: the text becomes
+/// the content unchanged, so only the status is added.
+pub fn ownedResult(content: []u8, status: ToolResult) ToolResult {
+    var result = status;
+    result.output = content;
+    return result;
+}
+
+pub fn toolError(allocator: std.mem.Allocator, comptime fmt: []const u8, args: anytype) !ToolResult {
+    return .{ .output = try std.fmt.allocPrint(allocator, fmt, args), .is_error = true };
+}
+
+/// One message of the conversation, in the common shape both protocols reduce
+/// to. `response_items` is the reply's own items, exactly as the server sent
+/// them; `content`, `reasoning_content` and `tool_calls` are the summary the
+/// terminal and the tool loop read.
+pub const Message = struct {
+    role: []const u8,
+    content: ?[]const u8,
+    reasoning_content: ?[]const u8,
+    tool_calls: ?[]ToolCallData,
+    tool_call_id: ?[]const u8,
+    /// The reply's own items, exactly as the server sent them: Responses output
+    /// items with their encrypted reasoning, or Messages content blocks with
+    /// their signed thinking. Replaying them keeps the turn as the model wrote
+    /// it; `content`, `reasoning_content` and `tool_calls` are the summary the
+    /// terminal and the tool loop read.
+    response_items: ?[]const u8 = null,
+    /// Sole owner of tool output and execution metadata; content stays null.
+    tool_result: ?ToolResult = null,
+
+    pub fn deinit(self: Message, allocator: std.mem.Allocator) void {
+        if (self.content) |c| allocator.free(c);
+        if (self.tool_result) |result| result.deinit(allocator);
+        if (self.reasoning_content) |c| allocator.free(c);
+        if (self.tool_calls) |calls| {
+            for (calls) |call| call.deinit(allocator);
+            allocator.free(calls);
+        }
+        if (self.tool_call_id) |id| allocator.free(id);
+        if (self.response_items) |items| allocator.free(items);
     }
 };
 

@@ -1,73 +1,20 @@
-//! The shape of a tool result: the text a tool hands the agent, how the call
-//! ended, and the JSON object the model receives.
+//! The shape of a tool result and the wire types it travels with.
 //!
-//! Nothing is cleaned, clipped or cached here. A tool's text is the tool's own
-//! answer — a file's bytes, a program's output, a server's reply — and a model
-//! that quotes, copies or patches from it needs it as it was written. Where a
-//! terminal must not see what the text holds, the guard is at the point the
-//! terminal is written to.
+//! The implementation lives in `model/parse_common.zig`, the neutral leaf
+//! `model/`, `tools/` and `state/` all depend on; this file re-exports it so
+//! the rest of the program keeps speaking of `tools.ToolResult` and
+//! `tools.formatToolOutput`.
 
 const std = @import("std");
+const parse_common = @import("../model/parse_common.zig");
 
-/// The name `ccr` gives a cached entry: twelve hex characters, drawn at random
-/// so two entries of one run cannot collide.
-pub const ccr_id_len: usize = 12;
-pub const CcrId = [ccr_id_len]u8;
-
-/// A silent tool returns an empty output string; status carries its outcome.
-pub const no_output = "";
-
-/// Serialize the complete result, including the CCR identity, for the model.
-pub fn formatToolOutput(allocator: std.mem.Allocator, result: ToolResult) ![]u8 {
-    return std.json.Stringify.valueAlloc(allocator, result, .{});
-}
-
-pub const ToolResult = struct {
-    output: []const u8 = "",
-    is_error: bool,
-    exit_code: ?u8 = null,
-    timed_out: bool = false,
-    /// The signal that ended the program, for a tool that ran one: a name from
-    /// the table in `util/signals.zig`, never owned and never freed with the
-    /// result. Null for a tool that ran nothing
-    /// and for a program that chose its own exit status.
-    termination: ?[]const u8 = null,
-    /// The entry this content stands for, when it stands for one: `ccr` names
-    /// the entry it just wrote, in place of a body too long to hand over. A
-    /// result that already carries an id is never cached again — keeping a
-    /// preview would store the stand-in instead of the text it names — and
-    /// `ccr_retrieve` marks each page with the entry it came from for the same
-    /// reason.
-    ccr_id: ?CcrId = null,
-
-    /// A tool response is a single JSON object, not a status header and body.
-    pub fn jsonStringify(self: ToolResult, jw: anytype) !void {
-        try jw.write(.{
-            .output = self.output,
-            .is_error = self.is_error,
-            .exit_code = self.exit_code,
-            .timed_out = self.timed_out,
-            .termination = self.termination,
-            .ccr_id = if (self.ccr_id) |*id| @as(?[]const u8, id) else null,
-        });
-    }
-
-    pub fn deinit(self: ToolResult, allocator: std.mem.Allocator) void {
-        allocator.free(self.output);
-    }
-};
-
-/// A result from text the caller already owns and hands over: the text becomes
-/// the content unchanged, so only the status is added.
-pub fn ownedResult(content: []u8, status: ToolResult) ToolResult {
-    var result = status;
-    result.output = content;
-    return result;
-}
-
-pub fn toolError(allocator: std.mem.Allocator, comptime fmt: []const u8, args: anytype) !ToolResult {
-    return .{ .output = try std.fmt.allocPrint(allocator, fmt, args), .is_error = true };
-}
+pub const ccr_id_len = parse_common.ccr_id_len;
+pub const CcrId = parse_common.CcrId;
+pub const no_output = parse_common.no_output;
+pub const ToolResult = parse_common.ToolResult;
+pub const formatToolOutput = parse_common.formatToolOutput;
+pub const ownedResult = parse_common.ownedResult;
+pub const toolError = parse_common.toolError;
 
 test "a result hands on the text it was given, whole and unchanged" {
     const a = std.testing.allocator;

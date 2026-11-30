@@ -1,7 +1,7 @@
 //! The `read` tool: one numbered page of a file, a repeat folded into a marker.
 
 const std = @import("std");
-const openai = @import("../model/openai.zig");
+const parse_common = @import("../model/parse_common.zig");
 const args_mod = @import("args.zig");
 const summary = @import("summary.zig");
 const result_mod = @import("result.zig");
@@ -168,7 +168,7 @@ fn run(ctx: tool.Context, arguments: []const u8) !ToolResult {
 
 /// The conversation so far. A call made outside an agent loop has no history
 /// to consult, and so nothing to point a repeated page at.
-fn history(ctx: tool.Context) []const openai.Message {
+fn history(ctx: tool.Context) []const parse_common.Message {
     const agent = ctx.agent orelse return &.{};
     return agent.history.items;
 }
@@ -185,7 +185,7 @@ const duplicate_marker = "[Duplicate read omitted: same path, page and content S
 /// tool result, and `content` stays the caller's.
 pub fn deduplicateReadResult(
     allocator: std.mem.Allocator,
-    messages: []const openai.Message,
+    messages: []const parse_common.Message,
     arguments: []const u8,
     content: []const u8,
 ) ![]u8 {
@@ -197,7 +197,7 @@ pub fn deduplicateReadResult(
 /// cannot be recognised as a repeat of anything.
 fn deduplicateKeyed(
     allocator: std.mem.Allocator,
-    messages: []const openai.Message,
+    messages: []const parse_common.Message,
     digest: ?[32]u8,
     content: []const u8,
 ) ![]u8 {
@@ -525,8 +525,8 @@ test "read missing file" {
 test "read deduplication compares effective arguments and contents only in live history" {
     const a = std.testing.allocator;
     const long_content = "file contents: abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz";
-    var calls = [_]openai.ToolCallData{.{ .id = "original", .name = "read", .arguments = "{\"path\":\"a.zig\"}" }};
-    const messages = [_]openai.Message{
+    var calls = [_]parse_common.ToolCallData{.{ .id = "original", .name = "read", .arguments = "{\"path\":\"a.zig\"}" }};
+    const messages = [_]parse_common.Message{
         .{ .role = "assistant", .content = null, .reasoning_content = null, .tool_calls = &calls, .tool_call_id = null },
         .{ .role = "tool", .content = null, .reasoning_content = null, .tool_calls = null, .tool_call_id = "original", .tool_result = .{ .output = long_content, .is_error = false } },
     };
@@ -550,14 +550,14 @@ test "read deduplication compares effective arguments and contents only in live 
     }
 
     // The original result is gone. A remaining marker is not a cache hit.
-    const compacted = [_]openai.Message{
+    const compacted = [_]parse_common.Message{
         messages[0],
         .{ .role = "tool", .content = null, .reasoning_content = null, .tool_calls = null, .tool_call_id = "original", .tool_result = .{ .output = duplicate, .is_error = false } },
     };
     // Only a read repeats a read: the same arguments under another tool's
     // name say nothing about this page having been in the context.
-    var other = [_]openai.ToolCallData{.{ .id = "original", .name = "bash", .arguments = calls[0].arguments }};
-    const renamed = [_]openai.Message{ .{ .role = "assistant", .content = null, .reasoning_content = null, .tool_calls = &other, .tool_call_id = null }, messages[1] };
+    var other = [_]parse_common.ToolCallData{.{ .id = "original", .name = "bash", .arguments = calls[0].arguments }};
+    const renamed = [_]parse_common.Message{ .{ .role = "assistant", .content = null, .reasoning_content = null, .tool_calls = &other, .tool_call_id = null }, messages[1] };
     const other_tool = try deduplicateReadResult(a, &renamed, calls[0].arguments, long_content);
     defer a.free(other_tool);
     try std.testing.expectEqualStrings(long_content, other_tool);
@@ -573,7 +573,7 @@ test "read deduplication compares effective arguments and contents only in live 
     const boundary = try std.fmt.allocPrint(a, duplicate_marker, .{ "0000000000000000000000000000000000000000000000000000000000000000", "original" });
     defer a.free(boundary);
     for ([_][]const u8{ "", "short", boundary }) |content| {
-        const short_messages = [_]openai.Message{
+        const short_messages = [_]parse_common.Message{
             messages[0],
             .{ .role = "tool", .content = null, .reasoning_content = null, .tool_calls = null, .tool_call_id = "original", .tool_result = .{ .output = content, .is_error = false } },
         };
