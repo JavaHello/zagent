@@ -17,7 +17,7 @@ const config = @import("../model/config.zig");
 // `text` is the name of half the values in this module, so the sanitiser is
 // imported under what it is used for here.
 const sanitize = @import("../util/terminal/sanitize.zig");
-const style = @import("../ui/style.zig");
+const style = @import("../util/style.zig");
 
 /// The revision this client speaks. It is the current one: no session, no
 /// handshake, everything a request needs carried in the request.

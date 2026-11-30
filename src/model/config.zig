@@ -1,3 +1,5 @@
+//! Configuration loading from the config file and the environment.
+
 const std = @import("std");
 const paths = @import("../util/paths.zig");
 const provider = @import("provider.zig");

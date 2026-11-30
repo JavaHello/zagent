@@ -18,7 +18,7 @@
 //! process exits, so one left running would hold the exit.
 
 const std = @import("std");
-const sgr = @import("style.zig");
+const sgr = @import("../util/style.zig");
 const term = @import("term.zig");
 const Screen = @import("screen.zig").Screen;
 

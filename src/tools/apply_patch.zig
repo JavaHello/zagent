@@ -1,3 +1,6 @@
+//! The `apply_patch` tool: a Git unified diff, read and applied through
+//! `diff/mod.zig`.
+
 const std = @import("std");
 const diff = @import("../diff/mod.zig");
 const result_mod = @import("result.zig");

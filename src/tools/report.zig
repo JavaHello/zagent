@@ -1,3 +1,6 @@
+//! The `report` tool: a sub-agent's short status line, printed on the terminal
+//! while the task carries straight on.
+
 const std = @import("std");
 const Agent = @import("../agent/mod.zig").Agent;
 const prompt = @import("../agent/prompt.zig");

@@ -1,3 +1,5 @@
+//! Reading a call's JSON arguments.
+
 const std = @import("std");
 
 /// A required string argument, owned by the caller. Absent, null or a

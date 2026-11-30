@@ -210,13 +210,6 @@ pub const Plan = struct {
         try self.writeChecklist(&aw.writer);
         return aw.toOwnedSlice();
     }
-
-    /// A compact acknowledgement after a successful mutation, never a checklist.
-    /// Null index means replacement (including clearing); otherwise the caller
-    /// supplies the status captured before updating that 1-based step.
-    pub fn describeChange(self: *const Plan, allocator: std.mem.Allocator, index: ?usize, previous_status: ?Status, note_changed: bool) ![]u8 {
-        return @import("../tools/plan.zig").describeChange(self, allocator, index, previous_status, note_changed);
-    }
 };
 
 fn freeStep(a: std.mem.Allocator, step: Step) void {
@@ -354,22 +347,26 @@ test "a plan is stepped, cleared and restored from its stored form" {
 
 test "mutation acknowledgements are compact while reads keep the full plan" {
     const a = std.testing.allocator;
+    // The one-line acknowledgement is the plan tool's wording, not the plan's
+    // own: the state keeps no view of it, so this test reaches across to the
+    // tool that writes it.
+    const plan_tool = @import("../tools/plan.zig");
     var plan = Plan.init(a);
     defer plan.deinit();
     try plan.setSteps(&.{
         .{ .title = "first private title", .status = .completed },
         .{ .title = "second private title", .status = .in_progress },
     });
-    const saved = try plan.describeChange(a, null, null, false);
+    const saved = try plan_tool.describeChange(&plan, a, null, null, false);
     defer a.free(saved);
     try std.testing.expectEqualStrings("Plan saved: 2 steps, 1 completed, 0 blocked.\n", saved);
     const previous = plan.steps.items[1].status;
     try plan.update(2, .blocked, "needs fixture");
-    const changed = try plan.describeChange(a, 2, previous, true);
+    const changed = try plan_tool.describeChange(&plan, a, 2, previous, true);
     defer a.free(changed);
     try std.testing.expectEqualStrings("Step 2: in_progress -> blocked; note updated.\n", changed);
     try plan.update(2, null, "");
-    const note = try plan.describeChange(a, 2, null, true);
+    const note = try plan_tool.describeChange(&plan, a, 2, null, true);
     defer a.free(note);
     try std.testing.expectEqualStrings("Step 2: blocked; note updated.\n", note);
     const read = try plan.describe(a);
@@ -378,10 +375,10 @@ test "mutation acknowledgements are compact while reads keep the full plan" {
     try std.testing.expect(std.mem.indexOf(u8, read, "2. [!] second private title\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, read, "needs fixture") == null);
     try std.testing.expectEqual(Status.blocked, plan.steps.items[1].status);
-    try std.testing.expectError(error.NoSuchStep, plan.describeChange(a, 0, null, false));
-    try std.testing.expectError(error.NoSuchStep, plan.describeChange(a, 3, null, false));
+    try std.testing.expectError(error.NoSuchStep, plan_tool.describeChange(&plan, a, 0, null, false));
+    try std.testing.expectError(error.NoSuchStep, plan_tool.describeChange(&plan, a, 3, null, false));
     plan.clear();
-    const cleared = try plan.describeChange(a, null, null, false);
+    const cleared = try plan_tool.describeChange(&plan, a, null, null, false);
     defer a.free(cleared);
     try std.testing.expectEqualStrings("Plan cleared.\n", cleared);
 }

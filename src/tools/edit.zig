@@ -1,6 +1,9 @@
+//! The `edit` tool: exact-block replacements, matched and applied the way a
+//! unified diff is.
+
 const std = @import("std");
 const diff = @import("../diff/mod.zig");
-const sgr = @import("../ui/style.zig");
+const sgr = @import("../util/style.zig");
 const result_mod = @import("result.zig");
 const tool = @import("tool.zig");
 const ToolResult = result_mod.ToolResult;

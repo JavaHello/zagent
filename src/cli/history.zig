@@ -1,3 +1,5 @@
+//! Prompt history: where it is stored, and when it is saved.
+
 const std = @import("std");
 const paths = @import("../util/paths.zig");
 const Linenoise = @import("../editor/linenoise.zig").Linenoise;

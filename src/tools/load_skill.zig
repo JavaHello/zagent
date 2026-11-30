@@ -1,3 +1,5 @@
+//! The `load_skill` tool: a skill's instructions, its directory and its files.
+
 const std = @import("std");
 const args_mod = @import("args.zig");
 const summary = @import("summary.zig");

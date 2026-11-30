@@ -5,7 +5,7 @@
 
 const std = @import("std");
 const sanitize = @import("../util/terminal/sanitize.zig");
-const style = @import("style.zig");
+const style = @import("../util/style.zig");
 
 pub const ColorMode = enum { none, ansi };
 

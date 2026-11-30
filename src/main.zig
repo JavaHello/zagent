@@ -1,3 +1,6 @@
+//! CLI entry point: arguments, the single-query path, the REPL loop, and the
+//! callbacks the terminal thread calls back into.
+
 const std = @import("std");
 const Config = @import("model/config.zig").Config;
 const Agent = @import("agent/mod.zig").Agent;
@@ -14,7 +17,7 @@ const Screen = @import("ui/screen.zig").Screen;
 const layout = @import("ui/layout.zig");
 const Linenoise = @import("editor/linenoise.zig").Linenoise;
 
-const sgr = @import("ui/style.zig");
+const sgr = @import("util/style.zig");
 const RESET = sgr.RESET;
 const BOLD = sgr.BOLD;
 const DIM = sgr.DIM;
@@ -1038,7 +1041,7 @@ test {
     _ = @import("cli/commands.zig");
     _ = @import("state/memory.zig");
     _ = @import("state/skills.zig");
-    _ = @import("ui/style.zig");
+    _ = @import("util/style.zig");
     _ = @import("ui/term.zig");
     _ = @import("ui/screen.zig");
     _ = @import("ui/banner.zig");

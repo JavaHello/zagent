@@ -1,3 +1,6 @@
+//! The `find` tool: files and directories by name glob through the `find`
+//! binary; it prunes `.git` and reads no ignore files.
+
 const std = @import("std");
 const grep_mod = @import("grep.zig");
 const result_mod = @import("result.zig");

@@ -1,3 +1,5 @@
+//! Built-in provider presets and the protocol each speaks.
+
 const std = @import("std");
 
 /// The wire protocol a provider speaks. Each preset names its own; a request is

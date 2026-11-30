@@ -8,7 +8,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const wcwidth = @import("../unicode_width/wcwidth.zig").wcwidth;
 const vt = @import("../util/terminal/ansi.zig");
-const ansi = @import("style.zig");
+const ansi = @import("../util/style.zig");
 
 /// Used when the terminal size cannot be read, and on Windows.
 pub const default_columns: usize = 80;

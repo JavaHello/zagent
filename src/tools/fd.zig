@@ -1,3 +1,5 @@
+//! The `fd` tool: files and directories whose names match a glob.
+
 const std = @import("std");
 const result_mod = @import("result.zig");
 const tool = @import("tool.zig");

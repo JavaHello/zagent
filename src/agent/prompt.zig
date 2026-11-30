@@ -9,7 +9,7 @@ const mcp = @import("../mcp/mod.zig");
 const tools = @import("../tools/mod.zig");
 const sysinfo = @import("../host/sysinfo.zig");
 const skills_mod = @import("../state/skills.zig");
-const sgr = @import("../ui/style.zig");
+const sgr = @import("../util/style.zig");
 
 /// How many times one reply may be continued after the output limit cut it
 /// short. Each continuation buys another full budget of text, so a handful is

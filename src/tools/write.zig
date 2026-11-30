@@ -1,3 +1,5 @@
+//! The `write` tool: whole-file writes, created or replaced outright.
+
 const std = @import("std");
 const result_mod = @import("result.zig");
 const tool = @import("tool.zig");

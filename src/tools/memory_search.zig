@@ -1,3 +1,5 @@
+//! The `memory_search` tool: durable workspace notes found by keyword.
+
 const std = @import("std");
 const memory = @import("../state/memory.zig");
 const Agent = @import("../agent/mod.zig").Agent;

@@ -1,3 +1,5 @@
+//! Helpers several tools share.
+
 const std = @import("std");
 
 /// Shorten `source` to at most `max` bytes without splitting a UTF-8 character.

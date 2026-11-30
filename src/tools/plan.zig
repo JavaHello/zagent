@@ -1,3 +1,6 @@
+//! The `plan` tool: reading the session plan, changing it, and the one-line
+//! acknowledgement every change is written with.
+
 const std = @import("std");
 const plan_mod = @import("../state/plan.zig");
 const sanitize = @import("../util/terminal/sanitize.zig");

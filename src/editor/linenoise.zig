@@ -1,5 +1,7 @@
+//! The editor: read loop, key handling, popups and paste.
+
 const std = @import("std");
-const ansi = @import("../ui/style.zig");
+const ansi = @import("../util/style.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const ArrayList = std.ArrayList;

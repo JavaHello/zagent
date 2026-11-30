@@ -1,3 +1,5 @@
+//! The JSON schema of every built-in tool, derived from the tools' specs.
+
 const std = @import("std");
 const dispatch = @import("dispatch.zig");
 const tool_mod = @import("tool.zig");

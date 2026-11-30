@@ -1,3 +1,6 @@
+//! East Asian Wide and Fullwidth ranges as `[start, end)` pairs in ascending
+//! order.
+
 pub const wide_eastasian = [_][2]u21{
     [2]u21{
         0x1100,

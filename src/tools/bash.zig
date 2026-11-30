@@ -1,3 +1,6 @@
+//! The `bash` tool: one command run in a shell, with a deadline and bounded
+//! output, handed back as text.
+
 const std = @import("std");
 const result_mod = @import("result.zig");
 const tool = @import("tool.zig");

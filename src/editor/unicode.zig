@@ -1,3 +1,6 @@
+//! The editor's cell width: measuring styled text and cutting a line at a
+//! cell boundary.
+
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const expectEqualSlices = std.testing.expectEqualSlices;

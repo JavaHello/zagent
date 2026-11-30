@@ -1,3 +1,6 @@
+//! Loading a service's tools into the registry on demand: the first call to a
+//! server starts it, and its tools appear under their prefixed names.
+
 const std = @import("std");
 const Registry = @import("../mcp/mod.zig").Registry;
 const summary = @import("summary.zig");

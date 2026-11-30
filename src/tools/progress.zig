@@ -1,3 +1,5 @@
+//! The label shown while a tool runs.
+
 const std = @import("std");
 const dispatch = @import("dispatch.zig");
 

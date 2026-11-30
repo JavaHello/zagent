@@ -37,7 +37,7 @@
 //! the one part of a patch whose mismatch is more likely a typo than an intent.
 
 const std = @import("std");
-const sgr = @import("../ui/style.zig");
+const sgr = @import("../util/style.zig");
 const sanitize = @import("../util/terminal/sanitize.zig");
 
 /// Longest file this will patch. The whole file is read into memory and rebuilt

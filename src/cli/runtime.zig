@@ -1,6 +1,6 @@
 //! The terminal has one owner. Workers only enqueue output and request answers.
 const std = @import("std");
-const sgr = @import("../ui/style.zig");
+const sgr = @import("../util/style.zig");
 const layout = @import("../ui/layout.zig");
 const Agent = @import("../agent/mod.zig").Agent;
 const Screen = @import("../ui/screen.zig").Screen;

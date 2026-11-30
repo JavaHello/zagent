@@ -1,3 +1,6 @@
+//! How many terminal cells one codepoint occupies: a binary search over the
+//! tables below, with a hand-kept list for what the tables do not say.
+
 const std = @import("std");
 const testing = std.testing;
 

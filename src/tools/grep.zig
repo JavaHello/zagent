@@ -1,3 +1,5 @@
+//! The `grep` tool: lines matching a pattern in the files under a root.
+
 const std = @import("std");
 const result_mod = @import("result.zig");
 const tool = @import("tool.zig");

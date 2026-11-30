@@ -1,3 +1,5 @@
+//! The `ls` tool: a directory's entries, one per line.
+
 const std = @import("std");
 const result_mod = @import("result.zig");
 const tool = @import("tool.zig");

@@ -1,3 +1,5 @@
+//! The `rg` tool: lines matching a pattern, through the `rg` binary.
+
 const std = @import("std");
 const result_mod = @import("result.zig");
 const tool = @import("tool.zig");

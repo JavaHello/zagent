@@ -1,3 +1,5 @@
+//! Prompt history: storage format and saving.
+
 const std = @import("std");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;

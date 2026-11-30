@@ -1,3 +1,5 @@
+//! The `read_skill_resource` tool: one bundled file, inside the skill.
+
 const std = @import("std");
 const args_mod = @import("args.zig");
 const load_skill = @import("load_skill.zig");

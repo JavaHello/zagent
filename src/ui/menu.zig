@@ -1,10 +1,13 @@
+//! Choice menus and question forms: the options and slots a form is built
+//! from, the rows it draws, and the answer the user gives back.
+
 const std = @import("std");
 const term = @import("term.zig");
 const sanitize = @import("../util/terminal/sanitize.zig");
 const RawTerminal = @import("../editor/linenoise.zig").RawTerminal;
 
 // ANSI colour codes
-const sgr = @import("style.zig");
+const sgr = @import("../util/style.zig");
 const RESET = sgr.RESET;
 const BOLD = sgr.BOLD;
 const DIM = sgr.DIM;

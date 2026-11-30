@@ -1,5 +1,7 @@
+//! Raw mode, key reads and terminal size, as the line editor needs them.
+
 const std = @import("std");
-const ansi = @import("../ui/style.zig");
+const ansi = @import("../util/style.zig");
 const builtin = @import("builtin");
 const Io = std.Io;
 const File = std.Io.File;

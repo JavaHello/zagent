@@ -1,3 +1,6 @@
+//! The HTTP client: requests, retries, streaming, tracing and usage
+//! accounting, speaking whichever protocol the configuration selects.
+
 const std = @import("std");
 const search_tools = @import("../tools/mod.zig");
 const codex_auth = @import("codex_auth.zig");

@@ -1,3 +1,5 @@
+//! The `read` tool: one numbered page of a file, a repeat folded into a marker.
+
 const std = @import("std");
 const openai = @import("../model/openai.zig");
 const args_mod = @import("args.zig");

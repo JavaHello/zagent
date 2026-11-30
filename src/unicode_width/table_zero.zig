@@ -1,3 +1,6 @@
+//! Zero-width ranges — combining marks and format characters — as
+//! `[start, end)` pairs in ascending order.
+
 pub const zero_width = [_][2]u21{
     [2]u21{
         0x0300,

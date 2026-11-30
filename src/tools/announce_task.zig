@@ -1,3 +1,6 @@
+//! The `announce_task` tool: a short title for the terminal and a description
+//! of the work being started, in the user's language.
+
 const std = @import("std");
 const sanitize = @import("../util/terminal/sanitize.zig");
 const Agent = @import("../agent/mod.zig").Agent;

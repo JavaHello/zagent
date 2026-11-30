@@ -1,3 +1,5 @@
+//! The slash-command list and completion over it.
+
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 

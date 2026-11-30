@@ -1,3 +1,5 @@
+//! The `memory_save` tool: add, replace or delete one durable note.
+
 const std = @import("std");
 const memory_mod = @import("../state/memory.zig");
 const openai = @import("../model/openai.zig");

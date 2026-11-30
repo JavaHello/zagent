@@ -1,3 +1,6 @@
+//! The `ask_user` tool: put a form of questions to the user and carry their
+//! answers back to the model.
+
 const std = @import("std");
 const menu = @import("../ui/menu.zig");
 const sanitize = @import("../util/terminal/sanitize.zig");

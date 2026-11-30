@@ -1,3 +1,6 @@
+//! What the four search tools share: which backends the host has, how a call's
+//! arguments are read, and how a result is paged.
+
 const std = @import("std");
 const args_mod = @import("args.zig");
 const result_mod = @import("result.zig");

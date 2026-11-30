@@ -1,3 +1,6 @@
+//! The agent loop: call the model, execute the tools it names, repeat, and
+//! judge the answer complete.
+
 const std = @import("std");
 const openai = @import("../model/openai.zig");
 const trace_mod = @import("../debug/trace.zig");
@@ -23,7 +26,7 @@ const Message = openai.Message;
 const ToolCallData = openai.ToolCallData;
 
 // ANSI colour codes
-const sgr = @import("../ui/style.zig");
+const sgr = @import("../util/style.zig");
 const RESET = sgr.RESET;
 const BOLD = sgr.BOLD;
 const DIM = sgr.DIM;

@@ -20,7 +20,7 @@
 //! leave the tail of a paragraph hanging outside the margin.
 
 const std = @import("std");
-const sgr = @import("style.zig");
+const sgr = @import("../util/style.zig");
 const term = @import("term.zig");
 const text = @import("../util/text.zig");
 const vt = @import("../util/terminal/ansi.zig");

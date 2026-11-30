@@ -1,3 +1,6 @@
+//! The `subagent` tool: hand one self-contained task to a second agent and
+//! watch it, self-check by self-check, until its deadline.
+
 const std = @import("std");
 const Agent = @import("../agent/mod.zig").Agent;
 const prompt = @import("../agent/prompt.zig");
@@ -14,7 +17,6 @@ pub const spec: tool.Tool = .{
     .progress = writeProgress,
     .delegated = true,
 };
-
 
 fn writeRunName(ctx: tool.Context, w: *std.Io.Writer, arguments: []const u8) !bool {
     // The call's JSON is read once and the name is built from that reading.

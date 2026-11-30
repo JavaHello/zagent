@@ -19,7 +19,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const term = @import("term.zig");
 
-const ansi = @import("style.zig");
+const ansi = @import("../util/style.zig");
 const escapes = @import("../util/terminal/ansi.zig");
 const RESET = ansi.RESET;
 const HIDE_CURSOR = ansi.HIDE_CURSOR;

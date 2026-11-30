@@ -1,5 +1,7 @@
+//! One edit in progress: buffer, cursor, rows and popup.
+
 const std = @import("std");
-const ansi = @import("../ui/style.zig");
+const ansi = @import("../util/style.zig");
 const Allocator = std.mem.Allocator;
 const ArrayList = std.ArrayList;
 const File = std.Io.File;

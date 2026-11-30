@@ -1,3 +1,6 @@
+//! Zero-width format codepoints listed by hand, where the category tables do
+//! not mark them zero width.
+
 pub const zero_width_cf = [_]u21{
     0, // Null (Cc)
     0x034F, // Combining grapheme joiner (Mn)
