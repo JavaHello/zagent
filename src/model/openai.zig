@@ -742,8 +742,24 @@ pub const Client = struct {
         };
     }
 
+    /// The credentials this request is sent with, read from the file only
+    /// when what the client already holds cannot be sent as it is.
+    ///
+    /// A cached token with more than a minute of life left is the one to use:
+    /// the credential file is not read and the global refresh lock is not
+    /// taken, so turns do not queue behind each other for a token that is
+    /// still good. What sends a client back to the file is a cache with
+    /// nothing usable in it or a token within a minute of expiring. A 401
+    /// does not come through here at all — `respondStreaming` answers it
+    /// with `reauthenticate`, which reads the file itself whatever the
+    /// cache says.
     fn authenticate(self: *Client) !void {
         const path = self.codex_auth_path orelse return;
+        if (self.credentials) |credentials| {
+            if (credentials.expires_at) |expiration| {
+                if (expiration > std.Io.Timestamp.now(self.io, .real).toSeconds() + 60) return;
+            }
+        }
         const credentials = try codex_auth.load(self.allocator, self.io, path);
         if (self.credentials) |previous| previous.deinit(self.allocator);
         self.credentials = credentials;

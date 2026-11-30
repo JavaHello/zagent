@@ -24,6 +24,10 @@ const Tokens = struct {
 pub const Credentials = struct {
     parsed: std.json.Parsed(Tokens),
     account_id: []u8,
+    /// When the access token stops working, read off the token itself in the
+    /// same parse that took the account. Null when the claim cannot be read,
+    /// which counts as already expired — the file is read again then.
+    expires_at: ?i64 = null,
     pub fn deinit(self: Credentials, a: std.mem.Allocator) void {
         self.parsed.deinit();
         a.free(self.account_id);
@@ -178,14 +182,20 @@ fn read(a: std.mem.Allocator, io: std.Io, auth_path: []const u8) !std.json.Parse
     return std.json.parseFromSlice(Tokens, a, data, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
 }
 
+/// When the token in hand stops working, from claims already parsed — the
+/// same parse the account comes out of, so one token is decoded once.
+fn expirationOf(claims: std.json.Parsed(std.json.Value)) ?i64 {
+    if (claims.value != .object) return null;
+    const expiration = claims.value.object.get("exp") orelse return null;
+    return if (expiration == .integer) expiration.integer else null;
+}
+
 /// When the access token stops working, from the token itself. A token whose
 /// claim cannot be read is treated as expired.
 fn expiresAt(a: std.mem.Allocator, access_token: []const u8) ?i64 {
     const claims = jwt(a, access_token) catch return null;
     defer claims.deinit();
-    if (claims.value != .object) return null;
-    const expiration = claims.value.object.get("exp") orelse return null;
-    return if (expiration == .integer) expiration.integer else null;
+    return expirationOf(claims);
 }
 
 /// The account a token belongs to, which the Codex backend wants beside the
@@ -193,14 +203,28 @@ fn expiresAt(a: std.mem.Allocator, access_token: []const u8) ?i64 {
 fn accountOf(a: std.mem.Allocator, access_token: []const u8) ![]u8 {
     const claims = try jwt(a, access_token);
     defer claims.deinit();
+    return accountFrom(a, claims);
+}
+
+/// The same account, out of claims the caller has already parsed.
+fn accountFrom(a: std.mem.Allocator, claims: std.json.Parsed(std.json.Value)) ![]u8 {
     if (claims.value != .object) return error.InvalidToken;
     const auth = claims.value.object.get("https://api.openai.com/auth") orelse return error.InvalidToken;
     return a.dupe(u8, try field(auth, "chatgpt_account_id"));
 }
 
-fn wrap(a: std.mem.Allocator, tokens: std.json.Parsed(Tokens)) !Credentials {
+/// The credentials out of tokens read from the file. `claims` is the parse
+/// of the access token the caller already made for its expiration; when it
+/// has none — a token that was just refreshed — it is parsed here, once.
+fn wrap(a: std.mem.Allocator, tokens: std.json.Parsed(Tokens), claims: ?std.json.Parsed(std.json.Value)) !Credentials {
     errdefer tokens.deinit();
-    return .{ .parsed = tokens, .account_id = try accountOf(a, tokens.value.access_token) };
+    const parsed = claims orelse try jwt(a, tokens.value.access_token);
+    defer if (claims == null) parsed.deinit();
+    return .{
+        .parsed = tokens,
+        .account_id = try accountFrom(a, parsed),
+        .expires_at = expirationOf(parsed),
+    };
 }
 
 /// Exchange the refresh token for a new pair, and save it.
@@ -247,8 +271,17 @@ var refresh_lock: std.Io.Mutex = .init;
 /// request starting now cannot expire while it is in flight.
 fn needsRefresh(a: std.mem.Allocator, io: std.Io, access_token: []const u8, rejected: ?[]const u8) bool {
     if (rejected) |refused| return std.mem.eql(u8, access_token, refused);
-    const expiration = expiresAt(a, access_token) orelse return true;
-    return expiration <= std.Io.Timestamp.now(io, .real).toSeconds() + 60;
+    const claims = jwt(a, access_token) catch return true;
+    defer claims.deinit();
+    return needsRefreshClaims(io, claims);
+}
+
+/// The same question for a token whose claims are already in hand — `resolve`
+/// parses them once for this and for the account alike.
+fn needsRefreshClaims(io: std.Io, claims: ?std.json.Parsed(std.json.Value)) bool {
+    const expiration = if (claims) |parsed| expirationOf(parsed) else null;
+    const exp = expiration orelse return true;
+    return exp <= std.Io.Timestamp.now(io, .real).toSeconds() + 60;
 }
 
 /// The credentials to use, refreshed only when the file's own token cannot be
@@ -262,7 +295,15 @@ fn resolve(a: std.mem.Allocator, io: std.Io, auth_path: []const u8, rejected: ?[
     defer refresh_lock.unlock(io);
 
     const tokens = try read(a, io, auth_path);
-    if (!needsRefresh(a, io, tokens.value.access_token, rejected)) return wrap(a, tokens);
+    // A token the backend has just refused is exchanged whatever its clock
+    // says, and its claims are not worth parsing to learn that. Any other
+    // token's claims are parsed once here, and that one parse is what both
+    // readings take from: whether it can still be sent, and the account the
+    // backend wants beside it.
+    const refused = if (rejected) |r| std.mem.eql(u8, tokens.value.access_token, r) else false;
+    const claims: ?std.json.Parsed(std.json.Value) = if (refused) null else jwt(a, tokens.value.access_token) catch null;
+    defer if (claims) |parsed| parsed.deinit();
+    if (!refused and !needsRefreshClaims(io, claims)) return wrap(a, tokens, claims);
 
     // Every path below owns the tokens it read and frees them exactly once:
     // `wrap` takes them over, and an error on the way out frees them here.
@@ -281,7 +322,7 @@ fn resolve(a: std.mem.Allocator, io: std.Io, auth_path: []const u8, rejected: ?[
         return won;
     };
     tokens.deinit();
-    return wrap(a, refreshed);
+    return wrap(a, refreshed, null);
 }
 
 /// A refused exchange ends the sign-in unless a second client of the same file
@@ -292,7 +333,7 @@ fn awaitAnotherRefresh(a: std.mem.Allocator, io: std.Io, auth_path: []const u8, 
     while (attempt < 5) : (attempt += 1) {
         if (attempt > 0) io.sleep(.fromMilliseconds(150), .awake) catch {};
         const tokens = try read(a, io, auth_path);
-        if (!std.mem.eql(u8, tokens.value.access_token, sent)) return wrap(a, tokens);
+        if (!std.mem.eql(u8, tokens.value.access_token, sent)) return wrap(a, tokens, null);
         tokens.deinit();
     }
     return error.CodexLoginRequired;
