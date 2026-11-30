@@ -184,14 +184,18 @@ fn perform(allocator: std.mem.Allocator, deadline: *Deadline, request: Request) 
     var current: []u8 = try allocator.dupe(u8, request.url);
     defer allocator.free(current);
 
+    // One client for the whole chain of hops rather than one per hop: its
+    // connection pool is what a redirect back to the same host reads its next
+    // request through, instead of a fresh TCP connection each time. The
+    // deadline outlives every hop, so the io it hands out stays valid here.
+    var client: std.http.Client = .{ .allocator = allocator, .io = deadline.io() };
+    defer client.deinit();
+
     var hop: u16 = 0;
     while (true) {
         const uri = std.Uri.parse(current) catch |err| return .{
             .failure = .{ .step = .invalid_url, .reason = err },
         };
-
-        var client: std.http.Client = .{ .allocator = allocator, .io = deadline.io() };
-        defer client.deinit();
 
         var req = client.request(.GET, uri, .{
             // `std.http` writes `extra_headers` and keeps `privileged_headers`
@@ -219,7 +223,10 @@ fn perform(allocator: std.mem.Allocator, deadline: *Deadline, request: Request) 
                 const next = (join(allocator, current, target) catch null) orelse return .{
                     .failure = .{ .step = .invalid_url, .reason = error.InvalidRedirect },
                 };
-                if (req.connection) |connection| connection.closing = true;
+                // The connection is not closed off: `req.deinit` drains what
+                // the redirect left unread — bounded by the same deadline —
+                // and hands it back to the pool, so a redirect that stays on
+                // this host is followed over the connection it came from.
                 allocator.free(current);
                 current = next;
                 hop += 1;
@@ -261,7 +268,7 @@ fn answer(
     if (!has_body) {
         // Nothing will drain the body, and deinit's own drain would block on a
         // response whose framing never ends. Closing the connection instead
-        // costs nothing: this client is not reused.
+        // costs nothing: this connection is not reused.
         if (response.request.connection) |connection| connection.closing = true;
     }
 
@@ -309,6 +316,11 @@ fn cutAt(text: []const u8, limit: usize) []const u8 {
     return text[0..end];
 }
 
+/// The buffer a response body is read through: the reader's whole window, so
+/// a large page arrives in a handful of reads rather than millions of tiny
+/// ones. As large as one transfer in the MCP transport.
+const transfer_buffer_bytes: usize = 64 * 1024;
+
 /// Read the body, up to `limit` bytes. A body longer than that is cut, and the
 /// caller is told so: CCR owns caching and presentation, not the bound on what a
 /// single page may cost the session.
@@ -320,16 +332,21 @@ fn readResponseBody(
     const decompress_buffer = try allocDecompressBuffer(allocator, response.head.content_encoding);
     defer allocator.free(decompress_buffer);
 
-    var transfer_buffer: [64]u8 = undefined;
+    var transfer_buffer: [transfer_buffer_bytes]u8 = undefined;
     var decompress: std.http.Decompress = undefined;
     const reader = response.readerDecompressing(&transfer_buffer, &decompress, decompress_buffer);
 
     var aw: std.Io.Writer.Allocating = .init(allocator);
     errdefer aw.deinit();
 
+    // One bounded read at a time, no further than a byte past the limit: that
+    // byte is what tells a cut body from a whole one, and nothing beyond it is
+    // ever read or held — a limit checked only after the whole body had been
+    // streamed still cost the whole body first.
     var truncated = false;
     while (true) {
-        _ = reader.stream(&aw.writer, .unlimited) catch |err| switch (err) {
+        const room = limit + 1 - aw.written().len;
+        _ = reader.stream(&aw.writer, .limited(room)) catch |err| switch (err) {
             error.EndOfStream => break,
             else => return err,
         };
