@@ -315,16 +315,15 @@ const Wrap = struct {
             // Each chunk after the first starts a fresh line, so it needs the
             // continuation prefix written before anything else.
             try self.ensureLine();
-            const taken = term.takeFit(rest, self.width -| self.col);
-            const chunk = rest[0..taken];
-            const chunk_width = term.width(chunk);
+            const fit = term.takeFitMeasured(rest, self.width -| self.col);
+            const chunk = rest[0..fit.bytes];
 
             try self.flushSpaces();
             try self.setStyle(s);
             try self.w.writeAll(chunk);
-            self.col += chunk_width;
+            self.col += fit.width;
 
-            rest = rest[taken..];
+            rest = rest[fit.bytes..];
             if (rest.len > 0) try self.breakLine();
         }
     }

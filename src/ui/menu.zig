@@ -125,6 +125,84 @@ const Edit = struct {
 /// requires a blocking second read, and both CSI and application arrows work.
 /// Each question in `slots` keeps its own selection, so moving between them
 /// loses nothing.
+/// The buffers that drawing a form needs, kept on the form rather than made
+/// anew for every row, header and frame.
+///
+/// Measuring draws every tab in full and a clipped form draws its body again
+/// with one fewer row, so one key draws the same rows several times over —
+/// dozens of small allocations per key when every pass made its own. One set,
+/// cleared between uses, costs those allocations once for the form's whole
+/// life. Nothing kept here outlives the call that fills it: the slices handed
+/// out are read and written before any buffer is cleared again.
+const Scratch = struct {
+    /// The allocator the buffers were taken from, null until the first draw.
+    taken: ?std.mem.Allocator = null,
+    /// The finished frame. `drawDocked` copies this out line by line while
+    /// `drawForm` writes its own frame into `content`: one nests inside the
+    /// other, so they are never the same buffer.
+    docked: std.Io.Writer.Allocating = undefined,
+    content: std.Io.Writer.Allocating = undefined,
+    /// The question measured on its own before the body is laid out, and the
+    /// pass that measures every tab in `naturalRows`.
+    probe: std.Io.Writer.Allocating = undefined,
+    /// One option row's parts: its label, the caret cell, what follows the
+    /// caret and the row's description.
+    body: std.Io.Writer.Allocating = undefined,
+    caret: std.Io.Writer.Allocating = undefined,
+    after: std.Io.Writer.Allocating = undefined,
+    description: std.Io.Writer.Allocating = undefined,
+    /// The sanitised copy of each span, shared by every row written.
+    clean: std.Io.Writer.Allocating = undefined,
+    /// The header's number prefix and the answer drawn after the question.
+    prefix: std.Io.Writer.Allocating = undefined,
+    answer: std.Io.Writer.Allocating = undefined,
+    /// The key legend under the rows.
+    hint: std.Io.Writer.Allocating = undefined,
+    ready: bool = false,
+
+    /// Take the buffers from `allocator`, unless they are already taken: every
+    /// pass draws one form with one allocator, so this is a no-op from the
+    /// second call on.
+    fn use(self: *Scratch, allocator: std.mem.Allocator) void {
+        if (self.ready) {
+            const taken = self.taken.?;
+            if (taken.ptr == allocator.ptr and taken.vtable == allocator.vtable) return;
+            self.deinit();
+        }
+        self.* = .{
+            .taken = allocator,
+            .docked = .init(allocator),
+            .content = .init(allocator),
+            .probe = .init(allocator),
+            .body = .init(allocator),
+            .caret = .init(allocator),
+            .after = .init(allocator),
+            .description = .init(allocator),
+            .clean = .init(allocator),
+            .prefix = .init(allocator),
+            .answer = .init(allocator),
+            .hint = .init(allocator),
+            .ready = true,
+        };
+    }
+
+    fn deinit(self: *Scratch) void {
+        if (!self.ready) return;
+        self.docked.deinit();
+        self.content.deinit();
+        self.probe.deinit();
+        self.body.deinit();
+        self.caret.deinit();
+        self.after.deinit();
+        self.description.deinit();
+        self.clean.deinit();
+        self.prefix.deinit();
+        self.answer.deinit();
+        self.hint.deinit();
+        self.* = .{};
+    }
+};
+
 const Form = struct {
     slots: []Slot,
     /// The tab the keyboard belongs to: a question, or `slots.len` for the tab
@@ -161,10 +239,14 @@ const Form = struct {
     /// place is part of the answer: the typed-into row gives the caret a cell
     /// of its own, one the text does not have when the caret is at its end.
     measured: ?struct { columns: usize, rows: usize, caret_at_end: bool } = null,
+    /// What drawing runs on, reused across rows, headers and frames instead of
+    /// being made anew for each — see `Scratch`.
+    scratch: Scratch = .{},
 
     fn deinit(self: *Form) void {
         self.edit.text.deinit(self.allocator);
         self.edit.text = .empty;
+        self.scratch.deinit();
     }
 
     /// Drop the measured height: what the form says has changed, so how far it
@@ -629,15 +711,13 @@ const Row = struct {
 /// break — Chinese, a long path — breaks wherever the line ends.
 fn writeRow(
     w: *std.Io.Writer,
-    allocator: std.mem.Allocator,
     spans: []const Span,
     columns: usize,
     indent: usize,
     max_lines: usize,
+    clean: *std.Io.Writer.Allocating,
 ) !Row {
-    var clean: std.Io.Writer.Allocating = .init(allocator);
-    defer clean.deinit();
-    return writeRowMarked(w, spans, columns, indent, max_lines, null, &clean);
+    return writeRowMarked(w, spans, columns, indent, max_lines, null, clean);
 }
 
 /// `writeRow`, also saying where the first cell of span `mark_span` was drawn.
@@ -695,13 +775,13 @@ fn writeRowMarked(
                 break :outer;
             }
             const room = limit -| col;
-            const take = term.takeFit(rest, room);
+            const fit = term.takeFitMeasured(rest, room);
             // A wide codepoint with only one cell left is wrapped to the next
             // line rather than overflowing into the row below it.
-            const fits = col == 0 or term.width(rest[0..take]) <= room;
+            const fits = col == 0 or fit.width <= room;
             if (fits) {
-                var chunk: []const u8 = rest[0..take];
-                var next: []const u8 = rest[take..];
+                var chunk: []const u8 = rest[0..fit.bytes];
+                var next: []const u8 = rest[fit.bytes..];
                 // Break between words when the line has a space to break at,
                 // so Latin text wraps the way it reads; Chinese and long paths
                 // break wherever the line ends.
@@ -888,13 +968,12 @@ fn naturalRows(allocator: std.mem.Allocator, state: *Form, columns: usize) !usiz
     }
     const focus = state.focus;
     defer state.focus = focus;
-    var probe: std.Io.Writer.Allocating = .init(allocator);
-    defer probe.deinit();
+    state.scratch.use(allocator);
     var tallest: usize = 0;
     for (0..state.tabs()) |tab| {
         state.focus = tab;
-        probe.clearRetainingCapacity();
-        const body = try drawBody(allocator, &probe.writer, state, columns, no_limit, state.tabs() > 1, true, visible_window, no_limit);
+        state.scratch.probe.clearRetainingCapacity();
+        const body = try drawBody(allocator, &state.scratch.probe.writer, state, columns, no_limit, state.tabs() > 1, true, visible_window, no_limit);
         tallest = @max(tallest, body.lines);
     }
     const rows = @as(usize, @intFromBool(state.tabs() > 1)) + tallest;
@@ -1270,11 +1349,11 @@ fn tabStyle(state: *const Form, index: usize) []const u8 {
 
 /// Convert logical rows to absolute screen coordinates. In particular, never
 /// emit the last row's newline into the status bar or the log scroll region.
-fn drawDocked(allocator: std.mem.Allocator, w: *std.Io.Writer, state: *const Form, view: Viewport) !void {
-    var content: std.Io.Writer.Allocating = .init(allocator);
-    defer content.deinit();
-    _ = try drawForm(allocator, &content.writer, state, view.columns, view.height);
-    var lines = std.mem.splitSequence(u8, content.written(), "\r\n");
+fn drawDocked(allocator: std.mem.Allocator, w: *std.Io.Writer, state: *Form, view: Viewport) !void {
+    state.scratch.use(allocator);
+    state.scratch.docked.clearRetainingCapacity();
+    _ = try drawForm(allocator, &state.scratch.docked.writer, state, view.columns, view.height);
+    var lines = std.mem.splitSequence(u8, state.scratch.docked.written(), "\r\n");
     for (0..view.height) |row| {
         try w.print(sgr.ROW_START ++ sgr.CLEAR_LINE, .{view.top + row});
         if (lines.next()) |line| try w.writeAll(line);
@@ -1290,9 +1369,10 @@ fn drawDocked(allocator: std.mem.Allocator, w: *std.Io.Writer, state: *const For
 /// drawn again with one fewer option row while the row the keys act on is cut
 /// short. That row is drawn whole whenever the space allows it, and a
 /// neighbour that does not fit is clipped around it.
-fn drawForm(allocator: std.mem.Allocator, w: *std.Io.Writer, state: *const Form, columns: usize, height: usize) !usize {
+fn drawForm(allocator: std.mem.Allocator, w: *std.Io.Writer, state: *Form, columns: usize, height: usize) !usize {
     if (state.caret_report) |report| report.* = null;
     if (height == 0) return 0;
+    state.scratch.use(allocator);
     const show_tabs = state.tabs() > 1 and height >= 4;
     const show_help = height >= 3;
     const chrome: usize = @as(usize, @intFromBool(show_tabs)) + @intFromBool(show_help);
@@ -1302,20 +1382,17 @@ fn drawForm(allocator: std.mem.Allocator, w: *std.Io.Writer, state: *const Form,
     // The question takes the lines its text needs, measured rather than guessed,
     // but never the ones the answers are given in: two of those always stay,
     // however long the question is.
-    var probe: std.Io.Writer.Allocating = .init(allocator);
-    defer probe.deinit();
-    const header_natural = (try drawHeader(allocator, &probe.writer, state, columns, no_limit)).lines;
+    state.scratch.probe.clearRetainingCapacity();
+    const header_natural = (try drawHeader(allocator, &state.scratch.probe.writer, state, columns, no_limit)).lines;
     const header_lines = @min(header_natural, @max(@as(usize, 1), body_height -| 2));
     const count = state.focusedSlot().rowCount(state.freeText());
 
     var visible = @min(count, visible_window);
-    var content: std.Io.Writer.Allocating = .init(allocator);
-    defer content.deinit();
     var rows: usize = 0;
     var caret: ?Cell = null;
     while (true) {
-        content.clearRetainingCapacity();
-        const body = try drawBody(allocator, &content.writer, state, columns, body_height, show_tabs, show_help, visible, header_lines);
+        state.scratch.content.clearRetainingCapacity();
+        const body = try drawBody(allocator, &state.scratch.content.writer, state, columns, body_height, show_tabs, show_help, visible, header_lines);
         rows = body.lines;
         caret = body.caret;
         if (!body.focused_cut or visible <= 1) break;
@@ -1327,7 +1404,7 @@ fn drawForm(allocator: std.mem.Allocator, w: *std.Io.Writer, state: *const Form,
         try drawTabs(allocator, w, state, columns);
         drawn += 1;
     }
-    try w.writeAll(content.written());
+    try w.writeAll(state.scratch.content.written());
     // The caret counts from the form's first line, so the strip above the body
     // moves it down.
     if (state.caret_report) |report| {
@@ -1351,26 +1428,26 @@ const Body = struct {
 /// an answer — what the answer was: the question carries the row's weight, the
 /// answer that follows it is dimmed, and the lines the question wraps onto sit
 /// under it, past the "1/2 " mark.
-fn drawHeader(allocator: std.mem.Allocator, w: *std.Io.Writer, state: *const Form, columns: usize, max_lines: usize) !Row {
+fn drawHeader(allocator: std.mem.Allocator, w: *std.Io.Writer, state: *Form, columns: usize, max_lines: usize) !Row {
+    state.scratch.use(allocator);
     const slot = state.focusedSlot().*;
-    var prefix: std.Io.Writer.Allocating = .init(allocator);
-    defer prefix.deinit();
-    try prefix.writer.writeAll("  ");
-    if (state.slots.len > 1 and !state.onConfirm()) try prefix.writer.print("{d}/{d} ", .{ state.focus + 1, state.slots.len });
-    var answer: std.Io.Writer.Allocating = .init(allocator);
-    defer answer.deinit();
+    state.scratch.prefix.clearRetainingCapacity();
+    try state.scratch.prefix.writer.writeAll("  ");
+    if (state.slots.len > 1 and !state.onConfirm())
+        try state.scratch.prefix.writer.print("{d}/{d} ", .{ state.focus + 1, state.slots.len });
+    state.scratch.answer.clearRetainingCapacity();
     if (slot.answered) {
         if (slot.custom) |text|
-            try answer.writer.print("  → {s}", .{text})
+            try state.scratch.answer.writer.print("  → {s}", .{text})
         else if (slot.options.len > 0)
-            try answer.writer.print("  → {s}", .{slot.options[@min(slot.selected, slot.options.len - 1)].label});
+            try state.scratch.answer.writer.print("  → {s}", .{slot.options[@min(slot.selected, slot.options.len - 1)].label});
     }
     const spans = [_]Span{
-        .{ .text = prefix.written() },
+        .{ .text = state.scratch.prefix.written() },
         .{ .style = BOLD, .text = slot.text },
-        .{ .style = DIM, .text = answer.written() },
+        .{ .style = DIM, .text = state.scratch.answer.written() },
     };
-    return writeRow(w, allocator, &spans, columns, term.width(prefix.written()), max_lines);
+    return writeRow(w, &spans, columns, term.width(state.scratch.prefix.written()), max_lines, &state.scratch.clean);
 }
 
 /// The focused question, the answer rows it offers, and the hint that names the
@@ -1381,7 +1458,7 @@ fn drawHeader(allocator: std.mem.Allocator, w: *std.Io.Writer, state: *const For
 fn drawBody(
     allocator: std.mem.Allocator,
     w: *std.Io.Writer,
-    state: *const Form,
+    state: *Form,
     columns: usize,
     height: usize,
     show_tabs: bool,
@@ -1389,6 +1466,7 @@ fn drawBody(
     visible: usize,
     header_lines: usize,
 ) !Body {
+    state.scratch.use(allocator);
     var rows: usize = 0;
     // Whether the row the keys act on was drawn whole: the caller gives it more
     // space by drawing one fewer row.
@@ -1406,20 +1484,10 @@ fn drawBody(
     const recommended = recommendedIndex(slot.options);
     const shown = @min(visible, count);
     const first = @min(slot.selected -| (shown / 2), count -| shown);
-    // What the rows below hold while they are drawn: one set of buffers for
-    // the whole loop, reused by each row, rather than a set per row. Measuring
-    // the form draws every tab in full, so per-row allocations here are paid
-    // on every key that changes what the form says.
-    var scratch_body: std.Io.Writer.Allocating = .init(allocator);
-    defer scratch_body.deinit();
-    var scratch_caret: std.Io.Writer.Allocating = .init(allocator);
-    defer scratch_caret.deinit();
-    var scratch_after: std.Io.Writer.Allocating = .init(allocator);
-    defer scratch_after.deinit();
-    var scratch_description: std.Io.Writer.Allocating = .init(allocator);
-    defer scratch_description.deinit();
-    var scratch_clean: std.Io.Writer.Allocating = .init(allocator);
-    defer scratch_clean.deinit();
+    // What the rows below hold while they are drawn: the form's own set of
+    // buffers, reused by each row and across frames, rather than a set per
+    // row. Measuring the form draws every tab in full, so per-row allocations
+    // here are paid on every key that changes what the form says.
     for (first..first + shown) |i| {
         // A row may take what is left: the focused row is drawn whole before
         // its neighbours get anything, and the caller shrinks the window when
@@ -1430,19 +1498,19 @@ fn drawBody(
         const marker = if (selected) sgr.BOLD_CYAN else "";
         var prefix_buf: [32]u8 = undefined;
         const prefix = try std.fmt.bufPrint(&prefix_buf, "    {s} {d}) ", .{ if (selected) ">" else " ", i + 1 });
-        scratch_body.clearRetainingCapacity();
-        const body = &scratch_body.writer;
-        scratch_caret.clearRetainingCapacity();
-        const caret = &scratch_caret.writer;
-        scratch_after.clearRetainingCapacity();
-        const after = &scratch_after.writer;
+        state.scratch.body.clearRetainingCapacity();
+        const body = &state.scratch.body.writer;
+        state.scratch.caret.clearRetainingCapacity();
+        const caret = &state.scratch.caret.writer;
+        state.scratch.after.clearRetainingCapacity();
+        const after = &state.scratch.after.writer;
         var caret_style: []const u8 = "";
         // The style the text after the caret is drawn in: the row's own, with
         // the caret's attribute switched off again for it.
         var style_buf: [64]u8 = undefined;
         var after_style: []const u8 = marker;
-        scratch_description.clearRetainingCapacity();
-        const description = &scratch_description.writer;
+        state.scratch.description.clearRetainingCapacity();
+        const description = &state.scratch.description.writer;
         if (state.typing and editable == i) {
             // The row being typed into: the words show where they will be
             // answered, and the caret sits in them at a cell of its own, so
@@ -1467,17 +1535,17 @@ fn drawBody(
 
         const spans = [_]Span{
             .{ .style = marker, .text = prefix },
-            .{ .style = marker, .text = scratch_body.written() },
-            .{ .style = if (caret_style.len > 0) caret_style else marker, .text = scratch_caret.written() },
-            .{ .style = after_style, .text = scratch_after.written() },
-            .{ .style = DIM, .text = scratch_description.written() },
+            .{ .style = marker, .text = state.scratch.body.written() },
+            .{ .style = if (caret_style.len > 0) caret_style else marker, .text = state.scratch.caret.written() },
+            .{ .style = after_style, .text = state.scratch.after.written() },
+            .{ .style = DIM, .text = state.scratch.description.written() },
         };
         // A wrapped label and description line up under the label, past the
         // "   > 1) " marker that tells them apart from the question above.
         // The caret of the row being typed into is the second run after the
         // prefix: where it lands is the cell the real cursor is put on.
         const marked = state.typing and editable == i;
-        const row = try writeRowMarked(w, &spans, columns, term.width(prefix), remaining, if (marked) 2 else null, &scratch_clean);
+        const row = try writeRowMarked(w, &spans, columns, term.width(prefix), remaining, if (marked) 2 else null, &state.scratch.clean);
         if (row.mark) |mark| caret_cell = .{ .line = rows + mark.line, .column = mark.column };
         rows += row.lines;
         if (i == slot.selected) {
@@ -1490,24 +1558,23 @@ fn drawBody(
     if (!focused_drawn) focused_cut = true;
 
     if (!show_help) return .{ .lines = rows, .focused_cut = focused_cut, .caret = caret_cell };
-    var hint: std.Io.Writer.Allocating = .init(allocator);
-    defer hint.deinit();
-    try hint.writer.writeAll("  ");
+    state.scratch.hint.clearRetainingCapacity();
+    try state.scratch.hint.writer.writeAll("  ");
     if (state.typing) {
         // The row owns the keys while it is typed into: what is left of them
         // is answering with the words and going back to the options.
-        try hint.writer.writeAll("Enter confirm · Esc back · Ctrl+U clear");
+        try state.scratch.hint.writer.writeAll("Enter confirm · Esc back · Ctrl+U clear");
     } else {
-        if (show_tabs) try hint.writer.writeAll("Tab/Shift+Tab · ");
-        try hint.writer.writeAll(if (state.onConfirm())
+        if (show_tabs) try state.scratch.hint.writer.writeAll("Tab/Shift+Tab · ");
+        try state.scratch.hint.writer.writeAll(if (state.onConfirm())
             "↑/↓ select · Enter submit · Esc cancel"
         else
             "↑/↓ select · Enter confirm · Esc cancel");
     }
-    const spans = [_]Span{.{ .style = DIM, .text = hint.written() }};
+    const spans = [_]Span{.{ .style = DIM, .text = state.scratch.hint.written() }};
     // The hint is one line by construction: it names keys, and a wrapped copy
     // would take a row from the answers it is explaining.
-    rows += (try writeRow(w, allocator, &spans, columns, 2, 1)).lines;
+    rows += (try writeRow(w, &spans, columns, 2, 1, &state.scratch.clean)).lines;
     return .{ .lines = rows, .focused_cut = focused_cut, .caret = caret_cell };
 }
 
@@ -1924,6 +1991,7 @@ test "the form draws horizontal tabs and only the focused question" {
         Slot.init("Second question?", &two_options_b),
     };
     var state = Form{ .slots = &slots };
+    defer state.deinit();
     var aw: std.Io.Writer.Allocating = .init(allocator);
     defer aw.deinit();
     // The tabs, focused header, two options, free-text row, and hint.
@@ -2079,6 +2147,7 @@ test "the strip ends on the confirmation, which submits or takes the words" {
     const allocator = std.testing.allocator;
     var slots = [_]Slot{Slot.init("Which?", &two_options_a)};
     var state = Form{ .slots = &slots, .confirm_tab = true, .focus = slots.len };
+    defer state.deinit();
     var aw: std.Io.Writer.Allocating = .init(allocator);
     defer aw.deinit();
 
@@ -2135,6 +2204,7 @@ test "question dock stays inside its rows without newlines into status" {
         Slot.init("第二个问题?", &two_options_b),
     };
     var state = Form{ .slots = &slots, .confirm_tab = true, .focus = 1 };
+    defer state.deinit();
     slots[1].selected = slots[1].rowCount(true) - 1;
     var dock: std.Io.Writer.Allocating = .init(a);
     defer dock.deinit();
@@ -2179,6 +2249,7 @@ test "short question forms keep the selected option and omit tabs before options
     };
     slots[1].selected = 1;
     var state = Form{ .slots = &slots, .focus = 1, .allow_custom = false };
+    defer state.deinit();
     var aw: std.Io.Writer.Allocating = .init(a);
     defer aw.deinit();
     for (1..4) |height| {
@@ -2195,11 +2266,13 @@ test "menu rows wrap CJK text and flatten model control characters" {
     const allocator = std.testing.allocator;
     var aw: std.Io.Writer.Allocating = .init(allocator);
     defer aw.deinit();
+    var clean: std.Io.Writer.Allocating = .init(allocator);
+    defer clean.deinit();
 
     // Nothing is cut off at the right edge: a row that does not fit carries on
     // the next line, indented under its own text.
     const plain = [_]Span{.{ .text = "你好世界" }};
-    const two = try writeRow(&aw.writer, allocator, &plain, 7, 2, 4);
+    const two = try writeRow(&aw.writer, &plain, 7, 2, 4, &clean);
     try std.testing.expectEqual(@as(usize, 2), two.lines);
     try std.testing.expect(!two.clipped);
     try std.testing.expectEqualStrings(
@@ -2211,7 +2284,7 @@ test "menu rows wrap CJK text and flatten model control characters" {
     // row may carry what a model wrote without moving the cursor.
     aw.clearRetainingCapacity();
     const controls = [_]Span{.{ .text = "你\n好\x1b[2J世界" }};
-    const flattened = try writeRow(&aw.writer, allocator, &controls, 80, 2, 4);
+    const flattened = try writeRow(&aw.writer, &controls, 80, 2, 4, &clean);
     try std.testing.expectEqual(@as(usize, 1), flattened.lines);
     try std.testing.expectEqualStrings("你 好世界" ++ RESET ++ "\x1b[K\r\n", aw.written());
 
@@ -2219,7 +2292,7 @@ test "menu rows wrap CJK text and flatten model control characters" {
     // instead of silently losing its tail.
     aw.clearRetainingCapacity();
     const long = [_]Span{.{ .text = "你好世界你好" }};
-    const clipped = try writeRow(&aw.writer, allocator, &long, 12, 0, 1);
+    const clipped = try writeRow(&aw.writer, &long, 12, 0, 1, &clean);
     try std.testing.expectEqual(@as(usize, 1), clipped.lines);
     try std.testing.expect(clipped.clipped);
     try std.testing.expectEqualStrings("你好世界你…" ++ RESET ++ "\x1b[K\r\n", aw.written());
@@ -2229,11 +2302,13 @@ test "a wrapped row breaks between words and keeps its style" {
     const allocator = std.testing.allocator;
     var aw: std.Io.Writer.Allocating = .init(allocator);
     defer aw.deinit();
+    var clean: std.Io.Writer.Allocating = .init(allocator);
+    defer clean.deinit();
 
     // Eleven columns of room: "one two" fits, and the space it was broken at
     // does not start the next line, which is indented under the row's text.
     const words = [_]Span{.{ .style = BOLD, .text = "one two three" }};
-    const broke = try writeRow(&aw.writer, allocator, &words, 12, 3, 4);
+    const broke = try writeRow(&aw.writer, &words, 12, 3, 4, &clean);
     try std.testing.expectEqual(@as(usize, 2), broke.lines);
     try std.testing.expectEqualStrings(
         BOLD ++ "one two" ++ RESET ++ "\x1b[K\r\n" ++
@@ -2248,7 +2323,7 @@ test "a wrapped row breaks between words and keeps its style" {
         .{ .style = sgr.BOLD_CYAN, .text = "    > 1) Alpha" },
         .{ .style = DIM, .text = "  first choice" },
     };
-    const described = try writeRow(&aw.writer, allocator, &mixed, 24, 9, 4);
+    const described = try writeRow(&aw.writer, &mixed, 24, 9, 4, &clean);
     try std.testing.expectEqual(@as(usize, 2), described.lines);
     try std.testing.expectEqualStrings(
         sgr.BOLD_CYAN ++ "    > 1) Alpha" ++ DIM ++ "  first" ++ RESET ++ "\x1b[K\r\n" ++
@@ -2269,6 +2344,7 @@ test "the form asks for the rows long text wraps onto, and draws them all" {
     };
     var slots = [_]Slot{Slot.init("这个改动应该同时覆盖 macOS 与 Linux 上的换行行为，请选择你希望我采用的处理方式", &long_options)};
     var state = Form{ .slots = &slots };
+    defer state.deinit();
 
     // Wrapped at a narrow width the form is taller than counting rows, not
     // lines, would have it: that is the height it asks the dock for.
@@ -2320,6 +2396,7 @@ test "a form taller than the dock asks for one height, however often it is redra
     };
     var slots = [_]Slot{Slot.init("这个改动应该同时覆盖 macOS 与 Linux 上的换行行为，请选择你希望我采用的处理方式", &long_options)};
     var state = Form{ .slots = &slots };
+    defer state.deinit();
 
     var probe = DockProbe{ .cap = 6, .width = 30 };
     defer probe.asked.deinit(allocator);
@@ -2346,6 +2423,7 @@ test "a form is measured once for a width, and again once a key changes it" {
     const allocator = std.testing.allocator;
     var slots = [_]Slot{ Slot.init("First question?", &two_options_a), Slot.init("Second?", &two_options_b) };
     var state = Form{ .slots = &slots };
+    defer state.deinit();
 
     // Every tab is drawn in full to find the tallest one; a redraw with the
     // same width and no key in between must not do that work again.

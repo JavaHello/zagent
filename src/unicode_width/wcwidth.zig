@@ -107,6 +107,16 @@ fn listBisearch(ucs: u21, list: []const u21) bool {
 ///       Full-width (F) category as defined in Unicode Technical
 ///       Report #11 have a column width of 2.
 pub fn wcwidth(wc: u21) isize {
+    // ASCII fast path: the manual list holds only NUL below 0x80, the zero
+    // table starts at U+0300 and the wide table at U+1100, so no lookup can
+    // change the answer here. Same order as the paths below: NUL before the
+    // control range it would otherwise fall into.
+    if (wc < 0x80) {
+        if (wc == 0) return 0;
+        if (wc < 0x20 or wc >= 0x7f) return -1;
+        return 1;
+    }
+
     // Manual list
     if (listBisearch(wc, &zero_width_cf)) {
         return 0;
@@ -134,8 +144,12 @@ test "terminal widths cover controls combining marks CJK and emoji" {
     const cases = .{
         .{ @as(u21, 0), @as(isize, 0) },
         .{ @as(u21, '\n'), @as(isize, -1) },
+        .{ @as(u21, 0x01), @as(isize, -1) },
+        .{ @as(u21, 0x7e), @as(isize, 1) },
         .{ @as(u21, 0x7f), @as(isize, -1) },
+        .{ @as(u21, 0x9f), @as(isize, -1) },
         .{ @as(u21, 'A'), @as(isize, 1) },
+        .{ @as(u21, ' '), @as(isize, 1) },
         .{ @as(u21, 0x301), @as(isize, 0) },
         .{ @as(u21, 0x200d), @as(isize, 0) },
         .{ @as(u21, '中'), @as(isize, 2) },

@@ -156,25 +156,58 @@ pub fn width(bytes: []const u8) usize {
 /// zero-width codepoints are pulled into the chunk so that a combining mark or
 /// a ZWJ sequence never starts the following line.
 pub fn takeFit(bytes: []const u8, avail: usize) usize {
-    if (bytes.len == 0) return 0;
+    return takeFitMeasured(bytes, avail).bytes;
+}
+
+/// What `takeFit` took: its byte length and the cells those bytes occupy.
+///
+/// `width` answers exactly what `width` answers for those same bytes, so a
+/// caller that lays out with both does not measure them twice.
+pub const Fit = struct {
+    /// Bytes taken, always on a codepoint boundary.
+    bytes: usize,
+    /// Cells `bytes` occupies when printed: `width(bytes)`, including a first
+    /// codepoint forced in when nothing fits and any trailing zero-width
+    /// codepoints pulled in after it, which add nothing.
+    width: usize,
+};
+
+/// `takeFit` with the width worked out on the same pass, so a caller that needs
+/// both does not measure the same bytes twice.
+pub fn takeFitMeasured(bytes: []const u8, avail: usize) Fit {
+    if (bytes.len == 0) return .{ .bytes = 0, .width = 0 };
 
     var i: usize = 0;
     var used: usize = 0;
+    var escaped = false;
     while (i < bytes.len) {
         const cp = decodeAt(bytes, i);
         const w = codepointWidth(cp);
         if (used + w > avail) break;
+        // An escape sequence's bytes are counted as cells here — that is how
+        // the chunk has always been chosen — while `width` counts the whole
+        // sequence as nothing. The prefix is remeasured below when one is in
+        // it, so that `width` still answers `width(bytes)`.
+        if (bytes[i] == 0x1b) escaped = true;
         used += w;
         i += cp.len;
     }
-    if (i == 0) i = decodeAt(bytes, 0).len;
+    if (i == 0) {
+        // Nothing fits, but the chunk still takes one codepoint so that the
+        // caller looping over the remainder makes progress; what it took is
+        // that codepoint's own width, not the zero the loop never added.
+        const cp = decodeAt(bytes, 0);
+        i = cp.len;
+        used = codepointWidth(cp);
+        escaped = bytes[0] == 0x1b;
+    }
 
     while (i < bytes.len) {
         const cp = decodeAt(bytes, i);
         if (codepointWidth(cp) != 0) break;
         i += cp.len;
     }
-    return i;
+    return .{ .bytes = i, .width = if (escaped) width(bytes[0..i]) else used };
 }
 
 /// Columns a renderer may fill. One cell is left empty so that writing a full
@@ -297,6 +330,32 @@ test "width ignores escape sequences" {
 test "width counts a tab as one cell" {
     try expectEqual(1, width("\t"));
     try expectEqual(3, width("a\tb"));
+}
+
+test "takeFitMeasured answers the width of the bytes it took" {
+    const cases = [_]struct { text: []const u8, avail: usize }{
+        .{ .text = "hello world", .avail = 5 },
+        .{ .text = "你好世界", .avail = 3 },
+        // A combining mark is pulled into the chunk and adds no cell.
+        .{ .text = "e\xcc\x81x", .avail = 1 },
+        .{ .text = "\xffbad", .avail = 2 },
+        .{ .text = "", .avail = 4 },
+    };
+    for (cases) |case| {
+        const fit = takeFitMeasured(case.text, case.avail);
+        try expect(fit.bytes <= case.text.len);
+        try expect(fit.bytes > 0 or case.text.len == 0);
+        try expectEqual(width(case.text[0..fit.bytes]), fit.width);
+    }
+    // A codepoint wider than the room still goes in, at its own width.
+    const forced = takeFitMeasured("中", 1);
+    try expectEqual(@as(usize, 3), forced.bytes);
+    try expectEqual(@as(usize, 2), forced.width);
+    // An escape sequence is cells for the walk that chooses the chunk and
+    // nothing for the width the caller lays out with.
+    const styled = takeFitMeasured("\x1b[1mred\x1b[0m", 20);
+    try expectEqual(@as(usize, 11), styled.bytes);
+    try expectEqual(@as(usize, 3), styled.width);
 }
 
 test "decodeAt reports length and validity" {

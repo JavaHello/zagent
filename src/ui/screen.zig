@@ -768,8 +768,8 @@ pub const Screen = struct {
             try w.writeAll(indent);
             // The wrapper must make progress even for a wide codepoint in a
             // one-cell viewport; painting it must not wrap into the editor.
-            const end = term.takeFit(line, width);
-            if (term.width(line[0..end]) <= width) try w.writeAll(line[0..end]);
+            const fit = term.takeFitMeasured(line, width);
+            if (fit.width <= width) try w.writeAll(line[0..fit.bytes]);
             try w.writeAll(RESET);
             row += 1;
         }
