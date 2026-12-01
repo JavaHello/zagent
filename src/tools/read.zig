@@ -157,11 +157,11 @@ fn run(ctx: tool.Context, arguments: []const u8) !ToolResult {
     if (result.is_error) return result;
     // Read is the one tool whose output a later call can repeat, so the second
     // copy is folded away here, where the page that was asked for and the
-    // history it repeats are both at hand. The key is hashed from what this
-    // call already parsed: the arguments are one document and are read once.
+    // history it repeats are both at hand. The page comes from what this call
+    // already parsed: the arguments are one document and are read once.
     defer ctx.allocator.free(result.output);
     return .{
-        .output = try deduplicateKeyed(ctx.allocator, history(ctx), readKeyOf(path, page, result.output), result.output),
+        .output = try deduplicateKeyed(ctx.allocator, history(ctx), .{ .path = path, .page = page }, result.output),
         .is_error = false,
     };
 }
@@ -189,91 +189,111 @@ pub fn deduplicateReadResult(
     arguments: []const u8,
     content: []const u8,
 ) ![]u8 {
-    return deduplicateKeyed(allocator, messages, try readKey(allocator, arguments, content), content);
+    // The call's arguments are read once, and the tree that reading made is
+    // what the key below borrows from for as long as it is needed.
+    const key = (try parseKey(allocator, arguments)) orelse return allocator.dupe(u8, content);
+    defer key.deinit();
+    return deduplicateKeyed(allocator, messages, key.key, content);
 }
 
-/// The same, for a caller that has the key already: `digest` is what the call
-/// that produced `content` hashes to, or null when it cannot be hashed and so
-/// cannot be recognised as a repeat of anything.
-fn deduplicateKeyed(
-    allocator: std.mem.Allocator,
-    messages: []const parse_common.Message,
-    digest: ?[32]u8,
-    content: []const u8,
-) ![]u8 {
-    if (digest) |key| {
-        for (messages, 0..) |message, index| {
-            if (!std.mem.eql(u8, message.role, "tool")) continue;
-            const id = message.tool_call_id orelse continue;
-            const previous_content = (message.tool_result orelse continue).output;
-            // A duplicate marker cannot stand in for a full result. A length
-            // that differs settles it before any of the bytes are compared.
-            if (previous_content.len != content.len) continue;
-            if (!std.mem.eql(u8, previous_content, content)) continue;
-            var previous_index = index;
-            scan: while (previous_index > 0) {
-                previous_index -= 1;
-                const calls = messages[previous_index].tool_calls orelse continue;
-                for (calls) |previous_call| {
-                    if (!std.mem.eql(u8, previous_call.id, id)) continue;
-                    // Only a read can repeat a read — and a call id is
-                    // answered once, so the call has been found now and the
-                    // history behind it holds nothing more to find.
-                    if (!std.mem.eql(u8, previous_call.name, spec.name)) break :scan;
-                    const previous_key = try readKey(allocator, previous_call.arguments, previous_content) orelse break :scan;
-                    if (std.mem.eql(u8, &key, &previous_key)) {
-                        var content_digest: [32]u8 = undefined;
-                        std.crypto.hash.sha2.Sha256.hash(content, &content_digest, .{});
-                        const marker = try std.fmt.allocPrint(allocator, duplicate_marker, .{ std.fmt.bytesToHex(content_digest, .lower), id });
-                        if (marker.len < content.len) return marker;
-                        allocator.free(marker);
-                        return allocator.dupe(u8, content);
-                    }
-                    break :scan;
-                }
-            }
-        }
-    }
-    return allocator.dupe(u8, content);
+/// What makes two reads the same page: the file a call named, exactly as its
+/// arguments spell it, and the lines it asked for. The outputs of a candidate
+/// are already known to be the same bytes when this is what is compared, so a
+/// repeat is settled by the page the two calls named rather than by hashing
+/// those bytes a second and a third time.
+pub const Key = struct {
+    path: []const u8,
+    page: ReadPage,
+};
+
+/// The same page, compared field by field: nothing about a call's JSON
+/// spelling reaches this, and no bytes of the output are hashed to get here.
+fn samePage(a: Key, b: Key) bool {
+    if (!std.mem.eql(u8, a.path, b.path)) return false;
+    return a.page.offset == b.page.offset and a.page.limit == b.page.limit;
 }
 
-/// The key of a call given as JSON arguments, or null when the arguments name
-/// no page this tool could have read. The arguments are one document and are
-/// read once, however much the key asks of them.
-fn readKey(allocator: std.mem.Allocator, arguments: []const u8, content: []const u8) !?[32]u8 {
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, arguments, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return err,
-        else => return null,
-    };
-    defer parsed.deinit();
-    const object = switch (parsed.value) {
+/// The key a parsed call names, borrowed from the tree it was parsed into, or
+/// null when it names no page this tool could have read.
+fn keyIn(value: std.json.Value) ?Key {
+    const object = switch (value) {
         .object => |object| object,
         else => return null,
     };
     const path = object.get("path") orelse return null;
     if (path != .string) return null;
-    // The path and the page come out of the one parse above: this key is a
-    // question about the call's arguments, and they are one document.
     const page = readPageOf(object) catch return null;
-    return readKeyOf(path.string, page, content);
+    return .{ .path = path.string, .page = page };
 }
 
-/// Hash the effective read arguments plus output — not the JSON spelling: the
-/// path and the page a call named, and what it produced. Path spelling is
-/// intentionally exact: resolving aliases could conflate paths whose targets
-/// change between reads.
-fn readKeyOf(path: []const u8, page: ReadPage, content: []const u8) [32]u8 {
-    var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    hash.update(path);
-    // A length prefix prevents a path from being confused with page bytes.
-    var fields: [24]u8 = undefined;
-    std.mem.writeInt(u64, fields[0..8], @intCast(path.len), .little);
-    std.mem.writeInt(u64, fields[8..16], @intCast(page.offset), .little);
-    // 0 is a limit no caller can ask for, so it marks the page that has none.
-    std.mem.writeInt(u64, fields[16..24], @intCast(page.limit orelse 0), .little);
-    hash.update(&fields);
-    hash.update(content);
-    return hash.finalResult();
+/// A key still in JSON, with the tree it borrows from beside it.
+const ParsedKey = struct {
+    tree: std.json.Parsed(std.json.Value),
+    key: Key,
+
+    fn deinit(self: ParsedKey) void {
+        self.tree.deinit();
+    }
+};
+
+fn parseKey(allocator: std.mem.Allocator, arguments: []const u8) !?ParsedKey {
+    const tree = std.json.parseFromSlice(std.json.Value, allocator, arguments, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        // Arguments that do not parse name no page: the tool's own parser is
+        // where that is reported, not here.
+        else => return null,
+    };
+    const key = keyIn(tree.value) orelse {
+        tree.deinit();
+        return null;
+    };
+    return .{ .tree = tree, .key = key };
+}
+
+/// Fold `content` into the marker of the earlier result it repeats, when it
+/// repeats one: `key` is the page this call asked for.
+fn deduplicateKeyed(
+    allocator: std.mem.Allocator,
+    messages: []const parse_common.Message,
+    key: Key,
+    content: []const u8,
+) ![]u8 {
+    for (messages, 0..) |message, index| {
+        if (!std.mem.eql(u8, message.role, "tool")) continue;
+        const id = message.tool_call_id orelse continue;
+        const previous_content = (message.tool_result orelse continue).output;
+        // A duplicate marker cannot stand in for a full result. A length
+        // that differs settles it before any of the bytes are compared.
+        if (previous_content.len != content.len) continue;
+        if (!std.mem.eql(u8, previous_content, content)) continue;
+        var previous_index = index;
+        scan: while (previous_index > 0) {
+            previous_index -= 1;
+            const calls = messages[previous_index].tool_calls orelse continue;
+            for (calls) |previous_call| {
+                if (!std.mem.eql(u8, previous_call.id, id)) continue;
+                // Only a read can repeat a read — and a call id is
+                // answered once, so the call has been found now and the
+                // history behind it holds nothing more to find.
+                if (!std.mem.eql(u8, previous_call.name, spec.name)) break :scan;
+                // The earlier call's page, out of its own arguments: the two
+                // outputs are the same bytes already, so the page is what is
+                // left to settle, and it is compared rather than hashed.
+                const previous = (try parseKey(allocator, previous_call.arguments)) orelse break :scan;
+                defer previous.deinit();
+                if (samePage(previous.key, key)) {
+                    var content_digest: [32]u8 = undefined;
+                    std.crypto.hash.sha2.Sha256.hash(content, &content_digest, .{});
+                    const marker = try std.fmt.allocPrint(allocator, duplicate_marker, .{ std.fmt.bytesToHex(content_digest, .lower), id });
+                    if (marker.len < content.len) return marker;
+                    allocator.free(marker);
+                    return allocator.dupe(u8, content);
+                }
+                break :scan;
+            }
+        }
+    }
+    return allocator.dupe(u8, content);
 }
 
 /// Read a page of a file, each line carrying the number it has in the file
