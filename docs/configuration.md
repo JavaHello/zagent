@@ -86,13 +86,14 @@ comes from continuations, so `AI_MAX_TOKENS` alone decides how much one request
 can return. `32768` is only the default, sized so that a whole source file fits
 inside one tool call: a call's arguments are output tokens, and a call the budget
 cuts off is dropped rather than continued, so this is where a turn writing code
-runs out of room first. The default suits an endpoint that accepts it — Claude
-and the Responses models do, while DeepSeek's chat models stop at `8192` and most
-proxies lower still. Nothing shrinks the budget to fit, so such an endpoint needs
-`AI_MAX_TOKENS` set inside its own cap, or every request is refused; an endpoint
-whose model emits more takes a larger value, up to `1048576`. Only when every
-continuation has failed does the turn end with `ResponseTruncated`, after
-printing what was produced.
+runs out of room first. Nothing shrinks the budget to fit, and every endpoint
+caps its output somewhere between a few thousand tokens and a few hundred
+thousand: one whose cap is below the default refuses the request, so it needs
+`AI_MAX_TOKENS` set inside that cap, while one that takes more gets a larger
+value, up to `1048576`. What a given model allows is on the provider's page and
+moves with it — a default is a starting point, not a promise about the endpoint.
+Only when every continuation has failed does the turn end with
+`ResponseTruncated`, after printing what was produced.
 
 ## Retries
 

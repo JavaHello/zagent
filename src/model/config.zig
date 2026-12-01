@@ -29,9 +29,9 @@ pub const ThinkingMode = enum {
 /// Initial budget per response, sized for a coding turn: a tool call carries
 /// its arguments as output tokens, so a whole source file has to fit inside one
 /// request or the call is dropped rather than continued. The budget is asked
-/// for as given and never shrunk to fit, so an endpoint that accepts less —
-/// DeepSeek's chat models stop at 8192 — needs `AI_MAX_TOKENS` set inside its
-/// own cap.
+/// for as given and never shrunk to fit, so an endpoint whose own cap is below
+/// it needs `AI_MAX_TOKENS` set inside that cap. No vendor's figure is named
+/// here: these caps move, and a comment quoting one outlives it.
 const default_max_tokens: u32 = 32768;
 
 /// The largest budget `AI_MAX_TOKENS` accepts. Every endpoint caps its output
