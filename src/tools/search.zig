@@ -94,6 +94,12 @@ pub fn parseGrepArgs(allocator: std.mem.Allocator, arguments_json: []const u8) !
     if (parsed.value != .object) return error.InvalidArguments;
     const arguments = parsed.value.object;
 
+    // The one field the name tools do not take is answered from this reading
+    // too, before any of the rest is looked at: a second parse of the same
+    // document, only to see whether `offset` was named, cost what the whole
+    // call cost.
+    if (arguments.get("offset") != null) return error.UnsupportedOffset;
+
     // A search with no pattern is not a wide search, it is a missing argument:
     // every line of every file is what an empty pattern would match, and that
     // answer is worth neither the wait nor the tool result.
@@ -139,6 +145,10 @@ pub fn parseFindArgs(allocator: std.mem.Allocator, arguments_json: []const u8) !
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidArguments;
     const arguments = parsed.value.object;
+
+    // As for grep: the field fd and find do not take is refused here, from the
+    // call's single reading.
+    if (arguments.get("offset") != null) return error.UnsupportedOffset;
 
     const pattern_value = arguments.get("pattern") orelse return error.MissingPattern;
     if (pattern_value != .string or pattern_value.string.len == 0) return error.MissingPattern;

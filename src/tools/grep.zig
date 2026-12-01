@@ -3,7 +3,6 @@
 const std = @import("std");
 const result_mod = @import("result.zig");
 const tool = @import("tool.zig");
-const args_mod = @import("args.zig");
 const search = @import("search.zig");
 const summary = @import("summary.zig");
 const rg_mod = @import("rg.zig");
@@ -42,11 +41,15 @@ fn writeSummary(ctx: tool.Context, w: *std.Io.Writer, arguments: []const u8) !bo
 }
 
 fn run(ctx: tool.Context, arguments: []const u8) !ToolResult {
-    if (args_mod.hasField(ctx.allocator, arguments, "offset")) return ctx.refuseOffset("grep");
-    const args = parseGrepArgs(ctx.allocator, arguments) catch |err| return ctx.refuseFmt(
+    const args = parseGrepArgs(ctx.allocator, arguments) catch |err| switch (err) {
+        // Answered from the call's own parse: `offset` belongs to `read`, and
+        // finding it out does not cost the arguments a second reading.
+        error.UnsupportedOffset => return ctx.refuseOffset("grep"),
+        else => return ctx.refuseFmt(
         "Error: grep arguments are unusable ({s}); expected a non-empty pattern, optional path/glob strings, ignore_case boolean, context_lines integer >= 0, and max_matches integer >= 1",
-        .{@errorName(err)},
-    );
+            .{@errorName(err)},
+        ),
+    };
     defer args.deinit(ctx.allocator);
     return grep(ctx.io, ctx.allocator, args);
 }

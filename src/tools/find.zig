@@ -5,7 +5,6 @@ const std = @import("std");
 const grep_mod = @import("grep.zig");
 const result_mod = @import("result.zig");
 const tool = @import("tool.zig");
-const args_mod = @import("args.zig");
 const search = @import("search.zig");
 const summary = @import("summary.zig");
 const util = @import("util.zig");
@@ -35,11 +34,15 @@ fn writeSummary(ctx: tool.Context, w: *std.Io.Writer, arguments: []const u8) !bo
 }
 
 fn run(ctx: tool.Context, arguments: []const u8) !ToolResult {
-    if (args_mod.hasField(ctx.allocator, arguments, "offset")) return ctx.refuseOffset("find");
-    const args = search.parseFindArgs(ctx.allocator, arguments) catch |err| return ctx.refuseFmt(
+    const args = search.parseFindArgs(ctx.allocator, arguments) catch |err| switch (err) {
+        // Answered from the call's own parse: `offset` belongs to `read`, and
+        // finding it out does not cost the arguments a second reading.
+        error.UnsupportedOffset => return ctx.refuseOffset("find"),
+        else => return ctx.refuseFmt(
         "Error: find arguments are unusable ({s}); it needs a non-empty 'pattern' holding a glob, and a 'path' it can use",
-        .{@errorName(err)},
-    );
+            .{@errorName(err)},
+        ),
+    };
     defer args.deinit(ctx.allocator);
     return find(ctx.io, ctx.allocator, args);
 }

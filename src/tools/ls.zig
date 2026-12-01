@@ -3,7 +3,6 @@
 const std = @import("std");
 const result_mod = @import("result.zig");
 const tool = @import("tool.zig");
-const args_mod = @import("args.zig");
 const summary = @import("summary.zig");
 const util = @import("util.zig");
 
@@ -33,9 +32,11 @@ fn writeSummary(ctx: tool.Context, w: *std.Io.Writer, arguments: []const u8) !bo
 }
 
 fn run(ctx: tool.Context, arguments: []const u8) !ToolResult {
-    if (args_mod.hasField(ctx.allocator, arguments, "offset")) return ctx.refuseOffset("ls");
-    const args = parseArgs(ctx.allocator, arguments) catch
-        return ctx.refuse("Error: ls expects an optional 'path' string (defaults to the current directory) and a 'limit' integer");
+    const args = parseArgs(ctx.allocator, arguments) catch |err| switch (err) {
+        // `offset` is `read`'s: the call's own parse is where this tool sees it.
+        error.UnsupportedOffset => return ctx.refuseOffset("ls"),
+        else => return ctx.refuse("Error: ls expects an optional 'path' string (defaults to the current directory) and a 'limit' integer"),
+    };
     defer args.deinit(ctx.allocator);
     return listDirPage(ctx.io, ctx.allocator, args.path, .{ .limit = args.limit });
 }
@@ -54,11 +55,15 @@ fn parseArgs(allocator: std.mem.Allocator, arguments: []const u8) !Arguments {
     const Parsed = struct {
         path: []const u8 = ".",
         limit: usize = 100,
+        /// Named only to be refused: `offset` belongs to `read`, and this
+        /// reading of the call is the one place that sees it.
+        offset: ?std.json.Value = null,
     };
     // Unknown fields are not read, so a call carrying something this tool does
     // not take is answered rather than refused for it.
     const parsed = try std.json.parseFromSlice(Parsed, allocator, arguments, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
+    if (parsed.value.offset != null) return error.UnsupportedOffset;
     if (parsed.value.limit == 0 or parsed.value.limit > max_limit) return error.InvalidArguments;
     return .{ .path = try allocator.dupe(u8, parsed.value.path), .limit = parsed.value.limit };
 }

@@ -14,15 +14,6 @@ pub fn requiredString(allocator: std.mem.Allocator, arguments: []const u8, field
     return allocator.dupe(u8, value.string);
 }
 
-/// Whether the call names `field` at all. Arguments that do not parse are not
-/// this check's business: the tool's own parser reports them.
-pub fn hasField(allocator: std.mem.Allocator, arguments: []const u8, field: []const u8) bool {
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, arguments, .{}) catch return false;
-    defer parsed.deinit();
-    if (parsed.value != .object) return false;
-    return parsed.value.object.get(field) != null;
-}
-
 pub fn optionalUnsigned(value: ?std.json.Value, minimum: usize) !?usize {
     const field = value orelse return null;
     if (field != .integer) return error.InvalidArguments;
