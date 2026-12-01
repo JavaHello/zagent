@@ -79,6 +79,12 @@ pub const RawTerminal = struct {
     }
 };
 
+/// How much of the terminal is read at once. A paste arrives as one write of
+/// everything that was copied, so a 4 KiB read takes a large one in a handful
+/// of calls, while the byte-by-byte state machine that finds its terminator
+/// never notices where one read ended and the next began.
+const read_ahead_bytes = 4096;
+
 const key_null = 0;
 const key_ctrl_a = 1;
 const key_ctrl_b = 2;
@@ -198,7 +204,7 @@ fn linenoiseEdit(ln: *Linenoise, in: File, out: File, prompt: []const u8) !?[]co
             tick_in_ms = if (repainted) tick_fast_ms else @min(tick_in_ms * 2, tick_slow_ms);
             // A key already waiting in `pushed` is read at once: polling for
             // the next one would hold it back until the user typed again.
-            if (pushed == null and @import("builtin").os.tag != .windows) {
+            if (pushed == null and !ln.hasAhead() and @import("builtin").os.tag != .windows) {
                 var fds = [_]std.posix.pollfd{.{ .fd = in.handle, .events = std.posix.POLL.IN, .revents = 0 }};
                 if (try std.posix.poll(&fds, tick_in_ms) == 0) continue;
                 // A key is on its way: back to the close cadence, where the
@@ -216,7 +222,7 @@ fn linenoiseEdit(ln: *Linenoise, in: File, out: File, prompt: []const u8) !?[]co
         // A key the terminal reported with its modifiers is taken as the byte
         // it used to arrive as; it waits here for the turn of the loop that
         // acts on it, so one switch handles both encodings.
-        if (pushed) |byte| input_buf[0] = byte else if ((try term.read(ln.io, in, &input_buf)) < 1) return null;
+        if (pushed) |byte| input_buf[0] = byte else if ((try ln.readSome(in, &input_buf)) < 1) return null;
         pushed = null;
         var c = input_buf[0];
 
@@ -297,7 +303,7 @@ fn linenoiseEdit(ln: *Linenoise, in: File, out: File, prompt: []const u8) !?[]co
                 return error.Suspend;
             },
             key_esc => {
-                if ((try term.readEscape(ln.io, in, &input_buf)) < 1) {
+                if ((try ln.readSomeTimed(in, &input_buf)) < 1) {
                     try escapePressed(&state, ln);
                     continue;
                 }
@@ -306,7 +312,7 @@ fn linenoiseEdit(ln: *Linenoise, in: File, out: File, prompt: []const u8) !?[]co
                     'b' => try state.editMoveWordStart(),
                     'f' => try state.editMoveWordEnd(),
                     '[' => {
-                        if ((try term.read(ln.io, in, &input_buf)) < 1) return null;
+                        if ((try ln.readSome(in, &input_buf)) < 1) return null;
                         switch (input_buf[0]) {
                             '<' => {
                                 // SGR mouse reports: consume clicks/releases too,
@@ -314,7 +320,7 @@ fn linenoiseEdit(ln: *Linenoise, in: File, out: File, prompt: []const u8) !?[]co
                                 var report: [64]u8 = undefined;
                                 var length: usize = 0;
                                 while (length < report.len) {
-                                    if ((try term.read(ln.io, in, &input_buf)) < 1) return null;
+                                    if ((try ln.readSome(in, &input_buf)) < 1) return null;
                                     report[length] = input_buf[0];
                                     length += 1;
                                     if (input_buf[0] >= 0x40 and input_buf[0] <= 0x7e) break;
@@ -338,7 +344,7 @@ fn linenoiseEdit(ln: *Linenoise, in: File, out: File, prompt: []const u8) !?[]co
                                 sequence[0] = num;
                                 var length: usize = 1;
                                 while (length < sequence.len) {
-                                    if ((try term.read(ln.io, in, &input_buf)) < 1) return null;
+                                    if ((try ln.readSome(in, &input_buf)) < 1) return null;
                                     sequence[length] = input_buf[0];
                                     length += 1;
                                     if (input_buf[0] >= 0x40 and input_buf[0] <= 0x7e) break;
@@ -385,7 +391,7 @@ fn linenoiseEdit(ln: *Linenoise, in: File, out: File, prompt: []const u8) !?[]co
                         }
                     },
                     'O', '0' => {
-                        if ((try term.read(ln.io, in, &input_buf)) < 1) return null;
+                        if ((try ln.readSome(in, &input_buf)) < 1) return null;
                         try cursorKey(&state, input_buf[0]);
                     },
                     else => {},
@@ -397,7 +403,7 @@ fn linenoiseEdit(ln: *Linenoise, in: File, out: File, prompt: []const u8) !?[]co
                 const utf8_len = std.unicode.utf8ByteSequenceLength(c) catch continue;
 
                 utf8_buf[0] = c;
-                if (utf8_len > 1 and (try term.read(ln.io, in, utf8_buf[1..utf8_len])) < utf8_len - 1) return null;
+                if (utf8_len > 1 and (try ln.readSome(in, utf8_buf[1..utf8_len])) < utf8_len - 1) return null;
 
                 try state.editInsert(utf8_buf[0..utf8_len]);
             },
@@ -583,24 +589,33 @@ fn linenoiseRaw(ln: *Linenoise, in: File, out: File, prompt: []const u8) !?[]con
 }
 
 /// Consume a bracketed paste as text, never as editor commands.
+///
+/// A paste arrives as one write of everything that was copied, so it is read in
+/// the chunks the terminal hands over rather than a byte per call: a large one
+/// used to cost one read for every byte of it. The terminator is still found by
+/// the same byte-by-byte machine, which does not care which read a byte came
+/// in on, and anything that arrived after it stays in `ahead` for the keys the
+/// loop acts on next.
 fn readPaste(ln: *Linenoise, input: File) ![]u8 {
     const end = ansi.PASTE_END;
     var bytes: ArrayList(u8) = .empty;
     defer bytes.deinit(ln.allocator);
     var matched: usize = 0;
     while (true) {
-        var byte: [1]u8 = undefined;
-        if (try term.read(ln.io, input, &byte) == 0) return error.EndOfStream;
-        if (byte[0] == end[matched]) {
+        if (!ln.hasAhead()) {
+            if (try ln.fillAhead(input) == 0) return error.EndOfStream;
+        }
+        const byte = ln.takeAhead();
+        if (byte == end[matched]) {
             matched += 1;
             if (matched == end.len) break;
         } else {
             try bytes.appendSlice(ln.allocator, end[0..matched]);
             matched = 0;
-            if (byte[0] == end[0]) {
+            if (byte == end[0]) {
                 matched = 1;
             } else {
-                try bytes.append(ln.allocator, byte[0]);
+                try bytes.append(ln.allocator, byte);
             }
         }
     }
@@ -681,6 +696,59 @@ pub const Linenoise = struct {
     /// The line being edited when Ctrl-Z suspended it, restored and freed by
     /// the next `linenoise` call.
     pending_input: ?[]u8 = null,
+    /// Bytes the terminal handed over that no key has acted on yet. A paste is
+    /// read in the chunks it arrives in, and a terminal cannot be asked to take
+    /// back what followed the terminator: the keys typed after it wait here for
+    /// the loop that acts on them.
+    ahead: [read_ahead_bytes]u8 = undefined,
+    ahead_at: usize = 0,
+    ahead_len: usize = 0,
+
+    /// Whether a byte is waiting here rather than in the terminal.
+    fn hasAhead(self: *const Linenoise) bool {
+        return self.ahead_at < self.ahead_len;
+    }
+
+    /// The byte waiting here, and the buffer given up once it is empty.
+    fn takeAhead(self: *Linenoise) u8 {
+        const byte = self.ahead[self.ahead_at];
+        self.ahead_at += 1;
+        if (self.ahead_at == self.ahead_len) self.dropAhead();
+        return byte;
+    }
+
+    fn dropAhead(self: *Linenoise) void {
+        self.ahead_at = 0;
+        self.ahead_len = 0;
+    }
+
+    /// Fill the buffer from the terminal and say how many bytes it holds.
+    fn fillAhead(self: *Linenoise, file: File) !usize {
+        self.dropAhead();
+        self.ahead_len = try term.read(self.io, file, &self.ahead);
+        return self.ahead_len;
+    }
+
+    /// One read of the terminal: what is already here first, the terminal after
+    /// it. Everything the editor reads goes through this, so a byte a paste
+    /// read too far is never lost.
+    fn readSome(self: *Linenoise, file: File, buffer: []u8) !usize {
+        if (!self.hasAhead()) {
+            if (try self.fillAhead(file) == 0) return 0;
+        }
+        const take = @min(self.ahead_len - self.ahead_at, buffer.len);
+        @memcpy(buffer[0..take], self.ahead[self.ahead_at..][0..take]);
+        self.ahead_at += take;
+        if (self.ahead_at == self.ahead_len) self.dropAhead();
+        return take;
+    }
+
+    /// The same, for the read that waits only a moment for the rest of an
+    /// escape sequence: a byte already here is not waited for at all.
+    fn readSomeTimed(self: *Linenoise, file: File, buffer: []u8) !usize {
+        if (self.hasAhead()) return self.readSome(file, buffer);
+        return term.readEscape(self.io, file, buffer);
+    }
 
     /// A completion popup gets first refusal; escape sequences never call this.
     pub fn escape(self: *Linenoise, popup_open: bool) !void {
@@ -765,7 +833,46 @@ test "bracketed paste consumes embedded Enter and editor commands as text" {
     const result = try readPaste(&ln, file);
     defer allocator.free(result);
     try std.testing.expectEqualStrings("first\n/quit\n你好", result);
+    // What arrived after the terminator is not part of the paste and is not
+    // lost either: the paste reads in chunks, so that key waits in the editor
+    // rather than in the terminal, and the loop acting on it reads it from
+    // there.
+    try std.testing.expect(ln.hasAhead());
     var next: [1]u8 = undefined;
-    try std.testing.expectEqual(1, try term.read(std.testing.io, file, &next));
+    try std.testing.expectEqual(1, try ln.readSome(file, &next));
     try std.testing.expectEqual(@as(u8, '\r'), next[0]);
+    try std.testing.expect(!ln.hasAhead());
+}
+
+test "a paste larger than one read keeps its text and its terminator" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // The end marker straddles the edge of the first chunk: the state machine
+    // has to carry its match from one read into the next.
+    const before = read_ahead_bytes - 3;
+    const pasted = try allocator.alloc(u8, before);
+    defer allocator.free(pasted);
+    @memset(pasted, 'a');
+    const output = try tmp.dir.createFile(std.testing.io, "big-paste", .{});
+    try output.writeStreamingAll(std.testing.io, pasted);
+    try output.writeStreamingAll(std.testing.io, "\x1b[201~x");
+    output.close(std.testing.io);
+    const file = try tmp.dir.openFile(std.testing.io, "big-paste", .{});
+    defer file.close(std.testing.io);
+    var ln: Linenoise = .{
+        .allocator = allocator,
+        .io = std.testing.io,
+        .env = undefined,
+        .history = History.empty(allocator),
+    };
+    defer ln.deinit();
+
+    const result = try readPaste(&ln, file);
+    defer allocator.free(result);
+    try std.testing.expectEqualStrings(pasted, result);
+    // The key after the marker crossed the boundary with it and is not lost.
+    var next: [1]u8 = undefined;
+    try std.testing.expectEqual(1, try ln.readSome(file, &next));
+    try std.testing.expectEqual(@as(u8, 'x'), next[0]);
 }
