@@ -386,4 +386,7 @@ notice.
 
 Selection itself is drawn by the screen buffer: a drag selects whole rows of
 conversation text, and the selection is turned into the text to copy rather than
-printing the region again.
+printing the region again. The selected text is highlighted while the pointer is
+still down, so the region can be aimed before letting go, and it is copied on
+release. Motion reports arrive for every cell the pointer crosses, so the
+highlight is repainted at most once per frame the screen can show.

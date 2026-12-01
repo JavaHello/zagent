@@ -58,6 +58,11 @@ pub const thinking_linger_ms: i64 = 3000;
 /// conversation it is thinking about.
 const thinking_indent = "  ";
 
+/// How often a drag may repaint the viewport. Motion reports arrive per cell
+/// the pointer crosses, and every repaint redraws the whole viewport, so the
+/// highlight is drawn at about the rate a display can show it and no faster.
+const drag_frame_ms: i64 = 16;
+
 pub const Screen = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -146,6 +151,9 @@ pub const Screen = struct {
     selection_start: usize = 0,
     selection_end: usize = 0,
     dragging: bool = false,
+    /// When the drag last repainted the viewport, so a flood of motion reports
+    /// cannot ask for more frames than the screen can show.
+    drag_drawn_at: ?std.Io.Timestamp = null,
     notice: [128]u8 = undefined,
     notice_len: usize = 0,
     notice_started: ?std.Io.Timestamp = null,
@@ -171,26 +179,40 @@ pub const Screen = struct {
             self.selection_start = point;
             self.selection_end = point;
             self.dragging = true;
+            self.drag_drawn_at = null;
         } else if (self.dragging) {
             const anchor = self.anchor orelse return;
             // A click without motion is not a selection.
             if (point != anchor or self.selection_end != self.selection_start) {
-                self.selection_start = @min(anchor, point);
-                self.selection_end = @max(self.anchor_end, point_end);
+                const start = @min(anchor, point);
+                const stop = @max(self.anchor_end, point_end);
+                const moved = start != self.selection_start or stop != self.selection_end;
+                self.selection_start = start;
+                self.selection_end = stop;
+                // The highlight follows the pointer rather than appearing once
+                // it lets go: a drag with nothing marked is a drag the user
+                // cannot aim. The viewport is repainted at most once per frame
+                // it can show — each redraw repaints the whole of it, and
+                // reports arrive for every cell the pointer crosses — and the
+                // release always draws the whole selection before copying it.
+                if (!m.release and !(moved and self.dragFrameDue())) return;
             }
             if (m.release) {
                 self.dragging = false;
                 if (self.selection_end > self.selection_start) try self.copySelection();
-            } else {
-                // A drag is redrawn when the pointer lets go rather than at
-                // every motion report: each redraw repaints the whole
-                // viewport, and reports arrive faster than the screen can show
-                // them. The selection is kept as it moves either way, so the
-                // release draws and copies the whole of it.
-                return;
             }
         } else return;
         self.dirty = true;
+    }
+
+    /// Whether a drag may repaint now, recording the frame as drawn.
+    fn dragFrameDue(self: *Screen) bool {
+        const now = std.Io.Timestamp.now(self.io, .awake);
+        if (self.drag_drawn_at) |drawn| {
+            if (drawn.durationTo(now).toMilliseconds() < drag_frame_ms) return false;
+        }
+        self.drag_drawn_at = now;
+        return true;
     }
 
     fn copySelection(self: *Screen) !void {
@@ -1395,6 +1417,9 @@ test "drag selects Unicode output and release copies once with character notice"
     try s.mouse("0;1;1M");
     try s.mouse("32;3;1M");
     try std.testing.expect(s.dragging);
+    // The highlight is asked for while the pointer is still down, not kept
+    // back until it lets go.
+    try std.testing.expect(s.dirty);
     try s.replay();
     try s.mouse("0;3;1m");
     try std.testing.expect(!s.dragging);
@@ -1415,6 +1440,48 @@ test "drag selects Unicode output and release copies once with character notice"
     try s.mouse("0;1;1M");
     try s.mouse("0;1;1m");
     try std.testing.expectEqual(s.selection_start, s.selection_end);
+}
+
+test "a drag repaints while the pointer moves and never holds back the release" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(std.testing.io, "out", .{});
+    defer file.close(std.testing.io);
+    var s = Screen.init(a, std.testing.io, true);
+    s.out = file;
+    defer {
+        s.active = false;
+        s.deinit();
+    }
+    try s.transcript.appendSlice(a, "abcdefgh\nsecond line");
+    try s.mouse("0;1;1M");
+    s.dirty = false;
+    // Motion to another cell is drawn at once, so the highlight follows the
+    // pointer instead of waiting for the button to come up.
+    try s.mouse("32;4;1M");
+    try std.testing.expect(s.dirty);
+    try std.testing.expectEqual(@as(usize, 4), s.selection_end - s.selection_start);
+    // A report that lands on the same cell again changes nothing, so no frame
+    // is asked for; the next frame is what the screen can show, and it waits
+    // its turn rather than repainting for every report.
+    s.dirty = false;
+    try s.mouse("32;4;1M");
+    try std.testing.expect(!s.dirty);
+    try s.mouse("32;6;1M");
+    try std.testing.expect(!s.dirty);
+    try std.testing.expectEqual(@as(usize, 6), s.selection_end - s.selection_start);
+    // The release draws the whole selection — the motion a throttle skipped
+    // included — and copies it.
+    try s.mouse("0;6;1m");
+    try std.testing.expect(s.dirty);
+    try std.testing.expect(!s.dragging);
+    try std.testing.expectEqualStrings("已请求复制 6 个字符", s.notice[0..s.notice_len]);
+    // A second drag is not throttled by the frame the first one drew.
+    try s.mouse("0;1;1M");
+    s.dirty = false;
+    try s.mouse("32;2;1M");
+    try std.testing.expect(s.dirty);
 }
 
 test "tmux command failure reports failure without emitting a false success" {

@@ -66,8 +66,16 @@ def main():
             row, line = next((i + 1, s) for i, s in enumerate(lines) if 'Model  clipboard-test' in s)
             col = line.index('Model') + 1
             # Inject reports into the application, bypassing tmux mouse bindings.
-            mouse = f'\x1b[<0;{col};{row}M\x1b[<32;{col+4};{row}M\x1b[<0;{col+4};{row}m'
-            control('send-keys', '-t', 'copy', '-l', mouse)
+            # Press and motion go first: the highlight has to be on screen while
+            # the button is still down, not only once the pointer lets go.
+            mark = len(output)
+            control('send-keys', '-t', 'copy', '-l',
+                    f'\x1b[<0;{col};{row}M\x1b[<32;{col+4};{row}M')
+            deadline = time.monotonic() + 8
+            while b'\x1b[7m' not in output[mark:]:
+                drain()
+                assert time.monotonic() < deadline, repr(bytes(output[-300:]))
+            control('send-keys', '-t', 'copy', '-l', f'\x1b[<0;{col+4};{row}m')
             # tmux uses an empty selection parameter (the terminal default).
             expected = b'\x1b]52;;' + base64.b64encode(b'Model') + b'\x07'
             deadline = time.monotonic() + 8
