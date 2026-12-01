@@ -382,6 +382,11 @@ pub const StdioSpec = struct {
     env: []const [2][]const u8 = &.{},
 };
 
+/// How much of a message one write step carries: one atomic write to a pipe,
+/// which is the room `POLLOUT` promises. The write that follows a poll is
+/// therefore one that cannot block, and the deadline is looked at between steps.
+const write_step_bytes = 512;
+
 /// A server spoken to over its standard streams: one JSON-RPC message per line,
 /// which is the whole of the stdio binding.
 pub const Stdio = struct {
@@ -451,24 +456,78 @@ pub const Stdio = struct {
 
     /// Write one message. Nothing is buffered in this process: a request sitting
     /// in a buffer is a request the server has not been given yet.
-    fn write(self: *Stdio, message: []const u8) !void {
+    fn write(self: *Stdio, message: []const u8, timeout_ms: i64) !void {
         const stdin = self.child.stdin orelse {
             self.poisoned = true;
             return Error.McpClosed;
         };
-        stdin.writeStreamingAll(self.io, message) catch |err| {
-            self.poisoned = true;
-            return err;
-        };
-        stdin.writeStreamingAll(self.io, "\n") catch |err| {
-            self.poisoned = true;
-            return err;
-        };
+        try self.writeAll(stdin, &.{ message, "\n" }, timeout_ms);
+    }
+
+    /// Write these chunks within `timeout_ms`.
+    ///
+    /// A write gets no deadline from this runtime — `operateTimeout` bounds a
+    /// read and leaves a write waiting — and a request larger than the pipe's
+    /// buffer, sent to a server that is not reading because its own output is
+    /// full, would otherwise wait for ever: the timeout on the read that follows
+    /// cannot help with a write that never returns. So the wait is made of one
+    /// poll against the deadline and one write no larger than a pipe takes
+    /// without blocking, over and over until the message is out or the deadline
+    /// passes.
+    fn writeAll(self: *Stdio, stdin: std.Io.File, chunks: []const []const u8, timeout_ms: i64) !void {
+        if (@import("builtin").os.tag == .windows) {
+            // The pipe poll below is POSIX; a Windows write keeps the plain
+            // one, undeadlined, which is what it had before.
+            for (chunks) |chunk| stdin.writeStreamingAll(self.io, chunk) catch |err| {
+                self.poisoned = true;
+                return err;
+            };
+            return;
+        }
+        const deadline = std.Io.Timestamp.addDuration(std.Io.Timestamp.now(self.io, .awake), .fromMilliseconds(timeout_ms));
+        for (chunks) |chunk| {
+            var written: usize = 0;
+            while (written < chunk.len) {
+                const left_ms = -deadline.untilNow(self.io, .awake).toMilliseconds();
+                if (left_ms <= 0) {
+                    // The server may hold half a line, which nothing after it
+                    // could be framed against: the connection is done.
+                    self.poisoned = true;
+                    return Error.McpTimeout;
+                }
+                var fds = [_]std.posix.pollfd{.{ .fd = stdin.handle, .events = std.posix.POLL.OUT, .revents = 0 }};
+                const ready = std.posix.poll(&fds, @intCast(@min(left_ms, std.math.maxInt(i32)))) catch |err| {
+                    self.poisoned = true;
+                    return err;
+                };
+                if (ready == 0) {
+                    self.poisoned = true;
+                    return Error.McpTimeout;
+                }
+                const take = @min(chunk.len - written, write_step_bytes);
+                const outcome = self.io.operate(.{ .file_write_streaming = .{
+                    .file = stdin,
+                    .data = &.{chunk[written..][0..take]},
+                } }) catch |err| {
+                    self.poisoned = true;
+                    return err;
+                };
+                const wrote = outcome.file_write_streaming catch |err| {
+                    self.poisoned = true;
+                    return err;
+                };
+                if (wrote == 0) {
+                    self.poisoned = true;
+                    return Error.McpClosed;
+                }
+                written += wrote;
+            }
+        }
     }
 
     fn request(self: *Stdio, allocator: std.mem.Allocator, call: Call) !Response {
         if (self.poisoned) return Error.McpProtocol;
-        try self.write(call.message);
+        try self.write(call.message, call.timeout_ms);
 
         var skipped: usize = 0;
         while (true) {
@@ -488,7 +547,7 @@ pub const Stdio = struct {
                     // Explicitly refuse unsupported server-initiated requests.
                     const refusal = try buildErrorResponse(allocator, from_server.id, -32601, "Method not found");
                     defer allocator.free(refusal);
-                    self.write(refusal) catch {};
+                    self.write(refusal, call.timeout_ms) catch {};
                 },
                 .ignore => {
                     verdict.deinit(allocator);
@@ -1341,4 +1400,38 @@ test "a scripted transport answers in order and remembers what it was sent" {
     try std.testing.expectError(Error.McpTimeout, transport.request(allocator, call.at(3, "tools/list")));
 
     try std.testing.expectEqual(@as(usize, 3), transport.scripted.sent.items.len);
+}
+
+test "a message reaches a server that is reading, and a full pipe stops at the deadline" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+
+    // The bytes go out as the line they are, and the newline that frames them
+    // is part of the same write.
+    var echo = try Stdio.start(a, io, .{ .argv = &.{ "/bin/cat" } }, &env);
+    defer {
+        echo.close();
+        echo.deinit();
+    }
+    try echo.write("{\"id\":1}", 5_000);
+    try std.testing.expectEqualStrings("{\"id\":1}", try echo.readLine(5_000));
+
+    // A process that reads nothing: the pipe fills, and the deadline — not the
+    // child's exit — is what the write ends on.
+    var silent = try Stdio.start(a, io, .{ .argv = &.{ "/bin/sh", "-c", "sleep 30" } }, &env);
+    defer {
+        silent.close();
+        silent.deinit();
+    }
+    const big = try a.alloc(u8, 1 << 20);
+    defer a.free(big);
+    @memset(big, 'x');
+    const started = std.Io.Timestamp.now(io, .awake);
+    try std.testing.expectError(Error.McpTimeout, silent.write(big, 250));
+    try std.testing.expect(silent.poisoned);
+    // Far short of the thirty seconds the child would have held it for.
+    try std.testing.expect(started.untilNow(io, .awake).toMilliseconds() < 5_000);
 }
