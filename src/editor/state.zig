@@ -396,18 +396,55 @@ pub const LinenoiseState = struct {
         }
     };
 
+    /// The rows of the input a frame shows, and whether one has begun yet.
+    ///
+    /// A row the terminal cannot display is laid out but not written: where a
+    /// row ends depends on the widths of everything before it, so none may be
+    /// skipped, but copying a large pasted file's hidden rows into a buffer and
+    /// then splitting that buffer to find the few shown is the part that made
+    /// every key expensive.
+    const View = struct {
+        /// The first row shown, and how many rows from there.
+        start: usize,
+        height: usize,
+        /// Set once a shown row has begun, so the rows after it are joined to it
+        /// by the line break between them — the first one has none.
+        begun: bool = false,
+
+        fn shows(self: View, row: usize) bool {
+            return row >= self.start and row < self.start + self.height;
+        }
+
+        /// Begin `row`, writing the line break that separates it from the row
+        /// above when both are shown.
+        fn begin(self: *View, writer: *std.Io.Writer, row: usize) !void {
+            if (!self.shows(row)) return;
+            if (self.begun) try writer.writeAll("\r\n");
+            self.begun = true;
+        }
+
+        /// How many rows are shown of `total` rows.
+        fn shownRows(self: View, total: usize) usize {
+            return @min(total, self.start + self.height) -| self.start;
+        }
+    };
+
     /// Explicit CRLF and wrapping share the same layout used for the cursor.
-    fn writeInput(writer: *std.Io.Writer, bytes: []const u8, position: *Position, columns: usize, masked: bool) !void {
+    /// With a `view`, only the rows it shows are written; the walk itself is
+    /// over every codepoint either way.
+    fn writeInput(writer: *std.Io.Writer, bytes: []const u8, position: *Position, columns: usize, masked: bool, view: ?*View) !void {
         var iter = (try std.unicode.Utf8View.init(bytes)).iterator();
         while (iter.nextCodepointSlice()) |cp| {
             if (cp.len == 1 and cp[0] == '\n') {
-                try writer.writeAll("\r\n");
                 position.row += 1;
                 position.col = 0;
+                if (view) |shown| try shown.begin(writer, position.row) else try writer.writeAll("\r\n");
             } else {
                 const cells = if (masked) 1 else width(cp);
-                if (position.advance(cells, columns)) try writer.writeAll("\r\n");
-                try writer.writeAll(if (masked) "*" else cp);
+                if (position.advance(cells, columns)) {
+                    if (view) |shown| try shown.begin(writer, position.row) else try writer.writeAll("\r\n");
+                }
+                if (view == null or view.?.shows(position.row)) try writer.writeAll(if (masked) "*" else cp);
             }
         }
     }
@@ -440,37 +477,64 @@ pub const LinenoiseState = struct {
         }
         if (self.max_rows > 1) try writer.print(ansi.CURSOR_UP, .{self.max_rows - 1});
 
-        // Lay out the full input, then show only a screenful around the cursor.
-        // This keeps a large pasted file from moving above the terminal screen.
+        // Show only a screenful around the cursor, so a large pasted file does
+        // not move above the terminal screen.
         const columns = @max(self.cols -| 1, 2);
-        var layout: std.Io.Writer.Allocating = .init(self.allocator);
-        defer layout.deinit();
-        var position: Position = .{ .col = width(self.prompt) };
-        try layout.writer.writeAll(self.prompt);
-        try writeInput(&layout.writer, self.buf.items[0..self.pos], &position, columns, self.ln.mask_mode);
-        const cursor = position;
-        try writeInput(&layout.writer, self.buf.items[self.pos..], &position, columns, self.ln.mask_mode);
         const height = @max(term.getRows(self.stdout) -| 2, 1);
-        if (cursor.row < self.viewport_start) self.viewport_start = cursor.row;
-        if (cursor.row >= self.viewport_start + height) self.viewport_start = cursor.row - height + 1;
-        self.viewport_start = @min(self.viewport_start, (position.row + 1) -| height);
-        var lines = std.mem.splitSequence(u8, layout.written(), "\r\n");
-        var row: usize = 0;
-        var visible: usize = 0;
-        while (lines.next()) |line| : (row += 1) {
-            if (row < self.viewport_start) continue;
-            if (visible == height) break;
-            if (visible > 0) try writer.writeAll("\r\n");
-            try writer.writeAll(line);
-            visible += 1;
+        var rows: std.Io.Writer.Allocating = .init(self.allocator);
+        defer rows.deinit();
+        var start = self.viewport_start;
+        var drawn = try self.drawRows(&rows.writer, columns, height, start);
+        // Which rows are shown is decided by the cursor, and the cursor is what
+        // the layout decides: a cursor that landed outside the rows this pass
+        // wrote is what makes a second one. There is never a third — the second
+        // runs with the viewport the first pass asked for.
+        const wanted = blk: {
+            var wanted = start;
+            if (drawn.cursor.row < wanted) wanted = drawn.cursor.row;
+            if (drawn.cursor.row >= wanted + height) wanted = drawn.cursor.row - height + 1;
+            break :blk @min(wanted, drawn.total_rows -| height);
+        };
+        if (wanted != start) {
+            start = wanted;
+            rows.clearRetainingCapacity();
+            drawn = try self.drawRows(&rows.writer, columns, height, start);
         }
-        const cursor_row = cursor.row - self.viewport_start;
-        if (visible > cursor_row + 1) try writer.print(ansi.CURSOR_UP, .{visible - cursor_row - 1});
+        self.viewport_start = start;
+
+        try writer.writeAll(rows.written());
+        const cursor_row = drawn.cursor.row - start;
+        if (drawn.visible > cursor_row + 1) try writer.print(ansi.CURSOR_UP, .{drawn.visible - cursor_row - 1});
         try writer.writeAll("\r");
-        if (cursor.col > 0) try writer.print(ansi.CURSOR_RIGHT, .{cursor.col});
+        if (drawn.cursor.col > 0) try writer.print(ansi.CURSOR_RIGHT, .{drawn.cursor.col});
         self.cursor_row = cursor_row;
-        self.max_rows = visible;
+        self.max_rows = drawn.visible;
         try self.stdout.writeStreamingAll(self.ln.io, aw.written());
+    }
+
+    /// What one layout pass wrote and where it put the cursor.
+    const Drawn = struct {
+        cursor: Position,
+        /// Rows the input occupies, shown or not.
+        total_rows: usize,
+        /// Rows written: what the screen holds of this input.
+        visible: usize,
+    };
+
+    /// Lay the input out, writing only the rows `view` shows.
+    fn drawRows(self: *Self, writer: *std.Io.Writer, columns: usize, height: usize, start: usize) !Drawn {
+        var view: View = .{ .start = start, .height = height };
+        var position: Position = .{ .col = width(self.prompt) };
+        try view.begin(writer, 0);
+        if (view.shows(0)) try writer.writeAll(self.prompt);
+        try writeInput(writer, self.buf.items[0..self.pos], &position, columns, self.ln.mask_mode, &view);
+        const cursor = position;
+        try writeInput(writer, self.buf.items[self.pos..], &position, columns, self.ln.mask_mode, &view);
+        return .{
+            .cursor = cursor,
+            .total_rows = position.row + 1,
+            .visible = view.shownRows(position.row + 1),
+        };
     }
 
     /// Lay the input out into display rows and note where the cursor lands.
@@ -486,9 +550,9 @@ pub const LinenoiseState = struct {
         const columns = @max(self.cols -| 1, 2);
         var position: Position = .{ .col = width(self.prompt) };
         try layout.writer.writeAll(self.prompt);
-        try writeInput(&layout.writer, self.buf.items[0..self.pos], &position, columns, self.ln.mask_mode);
+        try writeInput(&layout.writer, self.buf.items[0..self.pos], &position, columns, self.ln.mask_mode, null);
         const cursor = position;
-        try writeInput(&layout.writer, self.buf.items[self.pos..], &position, columns, self.ln.mask_mode);
+        try writeInput(&layout.writer, self.buf.items[self.pos..], &position, columns, self.ln.mask_mode, null);
         return .{ .bytes = layout, .cursor = cursor, .total_rows = position.row + 1 };
     }
 
@@ -951,10 +1015,10 @@ test "multiline layout tracks CJK wrapping, blank lines and cursor splits" {
     var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer output.deinit();
     var position: LinenoiseState.Position = .{ .col = 2 };
-    try LinenoiseState.writeInput(&output.writer, "你好ab", &position, 7, false);
+    try LinenoiseState.writeInput(&output.writer, "你好ab", &position, 7, false, null);
     try std.testing.expectEqual(1, position.row);
     try std.testing.expectEqual(1, position.col);
-    try LinenoiseState.writeInput(&output.writer, "\n\n中", &position, 7, false);
+    try LinenoiseState.writeInput(&output.writer, "\n\n中", &position, 7, false, null);
     try std.testing.expectEqual(3, position.row);
     try std.testing.expectEqual(2, position.col);
     try std.testing.expectEqualStrings("你好a\r\nb\r\n\r\n中", output.written());
@@ -1187,4 +1251,65 @@ test "a bottom anchored popup sits above the input and keeps its items while mov
     try state.editInsert("a");
     try std.testing.expectEqual(@as(usize, 2), state.popup_items.len);
     try std.testing.expect(state.popup_rows > 0);
+}
+
+test "only the rows the viewport shows are written, and they are the rows a full layout holds" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const out = try tmp.dir.createFile(std.testing.io, "output", .{});
+    defer out.close(std.testing.io);
+    var ln: Linenoise = .{
+        .allocator = allocator,
+        .io = std.testing.io,
+        .env = undefined,
+        .history = History.empty(allocator),
+        .multiline_mode = true,
+    };
+    defer ln.deinit();
+    var state: LinenoiseState = .{
+        .allocator = allocator,
+        .ln = &ln,
+        .stdin = out,
+        .stdout = out,
+        .prompt = "> ",
+        .cols = 12,
+    };
+    defer state.buf.deinit(allocator);
+    // Wrapping, blank lines and CJK, so a row boundary is not just a newline.
+    for (0..8) |i| {
+        try state.buf.appendSlice(allocator, if (i % 3 == 0) "aaaa bbbb cccc\n\n" else "你好世界\n");
+    }
+    state.pos = state.buf.items.len;
+
+    // What the whole input lays out to: the rows, as the old draw split them.
+    var full: std.Io.Writer.Allocating = .init(allocator);
+    defer full.deinit();
+    var position: LinenoiseState.Position = .{ .col = width(state.prompt) };
+    try full.writer.writeAll(state.prompt);
+    try LinenoiseState.writeInput(&full.writer, state.buf.items, &position, 11, false, null);
+    const total_rows = position.row + 1;
+
+    const height = 4;
+    for ([_]usize{ 0, 1, 5, total_rows -| height }) |start| {
+        var lines = std.mem.splitSequence(u8, full.written(), "\r\n");
+        var expected: std.Io.Writer.Allocating = .init(allocator);
+        defer expected.deinit();
+        var row: usize = 0;
+        var shown: usize = 0;
+        while (lines.next()) |line| : (row += 1) {
+            if (row < start) continue;
+            if (shown == height) break;
+            if (shown > 0) try expected.writer.writeAll("\r\n");
+            try expected.writer.writeAll(line);
+            shown += 1;
+        }
+
+        var drawn: std.Io.Writer.Allocating = .init(allocator);
+        defer drawn.deinit();
+        const result = try state.drawRows(&drawn.writer, 11, height, start);
+        try std.testing.expectEqualStrings(expected.written(), drawn.written());
+        try std.testing.expectEqual(total_rows, result.total_rows);
+        try std.testing.expectEqual(shown, result.visible);
+    }
 }
