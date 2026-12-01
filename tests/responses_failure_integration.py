@@ -10,6 +10,7 @@ import tempfile
 import threading
 
 binary = Path(__file__).resolve().parents[1] / 'zig-out/bin/zagent'
+DEFAULT_BUDGET = 32768  # default_max_tokens in src/model/config.zig
 reply = {}
 paths = []
 requests = []
@@ -65,7 +66,7 @@ try:
             # The budget comes from the configuration alone: a truncated reply
             # is asked for again at the same size, for a smaller step, twice,
             # before the turn is given up.
-            expected_budgets = [8192, 8192, 8192] if expected_error == 'ResponseTruncated' else [8192]
+            expected_budgets = [DEFAULT_BUDGET] * 3 if expected_error == 'ResponseTruncated' else [DEFAULT_BUDGET]
             assert [r['max_output_tokens'] for r in requests] == expected_budgets, requests
 
         # Recover after a completed tool without losing its result or replaying
@@ -88,7 +89,7 @@ try:
                                 capture_output=True, text=True, timeout=15)
         assert result.returncode == 0, result.stderr
         assert 'Half an answer. The rest.' in result.stdout, result.stdout
-        assert [r['max_output_tokens'] for r in requests] == [8192, 8192], requests
+        assert [r['max_output_tokens'] for r in requests] == [DEFAULT_BUDGET] * 2, requests
         continued = requests[1]['input']
         assert any(item.get('role') == 'assistant' and 'Half an answer.' in str(item.get('content'))
                    for item in continued), continued
@@ -105,7 +106,7 @@ try:
                                 capture_output=True, text=True, timeout=15)
         assert result.returncode == 0, result.stderr
         assert 'Split into chunks.' in result.stdout, result.stdout
-        assert [r['max_output_tokens'] for r in requests] == [8192, 8192], requests
+        assert [r['max_output_tokens'] for r in requests] == [DEFAULT_BUDGET] * 2, requests
         assert any(item.get('role') == 'user' and 'Try again in smaller steps' in str(item.get('content'))
                    for item in requests[1]['input']), requests[1]
         assert not (Path(directory) / 'MUST_NOT_EXIST').exists(), 'Incomplete function call executed'

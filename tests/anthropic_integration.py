@@ -167,8 +167,10 @@ try:
                                 env={**env, 'AI_THINKING': 'enabled'},
                                 capture_output=True, text=True, timeout=20)
         assert result.returncode == 0, result.stderr
-        assert requests[0]['body']['thinking'] == {'type': 'enabled', 'budget_tokens': 4096}, \
-            requests[0]['body']['thinking']
+        thinking_body = requests[0]['body']
+        assert thinking_body['thinking'] == {'type': 'enabled',
+                                             'budget_tokens': thinking_body['max_tokens'] // 2}, \
+            thinking_body['thinking']
 
         # A tool call, and the result handed back as a user block.
         requests.clear()

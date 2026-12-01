@@ -26,21 +26,19 @@ pub const ThinkingMode = enum {
     }
 };
 
-/// The most output tokens a request may ask DeepSeek for: its chat models cap
-/// `max_output_tokens` at 8192. The default budget stays inside it; a reply
-/// the budget cuts off is recovered by continuing it, never by retrying with
-/// a larger one.
-pub const max_output_tokens_ceiling: u32 = 8192;
-
-/// Initial budget per response. Only an endpoint that accepts more than the
-/// ceiling needs a larger value, which `AI_MAX_TOKENS` still provides.
-const default_max_tokens: u32 = max_output_tokens_ceiling;
+/// Initial budget per response, sized for a coding turn: a tool call carries
+/// its arguments as output tokens, so a whole source file has to fit inside one
+/// request or the call is dropped rather than continued. The budget is asked
+/// for as given and never shrunk to fit, so an endpoint that accepts less —
+/// DeepSeek's chat models stop at 8192 — needs `AI_MAX_TOKENS` set inside its
+/// own cap.
+const default_max_tokens: u32 = 32768;
 
 /// The largest budget `AI_MAX_TOKENS` accepts. Every endpoint caps its output
-/// far below this, and the variable exists for the ones that take more than
-/// the ceiling; this is the line past which a number is a mistake rather than
-/// a large budget. A budget of no tokens at all is refused just as plainly:
-/// one is the smallest request that can answer anything.
+/// far below this, and the variable exists for the ones that take more than the
+/// default; this is the line past which a number is a mistake rather than a
+/// large budget. A budget of no tokens at all is refused just as plainly: one
+/// is the smallest request that can answer anything.
 pub const max_tokens_limit: u32 = 1 << 20;
 
 const ConfigFile = struct {
@@ -797,7 +795,7 @@ test "config defaults" {
     try std.testing.expectEqualStrings("https://api.openai.com/v1", config.base_url);
     try std.testing.expectEqualStrings("gpt-4o-mini", config.model);
     try std.testing.expectEqualStrings("", config.api_key);
-    try std.testing.expectEqual(@as(u32, 8192), config.max_tokens);
+    try std.testing.expectEqual(@as(u32, 32768), config.max_tokens);
 }
 
 test "removed presentation, compaction, memory and prompt-cache-key settings are ignored" {
@@ -816,7 +814,7 @@ test "removed presentation, compaction, memory and prompt-cache-key settings are
     defer file_config.deinit(allocator);
     const config = try resolve(allocator, &file_config, &env);
     defer config.deinit();
-    try std.testing.expectEqual(@as(u32, 8192), config.max_tokens);
+    try std.testing.expectEqual(@as(u32, 32768), config.max_tokens);
     try std.testing.expect(!@hasField(Config, "markdown"));
     try std.testing.expect(!@hasField(Config, "compact_keep"));
     try std.testing.expect(!@hasField(Config, "memory"));

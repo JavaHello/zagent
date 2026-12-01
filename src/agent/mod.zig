@@ -3413,9 +3413,9 @@ test "a truncated reply is continued and kept as one message" {
         break :blk harness.agent.runToolLoop();
     };
 
-    // The default budget is already on the growth cap, so truncation is
-    // answered by a continuation rather than by a larger request.
-    try std.testing.expectEqualSlices(u32, &[_]u32{ 8192, 8192 }, mock.budgets.items);
+    // Every request carries the configured budget, so truncation is answered
+    // by a continuation rather than by a larger request.
+    try std.testing.expectEqualSlices(u32, &[_]u32{ 32768, 32768 }, mock.budgets.items);
     try std.testing.expect(std.mem.indexOf(u8, mock.requests.items[1], "Continue exactly where it stopped") != null);
     // The partial reply and the prompt that asked for the rest are folded
     // into one assistant message; no scaffolding is left in the history.
@@ -3442,7 +3442,7 @@ test "a truncated tool call is retried in smaller steps without a dangling promp
         break :blk harness.agent.runToolLoop();
     };
 
-    try std.testing.expectEqualSlices(u32, &[_]u32{ 8192, 8192 }, mock.budgets.items);
+    try std.testing.expectEqualSlices(u32, &[_]u32{ 32768, 32768 }, mock.budgets.items);
     try std.testing.expect(std.mem.indexOf(u8, mock.requests.items[1], "Try again in smaller steps") != null);
     try std.testing.expectEqual(@as(usize, 3), harness.agent.history.items.len);
     try std.testing.expectEqualStrings("Split into chunks.", harness.agent.history.items[2].content.?);

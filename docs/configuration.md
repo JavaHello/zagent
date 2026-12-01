@@ -32,7 +32,7 @@ and `mcp.example.json` shows every member an MCP entry takes.
 | `ANTHROPIC_API_KEY` | *(required for Anthropic)*          | Anthropic API key                               |
 | `AI_URL`            | `https://api.openai.com/v1`         | API base URL, without `/responses` or `/messages` |
 | `AI_MODEL`          | `gpt-4o-mini`                       | Model name, sent unchanged                      |
-| `AI_MAX_TOKENS`     | `8192`                              | Initial output token budget per response (`max_output_tokens`, or `max_tokens` for the Messages API) |
+| `AI_MAX_TOKENS`     | `32768`                             | Initial output token budget per response (`max_output_tokens`, or `max_tokens` for the Messages API) |
 | `AI_REASONING_EFFORT` | *(unset)*                         | Responses API only: sent as a top-level `reasoning.effort`; OpenAI and Codex are also asked for a reasoning summary |
 | `AI_SERVICE_TIER`   | *(unset)*                           | Codex only: sent as `service_tier`              |
 | `AI_CODEX_CLIENT_VERSION` | the version this build was written against | Codex only: the CLI version reported to `/models`, which decides which models that list offers |
@@ -66,6 +66,10 @@ The budget is spelled per protocol: `AI_MAX_TOKENS` is the initial
 `max_output_tokens` of a Responses request and the `max_tokens` of a Messages
 one, which is where `AI_THINKING=enabled` takes its thinking budget from.
 
+A budget covers everything the model generates in that request — the answer, any
+reasoning, and the name and arguments of every tool call. A tool result is input
+to the next request and does not touch it.
+
 When a response reaches the budget, zagent keeps the partial text and asks the
 model to continue exactly where it stopped, up to eight times, each continuation
 buying another full budget of text. A reply that was cut off before producing any
@@ -79,10 +83,16 @@ The budget is what a request asks for, never a count of what came back.
 
 The budget is never doubled to retry the same input: everything one turn emits
 comes from continuations, so `AI_MAX_TOKENS` alone decides how much one request
-can return. `8192` is only the default — the value DeepSeek's chat models
-accept — not a limit zagent imposes; an endpoint whose model emits more takes a
-larger value, up to `1048576`. Only when every continuation has failed does the
-turn end with `ResponseTruncated`, after printing what was produced.
+can return. `32768` is only the default, sized so that a whole source file fits
+inside one tool call: a call's arguments are output tokens, and a call the budget
+cuts off is dropped rather than continued, so this is where a turn writing code
+runs out of room first. The default suits an endpoint that accepts it — Claude
+and the Responses models do, while DeepSeek's chat models stop at `8192` and most
+proxies lower still. Nothing shrinks the budget to fit, so such an endpoint needs
+`AI_MAX_TOKENS` set inside its own cap, or every request is refused; an endpoint
+whose model emits more takes a larger value, up to `1048576`. Only when every
+continuation has failed does the turn end with `ResponseTruncated`, after
+printing what was produced.
 
 ## Retries
 
