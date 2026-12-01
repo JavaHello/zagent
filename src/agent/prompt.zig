@@ -87,6 +87,21 @@ pub const subagent_deadline_grace_seconds: u32 = 3 * std.time.s_per_min;
 /// and the run carries on.
 pub const max_subagent_report_bytes: usize = 8_000;
 
+/// How long a context-compression agent works between self-checks. Compression
+/// is a shorter, more focused job than a general sub-agent, so the default is a
+/// minute and the caller is expected to tune it down when the history is small.
+pub const default_compress_self_check_seconds: u32 = std.time.s_per_min;
+pub const max_compress_self_check_seconds: u32 = 60 * std.time.s_per_min;
+
+/// The longest a context-compression agent may run before it must stop and
+/// report what it compressed and what it left alone.
+pub const default_compress_deadline_seconds: u32 = 5 * std.time.s_per_min;
+pub const max_compress_deadline_seconds: u32 = 24 * std.time.s_per_hour;
+
+/// The longest optional guidance a compress_context call may hand its child.
+/// The history being compressed lives in a file the child reads, not here.
+pub const max_compress_task_bytes: usize = 4_000;
+
 /// What a self-check says to the sub-agent. It arrives at the same boundary as
 /// a line the user typed, and the report tool is how it is answered: the report
 /// is printed for the user, and the task goes on from there.
@@ -267,7 +282,7 @@ pub fn buildSubagentPrompt(
 /// memory and cannot start another sub-agent. Everything else — including the
 /// search programs this machine has — comes from the same startup defaults the
 /// agent on the terminal uses, so there is one place that decides them.
-pub const subagent_omitted = [_][]const u8{ "ask_user", "announce_task", "plan", "memory_save", "subagent" };
+pub const subagent_omitted = [_][]const u8{ "ask_user", "announce_task", "plan", "memory_save", "subagent", "compress_context" };
 
 /// What the agent on the terminal is not given: the report tool belongs to the
 /// sub-agent side of a run, and a caller that reported to itself would only be

@@ -480,6 +480,67 @@ pub const Agent = struct {
         self.flushCheckpoint() catch |err| self.warnCheckpoint(err);
     }
 
+    /// The message the model's standing instructions live in. It is the first
+    /// entry of the history and is never compressed.
+    pub fn currentSystemPrompt(self: *const Agent) []const u8 {
+        if (self.history.items.len == 0) return "";
+        return self.history.items[0].content orelse "";
+    }
+
+    /// The index of the turn that is still being answered — the last assistant
+    /// message whose tool calls have not all returned — or `history.len` when
+    /// there is none. Context compression replaces only what is before it, so
+    /// the call that asked for compression and its results stay intact.
+    pub fn inflightTurnStart(self: *const Agent) usize {
+        var index = self.history.items.len;
+        while (index > 1) {
+            index -= 1;
+            const message = self.history.items[index];
+            if (std.mem.eql(u8, message.role, "assistant")) {
+                if (message.tool_calls) |calls| {
+                    if (calls.len > 0) return index;
+                }
+            }
+        }
+        return self.history.items.len;
+    }
+
+    /// Replace the settled conversation — every message after the system prompt
+    /// and before the turn still in flight — with `messages`, which this method
+    /// owns on success and also frees when there is nothing to replace or when
+    /// an error prevents the swap. The system prompt and the in-flight turn are
+    /// kept exactly as they are.
+    pub fn replaceSettledHistory(self: *Agent, messages: []Message) !void {
+        const turn_start = self.inflightTurnStart();
+        var consumed = false;
+        defer if (!consumed) {
+            for (messages) |message| message.deinit(self.allocator);
+            self.allocator.free(messages);
+        };
+        if (turn_start <= 1) return;
+
+        var new_history: std.ArrayList(Message) = .empty;
+        try new_history.ensureTotalCapacity(self.allocator, 1 + messages.len + (self.history.items.len - turn_start));
+        new_history.appendAssumeCapacity(self.history.items[0]);
+        for (messages) |message| new_history.appendAssumeCapacity(message);
+        for (self.history.items[turn_start..]) |message| new_history.appendAssumeCapacity(message);
+        consumed = true;
+
+        // Only the replaced span is freed; the system prompt and the in-flight
+        // turn now live in `new_history`, and the old list owns only their
+        // previous slot.
+        for (self.history.items[1..turn_start]) |message| message.deinit(self.allocator);
+        self.history.deinit(self.allocator);
+        self.history = new_history;
+        self.allocator.free(messages);
+
+        // The compressed conversation may no longer carry every skill tag it
+        // once did; rebuild the lookup so the next request asks for exactly
+        // what is still in it.
+        try self.scanSkillsInHistory();
+        self.checkpoint();
+    }
+
     /// Switch only after the new snapshot has been created or fully validated.
     pub fn startSession(self: *Agent, resume_id: ?[]const u8) !void {
         // Whatever the session being left still holds in memory is written
@@ -2766,6 +2827,35 @@ const TestHarness = struct {
         allocator.destroy(self);
     }
 };
+
+test "replaceSettledHistory keeps the system prompt and the in-flight turn" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const harness = try TestHarness.init(a, io);
+    defer harness.deinit(a);
+    const agent = &harness.agent;
+    const system = try a.dupe(u8, agent.currentSystemPrompt());
+    defer a.free(system);
+
+    // A settled question-and-answer, then the turn still being answered.
+    try agent.appendUserMessage("first question");
+    try agent.appendOwnedMessage(.{ .role = "assistant", .content = try a.dupe(u8, "first answer"), .reasoning_content = null, .tool_calls = null, .tool_call_id = null });
+    const calls = try a.alloc(ToolCallData, 1);
+    calls[0] = .{ .id = try a.dupe(u8, "call_1"), .name = try a.dupe(u8, "read"), .arguments = try a.dupe(u8, "{}") };
+    try agent.appendOwnedMessage(.{ .role = "assistant", .content = null, .reasoning_content = null, .tool_calls = calls, .tool_call_id = null });
+
+    try std.testing.expectEqual(@as(usize, 3), agent.inflightTurnStart());
+
+    const replacement = try a.alloc(Message, 1);
+    replacement[0] = .{ .role = "user", .content = try a.dupe(u8, "summarized question"), .reasoning_content = null, .tool_calls = null, .tool_call_id = null };
+    try agent.replaceSettledHistory(replacement);
+
+    try std.testing.expectEqualStrings(system, agent.currentSystemPrompt());
+    try std.testing.expectEqual(@as(usize, 3), agent.history.items.len);
+    try std.testing.expectEqualStrings("summarized question", agent.history.items[1].content.?);
+    try std.testing.expectEqualStrings("assistant", agent.history.items[2].role);
+    try std.testing.expectEqualStrings("call_1", agent.history.items[2].tool_calls.?[0].id);
+}
 
 /// Scripted Responses bodies for `openai.Client`, so the loop can be driven
 /// without a socket. It records the budget of every request it is given.

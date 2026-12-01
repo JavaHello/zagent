@@ -83,6 +83,10 @@ pub const find = hostDefinition(dispatch.specOf("find"));
 pub const web_fetch = hostDefinition(dispatch.specOf("web_fetch"));
 pub const web_search = hostDefinition(dispatch.specOf("web_search"));
 
+pub const json_patch = hostDefinition(dispatch.specOf("json_patch"));
+
+pub const compress_context = hostDefinition(dispatch.specOf("compress_context"));
+
 // Session tools use the same specs as dispatch, while their implementations
 // delegate the session-state work to Agent.
 pub const memory_search = hostDefinition(dispatch.specOf("memory_search"));
@@ -104,10 +108,11 @@ pub const read_skill_resource = hostDefinition(dispatch.specOf("read_skill_resou
 /// Ordered default set. Copy individual definitions into arrays or ArrayLists
 /// to compose a different set without changing the definitions themselves.
 pub const builtin = [_]ToolDefinition{
-    memory_search, bash,         read,        write,               edit, apply_patch,
-    ls,            rg,           fd,          grep,                find, web_fetch,
-    web_search,    ask_user,     memory_save, announce_task,       plan, subagent,
-    report,        ccr_retrieve, load_skill,  read_skill_resource,
+    memory_search, bash,            read,        write,               edit,
+    apply_patch,   ls,              rg,          fd,                  grep,
+    find,          web_fetch,       web_search,  json_patch,          ask_user,
+    memory_save,   announce_task,   plan,        subagent,            compress_context,
+    report,        ccr_retrieve,    load_skill,  read_skill_resource,
 };
 
 test "write and edit have separate required arguments" {

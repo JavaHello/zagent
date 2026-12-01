@@ -25,6 +25,8 @@ const find = @import("find.zig");
 const web_fetch = @import("web_fetch.zig");
 const web_search = @import("web_search.zig");
 const ccr = @import("ccr.zig");
+const json_patch = @import("json_patch.zig");
+const compress_context = @import("compress_context.zig");
 
 const ToolResult = tool.ToolResult;
 
@@ -43,12 +45,14 @@ pub const all = [_]tool.Tool{
     web_fetch.spec,
     web_search.spec,
     ccr.spec,
+    json_patch.spec,
     @import("memory_search.zig").spec,
     @import("memory_save.zig").spec,
     @import("ask_user.zig").spec,
     @import("announce_task.zig").spec,
     @import("plan.zig").spec,
     @import("subagent.zig").spec,
+    compress_context.spec,
     @import("report.zig").spec,
     @import("load_mcp_tools.zig").spec,
     @import("load_skill.zig").spec,

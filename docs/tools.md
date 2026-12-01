@@ -24,6 +24,8 @@ answer with the result — until the task is done, see
 | `memory_save`, `memory_search` | Save and recall durable notes | [Memory](memory.md) |
 | `announce_task` | Name the task on the terminal | [Interface](ui.md#task-announcement) |
 | `subagent`, `report` | Hand a task to a second agent | [Sub-agents](subagents.md) |
+| `json_patch` | Apply an RFC 6902 JSON Patch to a JSON file | below |
+| `compress_context` | Compress the settled conversation, then continue from it | below |
 | `load_mcp_tools` | Load an MCP service's tools on demand | [MCP servers](mcp.md) |
 | `load_skill`, `read_skill_resource` | Load a skill's instructions, then one of its bundled files | [Skills](skills.md) |
 
@@ -256,3 +258,34 @@ header. A silent tool has `output: ""`; status fields describe its outcome.
 otherwise `null`; it is preserved alongside status even when output is a preview.
 The conversation protocol's `Message.content` field is unchanged.
 CCR may replace a long output with a preview and retrieval notice.
+
+## `json_patch`
+
+Applies an [RFC 6902](https://datatracker.ietf.org/doc/html/rfc6902) JSON Patch
+to a JSON file in place. The call names the file and either an inline `patch`
+array or a `patch_file` holding that array. Each operation is an object with
+`op` (`add`, `remove`, `replace`, `move`, `copy`, or `test`), a JSON Pointer
+`path` ([RFC 6901](https://datatracker.ietf.org/doc/html/rfc6901)), and `value`
+or `from` where the operation needs it. The file is read, patched, and written
+back atomically; if any operation fails, the whole patch is rejected and the
+file is left unchanged.
+
+It is the editing surface `compress_context` uses, and is available for any
+structured JSON file the agent needs to change without rewriting it whole.
+
+## `compress_context`
+
+Compresses the settled conversation to save context, in the shape of
+[`subagent`](subagents.md): one child run, two clocks, one final report. It
+writes the caller's system prompt and its settled messages (everything before
+the turn that made the call) to a JSON file, hands that file to a compression
+agent, and waits. The child edits the file with `json_patch` to shrink long
+tool outputs and assistant text, then the caller reloads the compressed
+messages and carries on.
+
+The system prompt is written beside the messages and is never compressed; if
+the child touches it, the result is rejected and the conversation is left
+unchanged. The turn that called `compress_context` stays intact, so its own
+result is still answered in order. Arguments are optional: `task` (guidance on
+what must be preserved), `self_check_seconds` (default 60), and
+`deadline_seconds` (default 300).

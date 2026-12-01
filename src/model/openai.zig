@@ -49,10 +49,10 @@ test "search registration follows installed backends and advertises renamed file
 
 test "omitted names drop from the startup defaults and search selection still applies" {
     const allocator = std.testing.allocator;
-    // The five tools a sub-agent must not hold, as agent/prompt.zig names them:
-    // it cannot ask the user, announce on a terminal it does not own, move the
-    // plan, write the shared memory, or start a run of its own.
-    const omit = [_][]const u8{ "ask_user", "announce_task", "plan", "memory_save", "subagent" };
+    // The tools a sub-agent must not hold, as agent/prompt.zig names them: it
+    // cannot ask the user, announce on a terminal it does not own, move the
+    // plan, write the shared memory, or start a run (or compression) of its own.
+    const omit = [_][]const u8{ "ask_user", "announce_task", "plan", "memory_save", "subagent", "compress_context" };
     for ([_]search_tools.SearchBackends{ .{}, .{ .rg = true }, .{ .fd = true }, .{ .rg = true, .fd = true } }) |search| {
         const body = try buildRequestWithToolSelection(allocator, "test", &.{}, 100, .{ .omit = &omit }, false, search);
         defer allocator.free(body);
@@ -63,8 +63,8 @@ test "omitted names drop from the startup defaults and search selection still ap
         for (parsed.value.object.get("tools").?.array.items) |tool| {
             try names.put(tool.object.get("name").?.string, {});
         }
-        try std.testing.expectEqual(@as(usize, 15), names.count());
-        for ([_][]const u8{ "memory_search", "bash", "read", "write", "edit", "apply_patch", "ls", "web_fetch", "web_search", "report", "ccr_retrieve", "load_skill", "read_skill_resource" }) |name| {
+        try std.testing.expectEqual(@as(usize, 16), names.count());
+        for ([_][]const u8{ "memory_search", "bash", "read", "write", "edit", "apply_patch", "ls", "web_fetch", "web_search", "json_patch", "report", "ccr_retrieve", "load_skill", "read_skill_resource" }) |name| {
             try std.testing.expect(names.contains(name));
         }
         for (omit) |name| try std.testing.expect(!names.contains(name));

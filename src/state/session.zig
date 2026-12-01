@@ -97,6 +97,47 @@ test "child pending tools become unknown outcomes and running becomes interrupte
     try std.testing.expectEqual(@as(usize, 2), again.messages.items.len);
 }
 
+test "compression file round-trips the system prompt and messages" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const directory = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(directory);
+    const path = try std.fs.path.join(a, &.{ directory, "compress.json" });
+    defer a.free(path);
+
+    const system = "system prompt, never compressed";
+    var calls = [_]parse_common.ToolCallData{.{ .id = "c1", .name = "read", .arguments = "{}" }};
+    var messages = [_]Message{
+        .{ .role = "user", .content = "question", .reasoning_content = null, .tool_calls = null, .tool_call_id = null },
+        .{ .role = "assistant", .content = null, .reasoning_content = "think", .tool_calls = &calls, .tool_call_id = null },
+        .{ .role = "tool", .content = null, .reasoning_content = null, .tool_calls = null, .tool_call_id = "c1", .tool_result = .{ .output = "answer", .is_error = false } },
+    };
+    try writeCompressionFile(io, a, path, system, &messages);
+
+    var loaded = try readCompressionFile(io, a, path);
+    defer loaded.deinit(a);
+    try std.testing.expectEqualStrings(system, loaded.system);
+    try std.testing.expectEqual(@as(usize, 3), loaded.messages.items.len);
+    try std.testing.expectEqualStrings("question", loaded.messages.items[0].content.?);
+    try std.testing.expectEqualStrings("c1", loaded.messages.items[2].tool_call_id.?);
+    try std.testing.expectEqualStrings("answer", loaded.messages.items[2].tool_result.?.output);
+}
+
+test "compression file rejects an unmatched tool call" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "compress.json", .data = "{\"system\":\"s\",\"messages\":[{\"role\":\"assistant\",\"content\":null,\"reasoning_content\":null,\"tool_calls\":[{\"id\":\"c1\",\"name\":\"read\",\"arguments\":\"{}\"}],\"tool_call_id\":null,\"response_items\":null,\"tool_result\":null}]}" });
+    const directory = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(directory);
+    const path = try std.fs.path.join(a, &.{ directory, "compress.json" });
+    defer a.free(path);
+    try std.testing.expectError(error.InvalidSessionToolSequence, readCompressionFile(io, a, path));
+}
+
 test "session IDs are unique and cannot escape the session directory" {
     const a = std.testing.allocator;
     const first = try newId(std.testing.io, a);
@@ -143,6 +184,125 @@ pub fn saveChild(io: std.Io, allocator: std.mem.Allocator, path: []const u8, mes
     // session file whose contents a power loss never wrote.
     try file.sync(io);
     try cwd.rename(temporary, cwd, path, io);
+}
+
+/// A context-compression file: the standing system prompt, kept apart so the
+/// compressor never has to touch it, and the settled conversation it may
+/// compress. The same message schema as a session snapshot, without the plan
+/// or child record a resume would need.
+pub const CompressionFile = struct {
+    system: []u8,
+    messages: std.ArrayList(Message),
+
+    pub fn deinit(self: *CompressionFile, allocator: std.mem.Allocator) void {
+        allocator.free(self.system);
+        for (self.messages.items) |message| message.deinit(allocator);
+        self.messages.deinit(allocator);
+        self.* = undefined;
+    }
+};
+
+/// Write `system` and `messages` as one compression file, atomically. The
+/// system prompt is written exactly as it is: the compressor is told to leave
+/// it alone, and the reader confirms it did.
+pub fn writeCompressionFile(io: std.Io, allocator: std.mem.Allocator, path: []const u8, system: []const u8, messages: []const Message) !void {
+    const cwd = std.Io.Dir.cwd();
+    const temporary = try std.fmt.allocPrint(allocator, "{s}.tmp", .{path});
+    defer allocator.free(temporary);
+    if (std.fs.path.dirname(path)) |parent| try cwd.createDirPath(io, parent);
+    const file = try cwd.createFile(io, temporary, .{ .permissions = .fromMode(0o600) });
+    defer file.close(io);
+    errdefer cwd.deleteFile(io, temporary) catch {};
+    var buf: [64 * 1024]u8 = undefined;
+    var file_writer = file.writer(io, &buf);
+    try std.json.Stringify.value(.{ .system = system, .messages = messages }, .{}, &file_writer.interface);
+    try file_writer.interface.flush();
+    try file.sync(io);
+    try cwd.rename(temporary, cwd, path, io);
+}
+
+/// Read a compression file back into owned strings, validating that every
+/// message still shapes a conversation the agent can replay.
+pub fn readCompressionFile(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !CompressionFile {
+    const cwd = std.Io.Dir.cwd();
+    var file = try cwd.openFile(io, path, .{});
+    defer file.close(io);
+    var buf: [64 * 1024]u8 = undefined;
+    var file_reader = file.reader(io, &buf);
+    var source = std.json.Reader.init(allocator, &file_reader.interface);
+    defer source.deinit();
+    return readCompressionSource(io, allocator, &source);
+}
+
+fn readCompressionSource(io: std.Io, allocator: std.mem.Allocator, source: *std.json.Reader) !CompressionFile {
+    _ = io;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const scan = arena_state.allocator();
+
+    var system: ?[]u8 = null;
+    var messages: std.ArrayList(Message) = .empty;
+    errdefer {
+        if (system) |text| allocator.free(text);
+        for (messages.items) |message| message.deinit(allocator);
+        messages.deinit(allocator);
+    }
+    var system_seen = false;
+    var messages_seen = false;
+
+    try expectToken(source, .object_begin);
+    while (true) {
+        const key = try fieldName(source, scan) orelse break;
+        if (std.mem.eql(u8, key, "system")) {
+            if (system_seen) return error.DuplicateField;
+            system_seen = true;
+            system = try readOwnedString(source, allocator);
+        } else if (std.mem.eql(u8, key, "messages")) {
+            if (messages_seen) return error.DuplicateField;
+            messages_seen = true;
+            try readStoredMessages(source, allocator, scan, &messages);
+        } else return error.UnknownField;
+    }
+    const owned_system = system orelse return error.MissingField;
+    if (!messages_seen) return error.MissingField;
+    try validateCompressionMessages(&messages);
+    return .{ .system = owned_system, .messages = messages };
+}
+
+/// A required string, owned by `allocator`, as `readOptionalOwnedString` reads
+/// an optional one.
+fn readOwnedString(source: *std.json.Reader, allocator: std.mem.Allocator) ![]u8 {
+    if (try source.peekNextTokenType() != .string) return error.InvalidSessionSnapshot;
+    const token = try source.nextAllocMax(allocator, .alloc_always, std.math.maxInt(usize));
+    return switch (token) {
+        .allocated_string => |text| text,
+        else => error.InvalidSessionSnapshot,
+    };
+}
+
+/// Canonical roles and reject a conversation whose tool calls and results no
+/// longer pair up. A compression file is not a child snapshot, so an
+/// unmatched call at the end is corruption rather than an interrupted run.
+pub fn validateCompressionMessages(messages: *std.ArrayList(Message)) !void {
+    var pending: ?[]parse_common.ToolCallData = null;
+    var next_tool: usize = 0;
+    for (messages.items) |*message| {
+        message.role = if (std.mem.eql(u8, message.role, "user")) "user" else if (std.mem.eql(u8, message.role, "assistant")) "assistant" else if (std.mem.eql(u8, message.role, "tool")) "tool" else return error.InvalidSessionRole;
+        if (std.mem.eql(u8, message.role, "tool")) {
+            if (message.content != null or message.tool_result == null) return error.InvalidSessionToolResult;
+        } else if (message.tool_result != null) return error.InvalidSessionToolResult;
+        if (pending) |calls| {
+            if (!std.mem.eql(u8, message.role, "tool") or message.tool_call_id == null or !std.mem.eql(u8, calls[next_tool].id, message.tool_call_id.?)) return error.InvalidSessionToolSequence;
+            next_tool += 1;
+            if (next_tool == calls.len) pending = null;
+        } else if (std.mem.eql(u8, message.role, "tool")) return error.InvalidSessionToolSequence;
+        if (message.tool_calls) |calls| {
+            if (!std.mem.eql(u8, message.role, "assistant") or calls.len == 0) return error.InvalidSessionToolSequence;
+            pending = calls;
+            next_tool = 0;
+        }
+    }
+    if (pending != null) return error.InvalidSessionToolSequence;
 }
 
 /// Returns owned messages with canonical static role strings, ready for Agent,
