@@ -1821,7 +1821,11 @@ pub const Agent = struct {
                 try self.answerTrailer();
             }
         }
-        try self.emit(std.Io.File.stderr(), RED ++ "Error: model output still exceeds the token budget after automatic retries and continuations; split the task into smaller steps, or raise AI_MAX_TOKENS if the endpoint accepts more than DeepSeek's 8192.\n" ++ RESET, .{});
+        // Nothing here counted tokens, so the line names no number: what the
+        // loop knows is that continuing the reply did not get past the budget.
+        // It also sends nobody to a setting — a reply the budget cut off is
+        // recovered by continuing it, never by retrying with a larger budget.
+        try self.emit(std.Io.File.stderr(), RED ++ "Error: the reply was still being cut off by the output budget after being continued; split the task into smaller steps.\n" ++ RESET, .{});
     }
 
     /// Announce a tool call on the line above whatever it prints.

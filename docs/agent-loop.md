@@ -66,7 +66,7 @@ wait the same ten minutes again. Esc still stops the turn at once; the watcher
 is not the only way out of a request.
 
 Output that hits the token budget is continued, and eventually reported as
-`ResponseTruncated`; the budget and its growth are described in
+`ResponseTruncated`; the budget and its continuations are described in
 [Configuration](configuration.md#output-budget-and-truncation).
 
 ## Watching a sub-agent

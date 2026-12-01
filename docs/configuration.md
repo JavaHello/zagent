@@ -66,18 +66,23 @@ The budget is spelled per protocol: `AI_MAX_TOKENS` is the initial
 `max_output_tokens` of a Responses request and the `max_tokens` of a Messages
 one, which is where `AI_THINKING=enabled` takes its thinking budget from.
 
-When a response hits `max_output_tokens`, the main conversation retries the
-same input with a doubled token budget, up to three retries and a growth cap of
-8192 tokens — the most DeepSeek's chat models accept. Since the default budget
-already equals that cap, the retry only grows a smaller configured
-`AI_MAX_TOKENS`. Partial tool calls are discarded and completed tool results are
-retained.
+When a response reaches the budget, zagent keeps the partial text and asks the
+model to continue exactly where it stopped, up to eight times, each continuation
+buying another full budget of text. A reply that was cut off before producing any
+text at all is instead re-asked to work in smaller steps, twice. A partial tool
+call is discarded rather than executed; completed tool results are retained.
 
-If the reply is still cut off, zagent keeps the partial text and asks the model
-to continue exactly where it stopped, up to eight times; a cut-off tool call is
-instead re-asked as a request to work in smaller steps, twice. Only when that
-also fails does the turn end with `ResponseTruncated`, after printing what was
-produced.
+Those two numbers count requests, not tokens: they bound how many further times
+the model may be asked inside one turn, and nothing caps the text a turn
+accumulates — one answer may take up to nine requests, each with its own budget.
+The budget is what a request asks for, never a count of what came back.
+
+The budget is never doubled to retry the same input: everything one turn emits
+comes from continuations, so `AI_MAX_TOKENS` alone decides how much one request
+can return. `8192` is only the default — the value DeepSeek's chat models
+accept — not a limit zagent imposes; an endpoint whose model emits more takes a
+larger value, up to `1048576`. Only when every continuation has failed does the
+turn end with `ResponseTruncated`, after printing what was produced.
 
 ## Retries
 
