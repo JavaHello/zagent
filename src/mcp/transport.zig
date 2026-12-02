@@ -529,9 +529,21 @@ pub const Stdio = struct {
         if (self.poisoned) return Error.McpProtocol;
         try self.write(call.message, call.timeout_ms);
 
+        // One deadline for the whole wait — the write above carries its own —
+        // rather than one per message: give every line a fresh timeout and a
+        // server that keeps sending, a notification here or a request of its
+        // own there, holds this request open for ever while never answering.
+        const deadline = std.Io.Timestamp.addDuration(std.Io.Timestamp.now(self.io, .awake), .fromMilliseconds(call.timeout_ms));
+
         var skipped: usize = 0;
         while (true) {
-            const line = try self.readLine(call.timeout_ms);
+            const left_ms = -deadline.untilNow(self.io, .awake).toMilliseconds();
+            // The same error a read that ran out of time gives, and the
+            // connection is left alone for the same reason: a timeout says
+            // nothing about the stream, and the answer may still be on its way.
+            if (left_ms <= 0) return Error.McpTimeout;
+
+            const line = try self.readLine(left_ms);
             var verdict = try interpret(allocator, line, call.id);
             switch (verdict) {
                 .result => |answer| {
@@ -547,16 +559,9 @@ pub const Stdio = struct {
                     // Explicitly refuse unsupported server-initiated requests.
                     const refusal = try buildErrorResponse(allocator, from_server.id, -32601, "Method not found");
                     defer allocator.free(refusal);
-                    self.write(refusal, call.timeout_ms) catch {};
+                    self.write(refusal, left_ms) catch {};
                 },
-                .ignore => {
-                    verdict.deinit(allocator);
-                    skipped += 1;
-                    if (skipped > max_skipped_messages) {
-                        self.poisoned = true;
-                        return Error.McpProtocol;
-                    }
-                },
+                .ignore => verdict.deinit(allocator),
                 .garbage => {
                     verdict.deinit(allocator);
                     self.garbage += 1;
@@ -564,7 +569,17 @@ pub const Stdio = struct {
                         self.poisoned = true;
                         return Error.McpProtocol;
                     }
+                    continue;
                 },
+            }
+            // Traffic that is not the answer holds this request open just the
+            // same — a notification, or a request of the server's that was
+            // refused above — so both count against one cap that stops a
+            // chatty server from ever crowding out its own response.
+            skipped += 1;
+            if (skipped > max_skipped_messages) {
+                self.poisoned = true;
+                return Error.McpProtocol;
             }
         }
     }
@@ -1434,4 +1449,39 @@ test "a message reaches a server that is reading, and a full pipe stops at the d
     try std.testing.expect(silent.poisoned);
     // Far short of the thirty seconds the child would have held it for.
     try std.testing.expect(started.untilNow(io, .awake).toMilliseconds() < 5_000);
+}
+
+test "a server that keeps sending requests cannot hold a request past its deadline" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+
+    // A server that never answers and instead sends a request of its own every
+    // ten milliseconds, for ever. Each line used to be worth a fresh timeout,
+    // so a request sent here did not come back at all.
+    var noisy = try Stdio.start(a, io, .{ .argv = &.{
+        "/bin/sh", "-c",
+        \\while :; do echo '{"jsonrpc":"2.0","id":9,"method":"ping"}'; sleep 0.01; done
+    } }, &env);
+    defer {
+        noisy.close();
+        noisy.deinit();
+    }
+
+    const call: Call = .{
+        .id = 1,
+        .method = "tools/list",
+        .protocol_version = "2026-07-28",
+        .timeout_ms = 250,
+        .message = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}",
+    };
+    const started = std.Io.Timestamp.now(io, .awake);
+    try std.testing.expectError(Error.McpTimeout, noisy.request(a, call));
+    // The deadline is what ends it — far short of the forever the child above
+    // offers — and the connection is not poisoned: a timeout is not a verdict
+    // on the stream.
+    try std.testing.expect(started.untilNow(io, .awake).toMilliseconds() < 2_000);
+    try std.testing.expect(!noisy.poisoned);
 }

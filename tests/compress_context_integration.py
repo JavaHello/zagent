@@ -120,8 +120,11 @@ try:
         # shortened message but the original system prompt (untouched).
         ok = status_of(tool_output(parent[1], 'compress_context-1'))
         assert ok is False, ok
-        caller_session = next((state / 'sessions').glob('*.json'))
-        saved = json.loads(caller_session.read_text())
+        # The sub-agent's own session sits beside the caller's in the same
+        # directory, and directory order says nothing about which is which.
+        # The caller's snapshot is the one carrying no child record.
+        snapshots = [json.loads(path.read_text()) for path in (state / 'sessions').glob('*.json')]
+        saved = next(snapshot for snapshot in snapshots if snapshot.get('child') is None)
         contents = [message.get('content') for message in saved['messages']
                     if message.get('content')]
         assert 'summarized: the user asked to compress' in contents, contents

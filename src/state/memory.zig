@@ -291,18 +291,43 @@ fn load(allocator: std.mem.Allocator, io: std.Io, path: []const u8, entries: *st
     }
 }
 
-/// One line, trimmed, whitespace collapsed, and capped. A note with a newline
-/// would become two entries in the file, so it is flattened here.
+/// One line, trimmed, whitespace collapsed, and cut to `max_entry_bytes` on a
+/// character boundary. A note with a newline would become two entries in the
+/// file, so it is flattened here. The cut keeps the beginning of the note
+/// instead of dropping the word it stopped in — a long URL is one word — and
+/// leaves a result that normalising again does not change, so what `add`
+/// deduplicates is exactly what a reload reads back.
 fn normalize(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
     var aw: std.Io.Writer.Allocating = .init(allocator);
     errdefer aw.deinit();
     var words = std.mem.tokenizeAny(u8, raw, " \t\r\n");
     while (words.next()) |word| {
-        if (aw.written().len > 0) try aw.writer.writeByte(' ');
-        if (aw.written().len + word.len > max_entry_bytes) break;
+        if (aw.written().len > 0) {
+            // A separator only where a byte of the word can follow it: a cut
+            // on the space itself would leave the note trailing with one.
+            if (aw.written().len + 1 >= max_entry_bytes) break;
+            try aw.writer.writeByte(' ');
+        }
+        const room = max_entry_bytes - aw.written().len;
+        if (word.len > room) {
+            try aw.writer.writeAll(word[0..charBoundary(word, room)]);
+            break;
+        }
         try aw.writer.writeAll(word);
     }
     return aw.toOwnedSlice();
+}
+
+/// The longest prefix of `text` at most `bytes` long that ends on a character
+/// boundary: a multi-byte character the cut lands inside is left out whole
+/// rather than half written.
+fn charBoundary(text: []const u8, bytes: usize) usize {
+    if (bytes >= text.len) return text.len;
+    var end = bytes;
+    if (end > 0 and (text[end] & 0xC0) == 0x80) {
+        while (end > 0 and (text[end] & 0xC0) == 0x80) end -= 1;
+    }
+    return end;
 }
 
 test "memory edits replace and delete exact notes without losing failed edits" {
@@ -330,6 +355,50 @@ test "notes are normalised, deduplicated and bounded" {
     try std.testing.expectEqualStrings("prefers tabs and four spaces", memory.entries.items[0]);
     try std.testing.expect(!try memory.add("prefers tabs and four spaces"));
     try std.testing.expectEqual(@as(usize, 1), memory.count());
+}
+
+test "a note longer than the limit is cut to it, not refused" {
+    const allocator = std.testing.allocator;
+    var memory = try Memory.initWithPath(allocator, std.testing.io, null);
+    memory.enabled = true;
+    defer memory.deinit();
+
+    // One long unspaced word is a note with its opening kept, not the empty
+    // line an over-eager cut would report as an empty memory.
+    var long_word: [600]u8 = undefined;
+    @memset(&long_word, 'x');
+    try std.testing.expect(try memory.add(&long_word));
+    try std.testing.expectEqual(max_entry_bytes, memory.entries.items[0].len);
+
+    // A cut note replaces the old one; it is not read as text that emptied.
+    var replacement: [600]u8 = undefined;
+    @memset(&replacement, 'y');
+    var stored: [max_entry_bytes]u8 = undefined;
+    @memset(&stored, 'x');
+    try std.testing.expect(try memory.edit("replace", &replacement, &stored));
+    try std.testing.expectEqual(@as(u8, 'y'), memory.entries.items[0][0]);
+    try std.testing.expectEqual(max_entry_bytes, memory.entries.items[0].len);
+
+    // The cut steps back off a character's second byte: 500 bytes of 3-byte
+    // characters stop at 166 whole ones.
+    var chinese: [600]u8 = undefined;
+    for (0..200) |i| @memcpy(chinese[i * 3 ..][0..3], "中");
+    try std.testing.expect(try memory.add(&chinese));
+    const entry = memory.entries.items[1];
+    try std.testing.expectEqual(@as(usize, 498), entry.len);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(entry));
+
+    // Normalising is stable, so the exact-match dedup sees again what a save
+    // and a load would read back.
+    var padded: [600]u8 = undefined;
+    @memcpy(padded[0..19], "a  note with  gaps ");
+    @memset(padded[19..], 'z');
+    const first = try normalize(allocator, &padded);
+    defer allocator.free(first);
+    const second = try normalize(allocator, first);
+    defer allocator.free(second);
+    try std.testing.expectEqualStrings(first, second);
+    try std.testing.expect(!std.mem.endsWith(u8, first, " "));
 }
 
 test "memory is saved, loaded back, and can be removed" {

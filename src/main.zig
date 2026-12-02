@@ -431,6 +431,11 @@ pub fn main(init: std.process.Init) !void {
         // it was written where the run stopped: that is not a failed query.
         agent.processQuery(query) catch |err| {
             if (err != error.Canceled or !agent.interrupted.load(.acquire)) return err;
+            // A stop between two calls of one batch leaves calls nobody
+            // answered in the history. Settling them here keeps the next
+            // request from replaying them and the snapshot from being written
+            // in a shape `--resume` refuses to read.
+            try agent.finishInterruption();
         };
     } else {
         // Interactive REPL mode
@@ -571,17 +576,18 @@ fn runRepl(
         try ln.history.add(line);
         if (history_path) |path| history.save(io, ln, path);
 
-        // Only the bare `/plan` reads while a task runs: `/plan clear` changes
-        // state the worker is still using, so it waits like the other commands
-        // that do.
-        const plan_read_only = std.mem.eql(u8, line, "/plan");
-        if (runtime.busy() and line[0] == '/' and !plan_read_only and
+        // Every command that touches the plan or session state waits for the
+        // task: the worker thread changes them as it runs, and this thread
+        // reading them mid-change is a data race rather than a peek. The
+        // reads that only look at the terminal's own state run as they always
+        // did.
+        if (runtime.busy() and line[0] == '/' and
             !std.mem.eql(u8, line, "/status") and !std.mem.eql(u8, line, "/help") and
             !std.mem.eql(u8, line, "/model") and !std.mem.eql(u8, line, "/mcp") and !std.mem.eql(u8, line, "/session") and
             !std.mem.eql(u8, line, "/debug") and
             !std.mem.eql(u8, line, "/quit") and !std.mem.eql(u8, line, "/exit"))
         {
-            try writeBlock(allocator, &screen, stdout, io, "This command changes session state; retry after the current task finishes.\n");
+            try writeBlock(allocator, &screen, stdout, io, "This command touches session state; retry after the current task finishes.\n");
             continue;
         }
 
@@ -683,6 +689,15 @@ fn runRepl(
             agent.interrupted.store(false, .release);
             agent.processQuery(line) catch |err| {
                 if (err == error.Canceled and agent.interrupted.load(.acquire)) {
+                    // A stop between two calls of one batch leaves calls
+                    // nobody answered in the history. Settling them before the
+                    // next line keeps them from being replayed or saved in a
+                    // shape `--resume` refuses to read.
+                    agent.finishInterruption() catch |settle_err| {
+                        const errmsg = try std.fmt.allocPrint(allocator, RED ++ "Error: {s}" ++ RESET ++ "\n", .{@errorName(settle_err)});
+                        defer allocator.free(errmsg);
+                        try writeBlock(allocator, &screen, stderr, io, errmsg);
+                    };
                     try writeOut(&screen, stdout, io, "\n");
                     continue;
                 }

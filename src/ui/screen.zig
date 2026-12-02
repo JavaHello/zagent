@@ -368,17 +368,23 @@ pub const Screen = struct {
         return self.row_starts.starts.items;
     }
 
-    /// Drop the oldest whole lines once the transcript outgrows its bound.
-    /// Everything that points into the transcript moves with it; a selection
-    /// or drag whose text was dropped collapses instead of pointing at bytes
-    /// that are gone. The screen is repainted from what is left.
+    /// Drop the oldest text once the transcript outgrows its bound, at a line
+    /// boundary when the tail leaves one. Everything that points into the
+    /// transcript moves with it; a selection or drag whose text was dropped
+    /// collapses instead of pointing at bytes that are gone. The screen is
+    /// repainted from what is left.
     fn trimTranscript(self: *Screen) void {
         if (self.transcript.items.len <= max_transcript_bytes) return;
         // Keep the newest part, and cut on a line boundary so a repaint never
-        // shows half a line as though it had been written that way.
+        // shows half a line as though it had been written that way. With no
+        // boundary in the tail (one very long line, a compressed JSON
+        // payload), or one only at the very end, no cut on a boundary keeps
+        // any text: the midpoint is the fallback, because dropping everything
+        // would leave the screen no conversation to repaint from.
         const from = self.transcript.items.len - max_transcript_bytes / 2;
-        const newline = std.mem.indexOfScalarPos(u8, self.transcript.items, from, '\n') orelse self.transcript.items.len;
-        const dropped = @min(newline + 1, self.transcript.items.len);
+        const newline = std.mem.indexOfScalarPos(u8, self.transcript.items, from, '\n');
+        const cut = if (newline) |at| at + 1 else from;
+        const dropped = if (cut < self.transcript.items.len) cut else from;
         if (dropped == 0) return;
         const rest = self.transcript.items.len - dropped;
         std.mem.copyForwards(u8, self.transcript.items[0..rest], self.transcript.items[dropped..]);
@@ -2071,6 +2077,70 @@ test "a transcript past its bound drops the oldest whole lines and moves its off
     s.trimTranscript();
     try std.testing.expectEqual(kept, s.transcript.items.len);
     try std.testing.expect(!s.dirty);
+}
+
+test "a tail with no line boundary keeps the newest half instead of emptying the transcript" {
+    const a = std.testing.allocator;
+    var s = Screen.init(a, std.testing.io, false);
+    defer s.deinit();
+
+    // The bound is outgrown with no newline in the newer half: one long line
+    // with no terminator of its own.
+    const line = "0123456789abcdef\n";
+    while (s.transcript.items.len + line.len <= max_transcript_bytes) try s.transcript.appendSlice(a, line);
+    const head = s.transcript.items.len;
+    try s.transcript.appendNTimes(a, 'x', max_transcript_bytes / 2 + 1);
+    const before = s.transcript.items.len;
+
+    s.rendered_len = before;
+    s.selection_start = line.len;
+    s.selection_end = before - line.len;
+    s.anchor = line.len;
+    s.anchor_end = 2 * line.len;
+
+    s.trimTranscript();
+
+    // What is left is the tail itself: with no boundary to cut on, the
+    // midpoint is the fallback and the conversation survives the trim.
+    const after = s.transcript.items.len;
+    const dropped = before - after;
+    try std.testing.expect(after > 0);
+    try std.testing.expectEqual(max_transcript_bytes / 2, after);
+    try std.testing.expectEqual(head + 1, dropped);
+    for (s.transcript.items) |byte| try std.testing.expect(byte == 'x');
+
+    // Offsets into the transcript move with it as they do on a line cut.
+    try std.testing.expectEqual(after, s.rendered_len);
+    try std.testing.expectEqual(@as(usize, 0), s.selection_start);
+    try std.testing.expectEqual(after - line.len, s.selection_end);
+    try std.testing.expectEqual(@as(usize, 0), s.anchor.?);
+    try std.testing.expectEqual(@as(usize, 0), s.anchor_end);
+    try std.testing.expect(s.dirty);
+}
+
+test "a tail whose only newline is its last byte keeps the newest half" {
+    const a = std.testing.allocator;
+    var s = Screen.init(a, std.testing.io, false);
+    defer s.deinit();
+
+    // The one boundary in the newer half sits at the very end: cutting there
+    // would drop the tail whole, the same as having none to cut on.
+    const line = "0123456789abcdef\n";
+    while (s.transcript.items.len + line.len <= max_transcript_bytes) try s.transcript.appendSlice(a, line);
+    const head = s.transcript.items.len;
+    try s.transcript.appendNTimes(a, 'x', max_transcript_bytes / 2 + 1);
+    try s.transcript.append(a, '\n');
+    const before = s.transcript.items.len;
+
+    s.trimTranscript();
+
+    const after = s.transcript.items.len;
+    const dropped = before - after;
+    try std.testing.expect(after > 0);
+    try std.testing.expectEqual(max_transcript_bytes / 2, after);
+    try std.testing.expectEqual(head + 2, dropped);
+    try std.testing.expectEqual(@as(u8, '\n'), s.transcript.items[after - 1]);
+    try std.testing.expectEqual(@as(?usize, null), std.mem.indexOfScalar(u8, s.transcript.items[0 .. after - 1], '\n'));
 }
 
 test "question geometry keeps log status thinking and editor disjoint" {

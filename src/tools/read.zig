@@ -46,7 +46,9 @@ pub const LineEnd = enum {
     line,
     /// The file ended before the buffer held anything.
     eof,
-    /// The line is longer than the cap it was read against, and was abandoned.
+    /// The line is longer than the cap it was read against and was abandoned
+    /// whole: the buffer holds its first `cap` bytes, and the rest of the line
+    /// was consumed so it cannot come back as a line of its own.
     too_long,
 };
 
@@ -72,7 +74,26 @@ pub fn readLine(reader: *std.Io.Reader, allocator: std.mem.Allocator, out: *std.
         if (taken.len > room) {
             try out.appendSlice(allocator, taken[0..room]);
             reader.toss(room);
-            return .too_long;
+            // The rest of the line is abandoned with its beginning. Handed
+            // on, the tail would look like a line of its own, and a caller
+            // that skips what it cannot hold would then skip a line it has
+            // already seen half of. It runs to the terminator in buffer-sized
+            // pieces, the way the line itself is read above.
+            while (true) {
+                if (reader.bufferedLen() == 0) {
+                    reader.fillMore() catch |err| switch (err) {
+                        error.EndOfStream => return .too_long,
+                        else => return err,
+                    };
+                    continue;
+                }
+                const rest = reader.buffered();
+                if (std.mem.indexOfScalar(u8, rest, '\n')) |at| {
+                    reader.toss(at + 1);
+                    return .too_long;
+                }
+                reader.toss(rest.len);
+            }
         }
         try out.appendSlice(allocator, taken);
         reader.toss(taken.len);
@@ -387,13 +408,46 @@ test "a line is read from the chunks the reader holds" {
     try std.testing.expectEqual(LineEnd.eof, try readLine(&reader, a, &line, 64));
     try std.testing.expectEqual(@as(usize, 0), line.items.len);
 
-    // A line past the cap fills it and is abandoned, as a line the caller
-    // cannot hold is not shown in part.
+    // A line past the cap fills it and is abandoned whole, as a line the
+    // caller cannot hold is not shown in part: the next read is the next
+    // line, not the tail of this one.
     var long: std.Io.Reader = .fixed("12345\n6\n");
     try std.testing.expectEqual(LineEnd.too_long, try readLine(&long, a, &line, 3));
     try std.testing.expectEqualStrings("123", line.items);
     try std.testing.expectEqual(LineEnd.line, try readLine(&long, a, &line, 3));
-    try std.testing.expectEqualStrings("45", line.items);
+    try std.testing.expectEqualStrings("6", line.items);
+}
+
+test "a line at the cap is read whole and one past it is abandoned with its tail" {
+    const a = std.testing.allocator;
+    var line: std.ArrayList(u8) = .empty;
+    defer line.deinit(a);
+
+    // A line that fills the cap exactly is a line, not an abandoned one.
+    var exact: std.Io.Reader = .fixed("abc\nd\n");
+    try std.testing.expectEqual(LineEnd.line, try readLine(&exact, a, &line, 3));
+    try std.testing.expectEqualStrings("abc", line.items);
+    try std.testing.expectEqual(LineEnd.line, try readLine(&exact, a, &line, 3));
+    try std.testing.expectEqualStrings("d", line.items);
+
+    // Two over-long lines in a row are two abandoned lines, and the read
+    // after them is the line that follows.
+    var twin: std.Io.Reader = .fixed("12345\n67890\n1\n");
+    try std.testing.expectEqual(LineEnd.too_long, try readLine(&twin, a, &line, 3));
+    try std.testing.expectEqualStrings("123", line.items);
+    try std.testing.expectEqual(LineEnd.too_long, try readLine(&twin, a, &line, 3));
+    try std.testing.expectEqualStrings("678", line.items);
+    try std.testing.expectEqual(LineEnd.line, try readLine(&twin, a, &line, 3));
+    try std.testing.expectEqualStrings("1", line.items);
+    try std.testing.expectEqual(LineEnd.eof, try readLine(&twin, a, &line, 3));
+
+    // An over-long line with no terminator at all is abandoned at the end of
+    // the file, and nothing of it is left for the next read.
+    var tail: std.Io.Reader = .fixed("12345");
+    try std.testing.expectEqual(LineEnd.too_long, try readLine(&tail, a, &line, 3));
+    try std.testing.expectEqualStrings("123", line.items);
+    try std.testing.expectEqual(LineEnd.eof, try readLine(&tail, a, &line, 3));
+    try std.testing.expectEqual(@as(usize, 0), line.items.len);
 }
 
 test "read takes a 1-based offset and a line limit" {

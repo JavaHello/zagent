@@ -1338,7 +1338,6 @@ pub const Registry = struct {
 
             for (remote_tools) |remote| {
                 const alias = try aliasFor(self.allocator, server.config.name, remote.name);
-                errdefer self.allocator.free(alias);
 
                 if (self.by_alias.contains(alias)) {
                     try addProblem(
@@ -1351,38 +1350,50 @@ pub const Registry = struct {
                     continue;
                 }
 
-                const function = try buildFunction(
-                    self.allocator,
-                    alias,
-                    server.config.name,
-                    remote.description,
-                    remote.schema_json,
-                );
-                errdefer self.allocator.free(function);
-                const label = try buildLabel(self.allocator, server.config.name, remote.name);
-                errdefer self.allocator.free(label);
-                const remote_name = try self.allocator.dupe(u8, remote.name);
-                errdefer self.allocator.free(remote_name);
+                // `listed` owns every string the moment it accepts the entry,
+                // so the cleanups live in this block and are gone before the
+                // alias is published below: the map must never hold a key the
+                // tool no longer has.
+                {
+                    errdefer self.allocator.free(alias);
+                    const function = try buildFunction(
+                        self.allocator,
+                        alias,
+                        server.config.name,
+                        remote.description,
+                        remote.schema_json,
+                    );
+                    errdefer self.allocator.free(function);
+                    const label = try buildLabel(self.allocator, server.config.name, remote.name);
+                    errdefer self.allocator.free(label);
+                    const remote_name = try self.allocator.dupe(u8, remote.name);
+                    errdefer self.allocator.free(remote_name);
 
-                try listed.append(self.allocator, .{
-                    .server = index,
-                    .alias = alias,
-                    .remote_name = remote_name,
-                    .function = function,
-                    .label = label,
-                });
+                    try listed.append(self.allocator, .{
+                        .server = index,
+                        .alias = alias,
+                        .remote_name = remote_name,
+                        .function = function,
+                        .label = label,
+                    });
+                }
+
+                // Filled while the tools are collected, not once at the end:
+                // the conflict check above reads this map, so a duplicate is
+                // visible only if the first tool is in it already. The index is
+                // the one the tool carries in `listed`, which is what
+                // `self.tools` is built from below.
+                try self.by_alias.put(self.allocator, alias, listed.items.len - 1);
             }
             server.tool_count = listed.items.len - before;
         }
 
         self.tools = try listed.toOwnedSlice(self.allocator);
         // Ownership has moved to the registry, including on later errors.
+        // `by_alias` was filled as the tools were named: it is how the
+        // conflicts above were found.
 
         try self.refreshFunctions();
-
-        for (self.tools, 0..) |tool, index| {
-            try self.by_alias.put(self.allocator, tool.alias, index);
-        }
     }
 
     fn freeTool(self: *Registry, tool: Tool) void {
@@ -2120,6 +2131,49 @@ test "MCP collectTools errors leave transferred tools owned by registry" {
         }
     }
     try std.testing.expect(reached_success);
+}
+
+test "MCP collectTools keeps the first of two tools whose aliases collide" {
+    const a = std.testing.allocator;
+    const servers = try a.alloc(Server, 1);
+    servers[0] = .{
+        .config = .{
+            .name = try a.dupe(u8, "fake"),
+            .transport = .{ .http = .{ .url = try a.dupe(u8, "http://unused"), .headers = &.{} } },
+        },
+        .summary = try a.dupe(u8, "scripted"),
+        .connection = scriptedConnection(a, &.{.{ .result =
+            \\{"tools":[{"name":"create.issue"},{"name":"create_issue"}]}
+        }}),
+    };
+    var registry: Registry = .{
+        .allocator = a,
+        .io = std.testing.io,
+        .servers = servers,
+        .tools = &.{},
+        .tool_json = &.{},
+    };
+    defer registry.deinit();
+    var problems: std.ArrayList([]u8) = .empty;
+    defer {
+        for (problems.items) |problem| a.free(problem);
+        problems.deinit(a);
+    }
+    // Startup lists what the server offers; collectTools is what names it.
+    if (servers[0].connection) |*connection| {
+        servers[0].listed = try connection.listTools(a);
+    }
+    try registry.collectTools(&problems);
+
+    // Both names normalize to one alias. The first is kept and reachable by
+    // that alias; the second is refused with a line that says so, rather than
+    // advertised and left callable by nothing.
+    try std.testing.expectEqual(@as(usize, 1), registry.tools.len);
+    try std.testing.expectEqualStrings("create.issue", registry.tools[0].remote_name);
+    try std.testing.expectEqual(@as(usize, 1), registry.servers[0].tool_count);
+    try std.testing.expectEqual(@as(usize, 1), problems.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, problems.items[0], "both become") != null);
+    try std.testing.expectEqual(@as(usize, 0), registry.by_alias.get("mcp__fake__create_issue").?);
 }
 
 test "a modern server is met without a handshake" {

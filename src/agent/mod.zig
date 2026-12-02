@@ -667,9 +667,45 @@ pub const Agent = struct {
     /// closing down.
     fn flushCheckpoint(self: *Agent) !void {
         if (!self.session_dirty) return;
-        if (self.session_path) |path| try @import("../state/session.zig").saveChild(self.io, self.allocator, path, self.history.items[1..], &self.plan, self.child_record);
+        if (self.session_path) |path| {
+            // Only checkpoint complete tool batches in a session nobody
+            // settles on read: `load` refuses a main-session snapshot whose
+            // calls are not all answered, so writing one would replace a
+            // readable snapshot with one no `--resume` accepts. The write is
+            // skipped and the record stays dirty, so the next flush at a
+            // boundary that completed the batch writes the conversation as it
+            // ended. A child's snapshot is allowed to hold them: its reader
+            // closes the batch with unknown outcomes instead of refusing it.
+            if (self.child_record == null and self.hasUnansweredCalls()) return;
+            try @import("../state/session.zig").saveChild(self.io, self.allocator, path, self.history.items[1..], &self.plan, self.child_record);
+        }
         self.session_dirty = false;
         self.session_dirty_since = null;
+    }
+
+    /// Whether the conversation stops mid-batch: the last message that issued
+    /// tool calls has a call no tool message answers yet. An interruption
+    /// between two calls of one batch is what leaves a history this way.
+    fn hasUnansweredCalls(self: *Agent) bool {
+        var index = self.history.items.len;
+        while (index > 0) {
+            index -= 1;
+            const calls = self.history.items[index].tool_calls orelse continue;
+            for (calls) |call| {
+                var answered = false;
+                for (self.history.items[index + 1 ..]) |message| {
+                    if (message.tool_call_id) |id| {
+                        if (std.mem.eql(u8, id, call.id)) {
+                            answered = true;
+                            break;
+                        }
+                    }
+                }
+                if (!answered) return true;
+            }
+            return false;
+        }
+        return false;
     }
 
     /// A snapshot that could not be written is not silent: the conversation
@@ -1670,6 +1706,11 @@ pub const Agent = struct {
                             .tool_call_id = null,
                         });
                     }
+                    // The fragments were folded into the message just written,
+                    // so the history holds them now. Clearing the buffer keeps
+                    // a reply the steering below sets off from folding this
+                    // answer into itself a second time.
+                    carried.clearRetainingCapacity();
                 }
                 // The final answer completes the turn: the conversation it
                 // settled is on disk before this turn is over.
@@ -2417,20 +2458,19 @@ fn childTurn(child: *Agent, supervisor: *subagent.Supervisor, prompt: []u8) void
         // this is the child's last boundary: both are written before the run
         // is reported over, because the record is what a resume reads.
         child.checkpoint();
-        child.flushCheckpoint() catch |checkpoint_err| {
-            supervisor.finish(checkpoint_err);
-            return;
-        };
+        // The snapshot that could not be written must not rewrite why the run
+        // ended: the caller is told what the run itself failed with, and the
+        // state on disk staying behind is a warning, not the outcome.
+        child.flushCheckpoint() catch |checkpoint_err| child.warnCheckpoint(checkpoint_err);
         supervisor.finish(err);
         return;
     };
     if (child.child_record) |*record| record.status = .completed;
     child.checkpoint();
-    child.flushCheckpoint() catch |err| {
-        if (child.child_record) |*record| record.status = .failed;
-        supervisor.finish(err);
-        return;
-    };
+    // The work is done and its report is in the capture: a snapshot that
+    // could not be written costs the caller the record of the run, never the
+    // answer it was waiting for.
+    child.flushCheckpoint() catch |err| child.warnCheckpoint(err);
     supervisor.finish(null);
 }
 

@@ -497,6 +497,17 @@ fn shouldRetry(attempt: usize, shown: bool, transient: bool) bool {
     return transient and !shown and attempt + 1 < max_attempts;
 }
 
+/// Whether the stream already carries its whole reply: a Responses stream is
+/// handed it in the terminal event, a Messages stream once its message stopped
+/// or named the reason it stopped. What arrives after that is a next event
+/// nobody needs to read to know this reply is complete.
+fn streamSettled(protocol: provider.Protocol, state: *const StreamState) bool {
+    return switch (protocol) {
+        .responses => state.completed != null,
+        .messages => state.messages.stopped or state.messages.stop_reason != null,
+    };
+}
+
 /// Connection failures that say the transport failed, not the request: a pooled
 /// connection the server had already closed, a reset, a timeout, a network that
 /// went away, a name that no nameserver answered for. A URL that does not parse,
@@ -1208,6 +1219,11 @@ pub const Client = struct {
             var delivery: Delivery = .{ .target = sink };
             const recorded = if (raw) |buffer| buffer.items.len else 0;
             if (self.exchangeOnce(wire, req_json, delivery.sink(), raw)) |response| {
+                // A stream that ended on a read failure after its terminal
+                // event left the connection it was reading from broken. The
+                // answer is whole, but the socket it came on must not be
+                // handed to the next request.
+                if (self.socket_failure) self.resetHttpClient();
                 return response;
             } else |err| {
                 // The answer stopped arriving for the whole limit and the
@@ -1282,8 +1298,12 @@ pub const Client = struct {
         self.retry_after_ms = null;
         self.last_status = null;
         self.socket_failure = false;
-        // The previous attempt's watch, if any, said what it had to say.
+        // The previous attempt's watch, if any, said what it had to say. A
+        // stop that raced an answer that completed is consumed here rather
+        // than carried into a later request, where an unrelated failure would
+        // be reported as the person's cancellation and spared its retry.
         self.stall_expired.store(false, .release);
+        self.stopped.store(false, .release);
         if (self.transport) |transport| {
             // Tests drive the buffered path; streaming is a network detail.
             const body = try transport.send(transport.context, self.allocator, req_json);
@@ -1414,12 +1434,26 @@ pub const Client = struct {
         var state: StreamState = .init(self.allocator);
         defer state.deinit();
 
+        // Set when the body failed after the reply's terminal event had
+        // arrived: the answer is whole, and the half line of whatever came
+        // after it is no part of it.
+        var ended_after_terminal = false;
         while (true) {
             const avail = reader.buffered();
             if (avail.len == 0) {
                 reader.fillMore() catch |err| switch (err) {
                     error.EndOfStream => break,
-                    error.ReadFailed => return response.bodyErr() orelse self.transportFailure(&req, err),
+                    error.ReadFailed => {
+                        // A terminal event in hand is a whole reply, and some
+                        // proxies and gateways never close the body cleanly
+                        // after the last event of one. The answer that already
+                        // arrived must not be lost to a truncated ending
+                        // nobody is going to send again.
+                        if (!streamSettled(self.protocol, &state)) return response.bodyErr() orelse self.transportFailure(&req, err);
+                        ended_after_terminal = true;
+                        self.socket_failure = true;
+                        break;
+                    },
                 };
                 // Every chunk that arrives restarts the limit: this is what
                 // tells a slow answer from one that has stopped coming.
@@ -1441,11 +1475,11 @@ pub const Client = struct {
             }
             reader.toss(avail.len);
         }
-        if (line.items.len > 0) {
+        if (line.items.len > 0 and !ended_after_terminal) {
             try self.handleSseLine(line.items, &data, sink, &state);
         }
 
-        if (data.items.len > 0) try self.dispatchSse(data.items, sink, &state);
+        if (data.items.len > 0 and !ended_after_terminal) try self.dispatchSse(data.items, sink, &state);
 
         // A Responses stream hands over its whole reply in the last event; a
         // Messages stream has to be assembled into the message it described.

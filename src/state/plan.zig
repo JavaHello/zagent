@@ -130,14 +130,17 @@ pub const Plan = struct {
         const target = &self.steps.items[index - 1];
         if (status) |value| target.status = value;
         if (note) |value| {
-            const cleaned = try normalize(self.allocator, value, max_note_bytes);
-            if (target.note) |old| self.allocator.free(old);
-            if (cleaned.len == 0) {
+            if (std.mem.trim(u8, value, " \t\r\n").len == 0) {
                 // An empty note is how a note is taken off a step: the reason
                 // no longer holds, and leaving the old text would say it does.
-                self.allocator.free(cleaned);
+                if (target.note) |old| self.allocator.free(old);
                 target.note = null;
             } else {
+                // Text that carries a reason is kept, cut to the note's length
+                // at worst: what the cut leaves is a shortened note, never a
+                // step whose old reason was silently taken off it.
+                const cleaned = try normalize(self.allocator, value, max_note_bytes);
+                if (target.note) |old| self.allocator.free(old);
                 target.note = cleaned;
             }
         }
@@ -239,17 +242,98 @@ fn allocStep(a: std.mem.Allocator, raw: NewStep) !Step {
 
 /// One line, trimmed, whitespace collapsed into single spaces, and cut to
 /// `limit` bytes on a character boundary. A title with a newline would become
-/// two lines in a rendering, so it is flattened here.
+/// two lines in a rendering, so it is flattened here. The cut keeps the
+/// beginning of the line instead of dropping the word it stopped in: a long
+/// URL or path is one word, and losing it whole would leave nothing where its
+/// opening would still say something. The result is one that normalising again
+/// leaves unchanged, so a snapshot read back and written again is stable.
 fn normalize(a: std.mem.Allocator, raw: []const u8, limit: usize) ![]u8 {
     var aw: std.Io.Writer.Allocating = .init(a);
     errdefer aw.deinit();
     var words = std.mem.tokenizeAny(u8, raw, " \t\r\n");
     while (words.next()) |word| {
-        if (aw.written().len > 0) try aw.writer.writeByte(' ');
-        if (aw.written().len + word.len > limit) break;
+        if (aw.written().len > 0) {
+            // A separator only where a byte of the word can follow it: a cut
+            // on the space itself would leave the line trailing with one, and
+            // a trailing space is what "trimmed" rules out.
+            if (aw.written().len + 1 >= limit) break;
+            try aw.writer.writeByte(' ');
+        }
+        const room = limit - aw.written().len;
+        if (word.len > room) {
+            try aw.writer.writeAll(word[0..charBoundary(word, room)]);
+            break;
+        }
         try aw.writer.writeAll(word);
     }
     return aw.toOwnedSlice();
+}
+
+/// The longest prefix of `text` at most `bytes` long that ends on a character
+/// boundary: a multi-byte character the cut lands inside is left out whole
+/// rather than half written.
+fn charBoundary(text: []const u8, bytes: usize) usize {
+    if (bytes >= text.len) return text.len;
+    var end = bytes;
+    if (end > 0 and (text[end] & 0xC0) == 0x80) {
+        // The cut stands inside a character; back up to where it started.
+        while (end > 0 and (text[end] & 0xC0) == 0x80) end -= 1;
+    }
+    return end;
+}
+
+test "a step longer than its limit is cut to it, not dropped" {
+    const a = std.testing.allocator;
+
+    // A long unspaced URL is one word: the cut keeps its opening instead of
+    // emptying the line it could not fit into.
+    var long_url: [420]u8 = undefined;
+    @memcpy(long_url[0..20], "https://example.com/");
+    @memset(long_url[20..], 'a');
+    var long_note: [400]u8 = undefined;
+    @memset(&long_note, 'n');
+
+    var plan = Plan.init(a);
+    defer plan.deinit();
+    try plan.setSteps(&.{.{ .title = &long_url, .note = &long_note }});
+    try std.testing.expectEqual(max_title_bytes, plan.steps.items[0].title.len);
+    try std.testing.expect(std.mem.startsWith(u8, plan.steps.items[0].title, "https://example.com/"));
+    try std.testing.expectEqual(max_note_bytes, plan.steps.items[0].note.?.len);
+
+    // A note the cut shortened updates the step: text that carries a reason is
+    // never read as the note being taken off it.
+    var replacement: [400]u8 = undefined;
+    @memset(&replacement, 'b');
+    try plan.update(1, null, &replacement);
+    try std.testing.expectEqual(max_note_bytes, plan.steps.items[0].note.?.len);
+    try std.testing.expectEqual(@as(u8, 'b'), plan.steps.items[0].note.?[0]);
+    try std.testing.expectEqual(@as(u8, 'b'), plan.steps.items[0].note.?[max_note_bytes - 1]);
+
+    // The cut steps back off a character's second byte, so what it leaves is
+    // valid text a rendering can draw.
+    var chinese: [300]u8 = undefined;
+    for (0..100) |i| @memcpy(chinese[i * 3 ..][0..3], "中");
+    const title = try normalize(a, &chinese, max_title_bytes);
+    defer a.free(title);
+    try std.testing.expectEqual(@as(usize, 198), title.len);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(title));
+
+    // And it leaves no separator behind: a cut is trimmed like everything else.
+    const cut = try normalize(a, "aaa bb", 4);
+    defer a.free(cut);
+    try std.testing.expectEqualStrings("aaa", cut);
+
+    // Normalising is stable, so a snapshot written, read back and written
+    // again carries the same strings.
+    var padded: [400]u8 = undefined;
+    @memcpy(padded[0..20], "a note   with  gaps ");
+    @memset(padded[19..], 'z');
+    const first = try normalize(a, &padded, max_note_bytes);
+    defer a.free(first);
+    const second = try normalize(a, first, max_note_bytes);
+    defer a.free(second);
+    try std.testing.expectEqualStrings(first, second);
+    try std.testing.expect(!std.mem.endsWith(u8, first, " "));
 }
 
 test "plan statuses are exactly four values, parsed case-insensitively" {
