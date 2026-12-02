@@ -968,8 +968,12 @@ pub const Agent = struct {
         defer self.allocator.free(task);
         self.query_started = std.Io.Timestamp.now(self.io, .awake);
         defer self.query_started = null;
+        // The turn's duration is kept in the status bar however the turn ends
+        // — an answer, a failure, or Esc. Registered after the clock is
+        // released above, so it runs first and still sees the start.
+        defer self.noteTurnDuration();
         self.client.resetTokenCounters();
-        if (self.screen) |screen| screen.clearThinkingSummary();
+        if (self.screen) |screen| screen.clearSummaries();
         // Raw user input is never a terminal title, and the task last
         // announced stays until the model announces a new one: the title
         // describes the work in progress, not the line that started it.
@@ -1476,6 +1480,9 @@ pub const Agent = struct {
         // so the answer and the spinner never fight over the same line.
         stream.spin = &spin;
         defer stream.spin = null;
+        // The answer's own progress line ends with the request that fed it:
+        // what follows — a tool call, an error line — is written by others.
+        defer stream.stopWriteSpin();
         return self.client.respondStreaming(messages, self.mcp_registry.functionJson(), stream.sink()) catch |err| {
             spin.stop();
             try self.reportHttpError();
@@ -1490,6 +1497,21 @@ pub const Agent = struct {
         const message = self.client.takeHttpError() orelse return;
         defer self.allocator.free(message);
         self.emitBestEffort(std.Io.File.stderr(), RED ++ "  ✗ {s}\n" ++ RESET, .{message});
+    }
+
+    /// The turn is over: keep its duration in the status bar, the way the
+    /// reasoning panel leaves its own behind. Best-effort like every status
+    /// line — a turn that failed is one the user also waited through. A
+    /// sub-agent has no status bar of its own; its duration is the caller's
+    /// business.
+    fn noteTurnDuration(self: *Agent) void {
+        const started = self.query_started orelse return;
+        const screen = self.screen orelse return;
+        if (self.capture != null or !screen.isActive()) return;
+        const elapsed_ms = started.untilNow(self.io, .awake).toMilliseconds();
+        var buf: [64]u8 = undefined;
+        const line = turnLine(elapsed_ms, &buf) orelse return;
+        screen.setTurnSummary(line);
     }
 
     /// Run the tool-call loop until the model answers. Nothing counts the
@@ -2410,12 +2432,22 @@ const Thinking = struct {
 /// Compact duration for the status bar, without terminal styling or newlines.
 fn thoughtLine(started: std.Io.Timestamp, agent: *Agent, buf: []u8) ?[]const u8 {
     const elapsed_ms = started.untilNow(agent.io, .awake).toMilliseconds();
+    return durationLine("Thought for", elapsed_ms, buf);
+}
+
+/// The same compact duration for the whole turn. The split of tenths below
+/// ten seconds is what `thoughtLine` shows, so the two lines read alike.
+fn turnLine(elapsed_ms: i64, buf: []u8) ?[]const u8 {
+    return durationLine("Turn took", elapsed_ms, buf);
+}
+
+fn durationLine(comptime verb: []const u8, elapsed_ms: i64, buf: []u8) ?[]const u8 {
     if (elapsed_ms >= 10 * std.time.ms_per_s) {
-        return std.fmt.bufPrint(buf, "✻ Thought for {d}s", .{
+        return std.fmt.bufPrint(buf, "✻ " ++ verb ++ " {d}s", .{
             @divTrunc(elapsed_ms, std.time.ms_per_s),
         }) catch null;
     }
-    return std.fmt.bufPrint(buf, "✻ Thought for {d}.{d}s", .{
+    return std.fmt.bufPrint(buf, "✻ " ++ verb ++ " {d}.{d}s", .{
         @divTrunc(elapsed_ms, std.time.ms_per_s),
         @divTrunc(@mod(elapsed_ms, std.time.ms_per_s), 100),
     }) catch null;
@@ -2526,6 +2558,15 @@ const AnswerStream = struct {
     /// The spinner animating the wait for this turn. Stopped on the first
     /// delta so it does not draw over the answer.
     spin: ?*spinner.Spinner = null,
+    /// The spinner animating the arrival of the answer itself, for the
+    /// full-screen session where the progress line is the status row and the
+    /// answer streams into the log — the two never share a line. Started at
+    /// the first delta, stopped when the request completes. A plain terminal
+    /// has no such split, so there the answer is its own progress and this
+    /// stays null.
+    write_spin: ?spinner.Spinner = null,
+    /// How much answer text has arrived, for the progress line.
+    chars_received: std.atomic.Value(u64) = .init(0),
 
     fn init(agent: *Agent) !*AnswerStream {
         const allocator = agent.allocator;
@@ -2561,6 +2602,7 @@ const AnswerStream = struct {
     }
 
     fn deinit(self: *AnswerStream) void {
+        self.stopWriteSpin();
         self.clearRetainedLines();
         self.retained_lines.deinit(self.allocator);
         self.pending.deinit(self.allocator);
@@ -2587,19 +2629,62 @@ const AnswerStream = struct {
 
     fn feed(self: *AnswerStream, delta: []const u8) !void {
         if (delta.len == 0) return;
+        // The progress line counts characters of the answer, the one metric
+        // that moves for as long as the text streams. A delta can begin
+        // mid-codepoint, so what is counted is the bytes that start one:
+        // exactly one per character, however the chunks split.
+        var started_chars: u64 = 0;
+        for (delta) |byte| {
+            if ((byte & 0xC0) != 0x80) started_chars += 1;
+        }
+        _ = self.chars_received.fetchAdd(started_chars, .monotonic);
+        // The wait's spinner owns the terminal's line until text is ready;
+        // stop it before anything is written. What replaces it is the answer's
+        // own progress line, and only where the two cannot collide.
+        if (self.spin) |spin| {
+            spin.stop();
+            self.spin = null;
+        }
         if (!self.started) {
             self.started = true;
-            // The spinner owns the terminal's line until the first text is
-            // ready; stop it before anything else is written.
-            if (self.spin) |spin| spin.stop();
             // The answer begins where the reasoning ends. The panel is given
             // its delay rather than folded away at once, so the row that led
             // here can still be read; its line is written when it closes.
             self.agent.thinking.deferClose(self.agent);
             try self.agent.answerHeader();
         }
+        self.startWriteSpin();
         try self.pending.appendSlice(self.allocator, delta);
         try self.drainLines();
+    }
+
+    /// The progress line for the answer as it arrives. Only the full-screen
+    /// session gets one: its spinner draws in the status row, apart from the
+    /// log the answer streams into. A plain terminal has no such split — there
+    /// the answer is its own progress — so no animation runs beside it.
+    ///
+    /// Started on every stretch of text, not just the first: a turn that ran a
+    /// tool in between answers restarts the line for the reply after it.
+    fn startWriteSpin(self: *AnswerStream) void {
+        if (self.write_spin != null) return;
+        var options = self.agent.progressOptions();
+        if (options.screen == null or !options.enabled) return;
+        options.in_tokens = null;
+        options.out_tokens = null;
+        options.chars = &self.chars_received;
+        self.write_spin = spinner.Spinner.start(
+            self.agent.io,
+            std.Io.File.stderr(),
+            "answering…",
+            options,
+        );
+    }
+
+    /// Give the status row back. Called when the request ends and whenever
+    /// the stream is closed; stopping twice is safe (the future is taken).
+    fn stopWriteSpin(self: *AnswerStream) void {
+        if (self.write_spin) |*spin| spin.stop();
+        self.write_spin = null;
     }
 
     /// Emit every complete line `pending` holds, keeping only the tail that

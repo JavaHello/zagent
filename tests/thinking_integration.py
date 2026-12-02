@@ -157,7 +157,12 @@ try:
                 if select.select([master], [], [], 0.1)[0]:
                     transcript.extend(os.read(master, 65536))
             after = ansi.sub(b'', bytes(transcript[mark:]))
-            assert '✻ Thought for'.encode() not in after, after
+            # The status row keeps the finished turn's summaries and redraws
+            # them between turns, so the first turn's thinking line is carried
+            # over; what must not appear is a thinking line of the second
+            # turn's own.
+            stale = re.search(r'✻ Thought for [\d.]+s', plain.decode()).group(0).encode()
+            assert '✻ Thought for'.encode() not in after.replace(stale, b''), after
 
             os.write(master, b'\x04')
             deadline = time.monotonic() + 10

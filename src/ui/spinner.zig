@@ -46,6 +46,11 @@ pub const Options = struct {
     /// the animation task.
     in_tokens: ?*std.atomic.Value(u64) = null,
     out_tokens: ?*std.atomic.Value(u64) = null,
+    /// A live count of the answer characters received so far, for the wait
+    /// that shows its progress as text arrives. Shown beside the elapsed
+    /// time, after the token counters when those are given too. Points into
+    /// the stream's own atomic, which outlives the animation task.
+    chars: ?*std.atomic.Value(u64) = null,
     /// Whether the caller's terminal can carry an animated line. The caller
     /// decides, because only it knows whether something else — a pager, a
     /// redirected stdout — is using the terminal too.
@@ -149,6 +154,7 @@ fn animate(
             budget,
             if (options.in_tokens) |p| p.load(.monotonic) else null,
             if (options.out_tokens) |p| p.load(.monotonic) else null,
+            if (options.chars) |p| p.load(.monotonic) else null,
         ) catch return;
         // Either of these can observe the cancelation; both end the loop.
         if (options.screen) |screen| {
@@ -170,8 +176,8 @@ fn animate(
 }
 
 /// The bytes of one frame: the line cleared, the frame, the label, how long
-/// the query has been running, and the live token totals when counters are
-/// provided.
+/// the query has been running, and the live counters when they are provided —
+/// the token totals, or how much answer text has arrived so far.
 ///
 /// The label is shortened to fit `budget`, so the line never wraps. A wrapped
 /// line would be half erased by the next frame, leaving the rest of it on
@@ -185,16 +191,18 @@ fn formatLine(
     budget: usize,
     in_tokens: ?u64,
     out_tokens: ?u64,
+    chars: ?u64,
 ) ![]const u8 {
     var tail_buf: [96]u8 = undefined;
-    const tail = if (in_tokens != null or out_tokens != null)
-        try std.fmt.bufPrint(&tail_buf, " {d}s · in {d} · out {d}", .{
-            seconds,
+    var tail_writer = std.Io.Writer.fixed(&tail_buf);
+    try tail_writer.print(" {d}s", .{seconds});
+    if (in_tokens != null or out_tokens != null)
+        try tail_writer.print(" · in {d} · out {d}", .{
             in_tokens orelse 0,
             out_tokens orelse 0,
-        })
-    else
-        try std.fmt.bufPrint(&tail_buf, " {d}s", .{seconds});
+        });
+    if (chars) |count| try tail_writer.print(" · {d} chars", .{count});
+    const tail = tail_writer.buffered();
 
     const taken = indent_width + term.width(tail);
     const room = if (budget > taken) budget - taken else 1;
@@ -210,11 +218,11 @@ test "a frame clears its line and names what is being waited for" {
     var buf: [256]u8 = undefined;
     try expectEqualStrings(
         "\r\x1b[2K\x1b[2m  ⠋ thinking… 0s\x1b[0m",
-        try formatLine(&buf, sgr.DIM, "⠋", "thinking…", 0, 80, null, null),
+        try formatLine(&buf, sgr.DIM, "⠋", "thinking…", 0, 80, null, null, null),
     );
     try expectEqualStrings(
         "\r\x1b[2K\x1b[2m  ⠙ checking completion… 1s\x1b[0m",
-        try formatLine(&buf, sgr.DIM, "⠙", "checking completion…", 1, 80, null, null),
+        try formatLine(&buf, sgr.DIM, "⠙", "checking completion…", 1, 80, null, null, null),
     );
 }
 
@@ -222,13 +230,21 @@ test "a frame takes the style its caller chose" {
     var buf: [256]u8 = undefined;
     try expectEqualStrings(
         "\r\x1b[2K\x1b[36m  ⠋ subagent · count the tests… 3s\x1b[0m",
-        try formatLine(&buf, sgr.CYAN, "⠋", "subagent · count the tests…", 3, 80, null, null),
+        try formatLine(&buf, sgr.CYAN, "⠋", "subagent · count the tests…", 3, 80, null, null, null),
+    );
+}
+
+test "a frame counts the answer text that has arrived" {
+    var buf: [256]u8 = undefined;
+    try expectEqualStrings(
+        "\r\x1b[2K\x1b[2m  ⠙ answering… 2s · 512 chars\x1b[0m",
+        try formatLine(&buf, sgr.DIM, "⠙", "answering…", 2, 80, null, null, 512),
     );
 }
 
 test "a frame is shortened to fit rather than allowed to wrap" {
     var buf: [256]u8 = undefined;
-    const line = try formatLine(&buf, sgr.DIM, "⠋", "checking completion…", 3600, 24, null, null);
+    const line = try formatLine(&buf, sgr.DIM, "⠋", "checking completion…", 3600, 24, null, null, null);
 
     // Everything after the erasure is what lands on the line. (`\r` counts as
     // a cell here: term.width measures bytes, so that nothing can hide width.)

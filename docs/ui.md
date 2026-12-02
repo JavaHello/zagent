@@ -336,6 +336,17 @@ named, and its self-checks are printed under the line it gives back for them.
 Live progress is off unless both stdout and stderr are a terminal, where the
 line can be taken and given back.
 
+The answer's own arrival is counted too, in the full-screen session: while the
+reply streams in, the status row keeps moving as `⠙ answering… 3s · 1240 chars`,
+so a slow stream reads as progress rather than a stall. A plain terminal has no
+status row of its own — there the answer itself is the progress — so the
+animation stops at the first word and the text streams undisturbed.
+
+When the turn ends, the status row keeps how long the whole thing took
+(`✻ Turn took 12.3s`) beside the thinking duration, until the next query
+replaces it. The transcript carries the full account — time, tokens, calls —
+in its `Worked for …` line; the status row carries the glance.
+
 ## Task announcement
 
 The main model calls `announce_task` with a `title` and a `description` of the

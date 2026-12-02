@@ -146,6 +146,12 @@ pub const Screen = struct {
     thinking_summary: [128]u8 = undefined,
     thinking_summary_len: usize = 0,
     thinking_summary_changed: bool = false,
+    /// The finished turn's duration, shown beside the thinking summary until
+    /// the next query starts. Never the log either: the transcript already
+    /// has the full accounting line.
+    turn_summary: [64]u8 = undefined,
+    turn_summary_len: usize = 0,
+    turn_summary_changed: bool = false,
     anchor: ?usize = null,
     anchor_end: usize = 0,
     selection_start: usize = 0,
@@ -305,12 +311,26 @@ pub const Screen = struct {
         self.pending_thinking_rows = thinking_panel_rows;
     }
 
-    /// Clear the previous turn's duration before a new query starts.
-    pub fn clearThinkingSummary(self: *Screen) void {
+    /// Clear the previous turn's durations before a new query starts.
+    pub fn clearSummaries(self: *Screen) void {
         self.queue_mutex.lockUncancelable(self.io);
         defer self.queue_mutex.unlock(self.io);
         self.thinking_summary_len = 0;
         self.thinking_summary_changed = true;
+        self.turn_summary_len = 0;
+        self.turn_summary_changed = true;
+    }
+
+    /// Keep the finished turn's duration in the status bar. Called from the
+    /// worker at the end of the turn; only the foreground draws it, the way
+    /// the progress line and the thinking summary are handled.
+    pub fn setTurnSummary(self: *Screen, summary: []const u8) void {
+        self.queue_mutex.lockUncancelable(self.io);
+        defer self.queue_mutex.unlock(self.io);
+        const len = @min(summary.len, self.turn_summary.len);
+        @memcpy(self.turn_summary[0..len], summary[0..len]);
+        self.turn_summary_len = len;
+        self.turn_summary_changed = true;
     }
 
     /// Close the panel now, keeping the completed duration in the status bar.
@@ -405,10 +425,14 @@ pub const Screen = struct {
         self.queue_mutex.lockUncancelable(self.io);
         defer self.queue_mutex.unlock(self.io);
         const old_bottom = self.logBottom();
-        var changed = self.progress_changed or self.thinking_summary_changed;
+        var changed = self.progress_changed or self.thinking_summary_changed or self.turn_summary_changed;
         if (self.thinking_summary_changed) {
             self.status_dirty = true;
             self.thinking_summary_changed = false;
+        }
+        if (self.turn_summary_changed) {
+            self.status_dirty = true;
+            self.turn_summary_changed = false;
         }
         if (self.notice_started) |started| {
             if (started.untilNow(self.io, .awake).toMilliseconds() >= 3000) {
@@ -703,6 +727,7 @@ pub const Screen = struct {
         self.thinking_dirty = false;
         self.thinking_close_started = null;
         self.thinking_summary_len = 0;
+        self.turn_summary_len = 0;
         self.notice_len = 0;
         self.notice_started = null;
         self.status_dirty = true;
@@ -737,6 +762,12 @@ pub const Screen = struct {
             try status.writeAll(RESET ++ ansi.DIM);
             try status.writeAll(if (self.progress_len > 0) " · " else "  ");
             try status.writeAll(self.thinking_summary[0..self.thinking_summary_len]);
+        }
+        if (self.turn_summary_len > 0) {
+            try status.writeAll(RESET ++ ansi.DIM);
+            const shown = self.progress_len > 0 or self.thinking_summary_len > 0;
+            try status.writeAll(if (shown) " · " else "  ");
+            try status.writeAll(self.turn_summary[0..self.turn_summary_len]);
         }
         const progress = status.buffered();
         const end = selection.offset(progress, self.cols, false);
@@ -2412,12 +2443,11 @@ test "completed thinking stays in status through delayed and immediate panel clo
     try std.testing.expect(std.mem.indexOf(u8, s.transcript.items, "Thought for") == null);
 
     // A new turn without thinking must not inherit the previous duration.
-    s.clearThinkingSummary();
+    s.clearSummaries();
     try std.testing.expect(try s.drain());
     status = std.Io.Writer.fixed(&buf);
     try s.writeStatus(&status);
     try std.testing.expect(std.mem.indexOf(u8, status.buffered(), "Thought for") == null);
-
     // A fast response may finish before the panel has ever been drained.
     s.publishThinking("fast thought");
     s.scheduleThinkingCloseAfter(summary, 60_000);
@@ -2425,4 +2455,39 @@ test "completed thinking stays in status through delayed and immediate panel clo
     try std.testing.expect(try s.drain());
     try std.testing.expectEqual(@as(usize, 0), s.thinkingRows());
     try std.testing.expectEqualStrings(summary, s.thinking_summary[0..s.thinking_summary_len]);
+}
+
+test "the turn's duration sits beside the thinking summary and leaves with the next turn" {
+    const a = std.testing.allocator;
+    var s = Screen.init(a, std.testing.io, false);
+    defer s.deinit();
+    s.turn_summary_len = 0;
+
+    s.setTurnSummary("✻ Turn took 12.3s");
+    try std.testing.expect(try s.drain());
+    var buf: [512]u8 = undefined;
+    var status = std.Io.Writer.fixed(&buf);
+    try s.writeStatus(&status);
+    try std.testing.expectEqualStrings(
+        RESET ++ RESET ++ ansi.DIM ++ "  ✻ Turn took 12.3s" ++ RESET,
+        status.buffered(),
+    );
+
+    // With a thinking duration on the left, the two read as one line.
+    @memcpy(s.thinking_summary[0.."✻ Thought for 4.2s".len], "✻ Thought for 4.2s");
+    s.thinking_summary_len = "✻ Thought for 4.2s".len;
+    status = std.Io.Writer.fixed(&buf);
+    try s.writeStatus(&status);
+    try std.testing.expectEqualStrings(
+        RESET ++ RESET ++ ansi.DIM ++ "  ✻ Thought for 4.2s" ++
+            RESET ++ ansi.DIM ++ " · ✻ Turn took 12.3s" ++ RESET,
+        status.buffered(),
+    );
+
+    // Neither survives into the next turn.
+    s.clearSummaries();
+    try std.testing.expect(try s.drain());
+    status = std.Io.Writer.fixed(&buf);
+    try s.writeStatus(&status);
+    try std.testing.expectEqualStrings(RESET ++ RESET, status.buffered());
 }
