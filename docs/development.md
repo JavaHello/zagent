@@ -66,6 +66,8 @@ src/
     provider.zig — Built-in provider presets and the protocol each speaks
     config.zig   — Configuration loading from the config file and environment
     codex_auth.zig — ChatGPT/Codex device login and token refresh
+    grok_auth.zig — Grok device login and token refresh
+    oauth.zig    — What those two sign-ins share: a JWT, the credential file, one refresh at a time
     status.zig   — Status and quota formatting
     parse_common.zig — Parsing both wire protocols have in common, and the shared wire types
     tools_cache.zig — The tool set a request offers, built once and reused
