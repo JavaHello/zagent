@@ -3,6 +3,8 @@
 
 const std = @import("std");
 const openai = @import("../model/openai.zig");
+const parse_common = @import("../model/parse_common.zig");
+const media = @import("../model/media.zig");
 const trace_mod = @import("../debug/trace.zig");
 const tools = @import("../tools/mod.zig");
 const sanitize = @import("../util/terminal/sanitize.zig");
@@ -961,10 +963,23 @@ pub const Agent = struct {
     }
 
     pub fn processQuery(self: *Agent, query: []const u8) !void {
+        // The image files the line names are read before the text goes
+        // anywhere: the skill instructions a `$name` adds may mention file
+        // names of their own, and those are prose.
+        var attachment = try media.extract(self.io, self.allocator, query);
+        defer attachment.deinit(self.allocator);
+        for (attachment.images) |image| {
+            self.emitBestEffort(std.Io.File.stderr(), DIM ++ "  ↳ attached {s} ({s}, {d} KiB)\n" ++ RESET, .{ image.name, image.media_type, image.bytes / 1024 });
+            // Past this the provider decides: many reject an image of this
+            // size, and a silent failure later is worse than a word here.
+            if (image.bytes > 5 * 1024 * 1024) {
+                self.emitBestEffort(std.Io.File.stderr(), DIM ++ "    over 5MB: the provider may refuse it\n" ++ RESET, .{});
+            }
+        }
         // A `$name` the user typed for an installed skill brings that skill's
         // instructions with the request itself, so an explicit choice does not
         // depend on the model deciding to load it.
-        const task = try self.withActivatedSkills(query);
+        const task = try self.withActivatedSkills(attachment.text);
         defer self.allocator.free(task);
         self.query_started = std.Io.Timestamp.now(self.io, .awake);
         defer self.query_started = null;
@@ -978,7 +993,7 @@ pub const Agent = struct {
         // announced stays until the model announces a new one: the title
         // describes the work in progress, not the line that started it.
         self.terminal_title.update("thinking…", self.current_task);
-        self.processQueryInner(task) catch |err| {
+        self.processQueryInner(task, attachment.images) catch |err| {
             self.terminal_title.update("error", self.current_task);
             return err;
         };
@@ -1445,8 +1460,8 @@ pub const Agent = struct {
         self.checkpoint();
     }
 
-    fn processQueryInner(self: *Agent, query: []const u8) !void {
-        try self.appendUserMessage(query);
+    fn processQueryInner(self: *Agent, query: []const u8, images: ?[]const parse_common.Image) !void {
+        try self.appendUserMessageWithImages(query, images);
         if (self.trace) |trace| trace.query(self.traceCtx(), query);
         // A request boundary: whatever the last turn left pending is on disk
         // before this question's work begins, so a crash takes none of it.
@@ -1897,17 +1912,43 @@ pub const Agent = struct {
 
     /// Append a user-role message, taking a copy of `message`.
     fn appendUserMessage(self: *Agent, message: []const u8) !void {
+        return self.appendUserMessageWithImages(message, null);
+    }
+
+    /// Append a user-role message with the images attached to it, taking a
+    /// copy of the text and of every image's bytes: the caller's attachment
+    /// is its own to free.
+    fn appendUserMessageWithImages(self: *Agent, message: []const u8, images: ?[]const parse_common.Image) !void {
         const owned = try self.allocator.dupe(u8, message);
         errdefer self.allocator.free(owned);
+        var attached: std.ArrayList(parse_common.Image) = .empty;
+        errdefer {
+            for (attached.items) |image| image.deinit(self.allocator);
+            attached.deinit(self.allocator);
+        }
+        if (images) |list| {
+            for (list) |image| {
+                const copy = try image.dupe(self.allocator);
+                errdefer copy.deinit(self.allocator);
+                try attached.append(self.allocator, copy);
+            }
+        }
+        try self.noteSkillTags(owned);
+        const owned_images = try attached.toOwnedSlice(self.allocator);
+        errdefer {
+            for (owned_images) |image| image.deinit(self.allocator);
+            self.allocator.free(owned_images);
+        }
         try self.history.append(self.allocator, .{
             .role = "user",
             .content = owned,
             .reasoning_content = null,
             .tool_calls = null,
             .tool_call_id = null,
+            .images = if (owned_images.len == 0) null else owned_images,
         });
+        if (owned_images.len == 0) self.allocator.free(owned_images);
         self.checkpoint();
-        try self.noteSkillTags(owned);
     }
 
     /// Keep an assistant reply fragment in the history, with its chain-of-

@@ -214,6 +214,11 @@ fn blocksFor(arena: std.mem.Allocator, message: openai.Message, thinking: bool, 
         }
     }
 
+    // The images the message carries come before the text: an image the text
+    // then speaks about is what the endpoint reads first.
+    if (message.images) |images| {
+        for (images) |image| try blocks.append(arena, try imageBlock(arena, image));
+    }
     if (message.content) |content| {
         if (content.len > 0) try blocks.append(arena, try textBlock(arena, content));
     }
@@ -260,6 +265,19 @@ fn textBlock(arena: std.mem.Allocator, text: []const u8) !std.json.Value {
     var object: std.json.ObjectMap = .{};
     try object.put(arena, "type", .{ .string = "text" });
     try object.put(arena, "text", .{ .string = text });
+    return .{ .object = object };
+}
+
+/// An image as the Messages API takes it: the bytes as base64, and the media
+/// type the magic bytes named.
+fn imageBlock(arena: std.mem.Allocator, image: parse_common.Image) !std.json.Value {
+    var source: std.json.ObjectMap = .{};
+    try source.put(arena, "type", .{ .string = "base64" });
+    try source.put(arena, "media_type", .{ .string = image.media_type });
+    try source.put(arena, "data", .{ .string = image.data });
+    var object: std.json.ObjectMap = .{};
+    try object.put(arena, "type", .{ .string = "image" });
+    try object.put(arena, "source", .{ .object = source });
     return .{ .object = object };
 }
 
@@ -1125,4 +1143,38 @@ test "the thinking budget leaves room for the answer and is never below the API 
     // Too small a reply to reason inside: the request asks for no thinking.
     try std.testing.expectEqual(@as(?u32, null), thinkingBudget(2047));
     try std.testing.expectEqual(@as(?u32, null), thinkingBudget(0));
+}
+
+test "a user message's images become image blocks before the text" {
+    const a = std.testing.allocator;
+    var images = [_]parse_common.Image{.{
+        .media_type = "image/png",
+        .data = "aGVsbG8=",
+        .name = "shot.png",
+        .bytes = 5,
+    }};
+    const messages = [_]openai.Message{
+        .{ .role = "user", .content = "look at [image: shot.png]", .reasoning_content = null, .tool_calls = null, .tool_call_id = null, .images = &images },
+    };
+    const body = try buildRequest(a, .{
+        .model = "claude-sonnet-4-5",
+        .max_tokens = 4096,
+        .messages = &messages,
+        .stream = true,
+    });
+    defer a.free(body);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+    defer parsed.deinit();
+    const out = parsed.value.object.get("messages").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), out.len);
+    const blocks = out[0].object.get("content").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), blocks.len);
+    try std.testing.expectEqualStrings("image", blocks[0].object.get("type").?.string);
+    const source = blocks[0].object.get("source").?.object;
+    try std.testing.expectEqualStrings("base64", source.get("type").?.string);
+    try std.testing.expectEqualStrings("image/png", source.get("media_type").?.string);
+    try std.testing.expectEqualStrings("aGVsbG8=", source.get("data").?.string);
+    try std.testing.expectEqualStrings("text", blocks[1].object.get("type").?.string);
+    try std.testing.expectEqualStrings("look at [image: shot.png]", blocks[1].object.get("text").?.string);
 }

@@ -117,6 +117,22 @@ until you press Enter to send. A multiline entry is stored and recalled like
 any other: the history file keeps it on one line, with the line breaks inside
 it escaped.
 
+## Image attachments
+
+A prompt may name image files to send with it. `@path` attaches the file at
+that path, and a bare name ending in `.png`, `.jpg`, `.jpeg`, `.gif` or
+`.webp` is attached when a file of that name is there — a name only prose
+mentions is left alone. Each file is recognised by its magic bytes rather
+than by its extension, and one that is not an image, is over 50MB or cannot
+be read leaves a note in the prompt saying so rather than going quietly. The
+text the model receives carries a `[image: name]` placeholder for each
+attachment; the bytes travel as base64 image content in the request itself.
+
+What happens then is up to the provider: Anthropic's Messages API and the
+OpenAI Responses API both take PNG, JPEG, GIF and WebP, and many endpoints
+refuse an image over 5MB — zagent says so when it attaches one. Audio and
+video files are not attached this way.
+
 ## Prompt history
 
 ↑ and ↓ walk back and forward through the prompts of this session and earlier

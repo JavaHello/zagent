@@ -277,7 +277,17 @@ pub fn writeCompressionFile(io: std.Io, allocator: std.mem.Allocator, path: []co
     errdefer cwd.deleteFile(io, temporary) catch {};
     var buf: [64 * 1024]u8 = undefined;
     var file_writer = file.writer(io, &buf);
-    try std.json.Stringify.value(.{ .system = system, .messages = messages }, .{ .whitespace = .indent_2 }, &file_writer.interface);
+    // The images are left out: the compressor reads this file page by page,
+    // and a base64 payload is one unpageable line of megabytes. What survives
+    // the compression is the summary text, placeholders included, so the
+    // bytes would not travel back either way.
+    const stripped = try allocator.alloc(Message, messages.len);
+    defer allocator.free(stripped);
+    for (messages, stripped) |message, *copy| {
+        copy.* = message;
+        copy.images = null;
+    }
+    try std.json.Stringify.value(.{ .system = system, .messages = stripped }, .{ .whitespace = .indent_2 }, &file_writer.interface);
     try file_writer.interface.flush();
     try file.sync(io);
     try cwd.rename(temporary, cwd, path, io);
@@ -645,6 +655,7 @@ fn readStoredMessage(source: *std.json.Reader, allocator: std.mem.Allocator, sca
     var call_id_seen = false;
     var items_seen = false;
     var result_seen = false;
+    var images_seen = false;
     try expectToken(source, .object_begin);
     while (true) {
         const key = try fieldName(source, scan) orelse break;
@@ -676,9 +687,93 @@ fn readStoredMessage(source: *std.json.Reader, allocator: std.mem.Allocator, sca
             if (result_seen) return error.DuplicateField;
             result_seen = true;
             message.tool_result = try readToolResult(source, allocator, scan);
+        } else if (std.mem.eql(u8, key, "images")) {
+            // Optional in the schema: a snapshot written before images
+            // existed carries none, and reads as none.
+            if (images_seen) return error.DuplicateField;
+            images_seen = true;
+            message.images = try readOptionalImages(source, allocator, scan);
         } else return error.UnknownField;
     }
     if (!role_seen or !content_seen or !reasoning_seen or !calls_seen or !call_id_seen or !items_seen or !result_seen) return error.MissingField;
+}
+
+/// The images a message carries: null, or an array of the media type, the
+/// base64 data, the name and the byte count of each.
+fn readOptionalImages(source: *std.json.Reader, allocator: std.mem.Allocator, scan: std.mem.Allocator) !?[]parse_common.Image {
+    switch (try source.peekNextTokenType()) {
+        .null => {
+            _ = try source.next();
+            return null;
+        },
+        .array_begin => {},
+        else => return error.UnexpectedToken,
+    }
+    _ = try source.next();
+    var images: std.ArrayList(parse_common.Image) = .empty;
+    errdefer {
+        for (images.items) |image| image.deinit(allocator);
+        images.deinit(allocator);
+    }
+    while (true) {
+        switch (try source.peekNextTokenType()) {
+            .array_end => {
+                _ = try source.next();
+                return try images.toOwnedSlice(allocator);
+            },
+            .object_begin => {},
+            else => return error.UnexpectedToken,
+        }
+        try images.append(allocator, try readImage(source, allocator, scan));
+    }
+}
+
+/// One stored image: `media_type`, `data`, `name` and `bytes`, each exactly
+/// once. All strings are owned by the history's allocator.
+fn readImage(source: *std.json.Reader, allocator: std.mem.Allocator, scan: std.mem.Allocator) !parse_common.Image {
+    var media_type: ?[]const u8 = null;
+    var data: ?[]const u8 = null;
+    var name: ?[]const u8 = null;
+    var bytes: ?usize = null;
+    errdefer {
+        if (media_type) |value| allocator.free(value);
+        if (data) |value| allocator.free(value);
+        if (name) |value| allocator.free(value);
+    }
+    try expectToken(source, .object_begin);
+    while (true) {
+        const key = try fieldName(source, scan) orelse break;
+        if (std.mem.eql(u8, key, "media_type")) {
+            if (media_type != null) return error.DuplicateField;
+            media_type = try readOptionalOwnedString(source, allocator) orelse return error.UnexpectedToken;
+        } else if (std.mem.eql(u8, key, "data")) {
+            if (data != null) return error.DuplicateField;
+            data = try readOptionalOwnedString(source, allocator) orelse return error.UnexpectedToken;
+        } else if (std.mem.eql(u8, key, "name")) {
+            if (name != null) return error.DuplicateField;
+            name = try readOptionalOwnedString(source, allocator) orelse return error.UnexpectedToken;
+        } else if (std.mem.eql(u8, key, "bytes")) {
+            if (bytes != null) return error.DuplicateField;
+            bytes = try readByteCount(source, scan);
+        } else return error.UnknownField;
+    }
+    return .{
+        .media_type = media_type orelse return error.MissingField,
+        .data = data orelse return error.MissingField,
+        .name = name orelse return error.MissingField,
+        .bytes = bytes orelse return error.MissingField,
+    };
+}
+
+/// The size an image held before encoding. A number that is not a whole
+/// nonnegative `usize` is not a size.
+fn readByteCount(source: *std.json.Reader, scan: std.mem.Allocator) !usize {
+    if (try source.peekNextTokenType() != .number) return error.UnexpectedToken;
+    const token = try source.nextAllocMax(scan, .alloc_if_needed, std.math.maxInt(usize));
+    return switch (token) {
+        .number, .allocated_number => |text| std.fmt.parseInt(usize, text, 10),
+        else => error.UnexpectedToken,
+    };
 }
 
 /// A string or null, owned by `allocator` when there is one. A string with
@@ -1363,6 +1458,50 @@ test "session roundtrip retains tool calls, reasoning and the plan" {
     try std.testing.expectEqualStrings("half way", loaded.plan.steps.items[1].note.?);
     try save(io, allocator, path, messages[0..1], &plan);
     try std.testing.expectError(error.InvalidSessionToolSequence, load(io, allocator, path));
+}
+
+test "a snapshot keeps attached images and a compression file drops them" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const directory = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(directory);
+    const path = try std.fs.path.join(allocator, &.{ directory, "session.json" });
+    defer allocator.free(path);
+    const compress_path = try std.fs.path.join(allocator, &.{ directory, "compress.json" });
+    defer allocator.free(compress_path);
+    var plan = plan_mod.Plan.init(allocator);
+    defer plan.deinit();
+    var images = [_]parse_common.Image{.{
+        .media_type = "image/png",
+        .data = "aGVsbG8=",
+        .name = "shot.png",
+        .bytes = 5,
+    }};
+    var messages = [_]Message{
+        .{ .role = "user", .content = "look at [image: shot.png]", .reasoning_content = null, .tool_calls = null, .tool_call_id = null, .images = &images },
+        .{ .role = "assistant", .content = "a screenshot", .reasoning_content = null, .tool_calls = null, .tool_call_id = null },
+    };
+    try save(io, allocator, path, &messages, &plan);
+    var loaded = try load(io, allocator, path);
+    defer loaded.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), loaded.messages.items.len);
+    const restored = loaded.messages.items[0].images.?;
+    try std.testing.expectEqual(@as(usize, 1), restored.len);
+    try std.testing.expectEqualStrings("image/png", restored[0].media_type);
+    try std.testing.expectEqualStrings("aGVsbG8=", restored[0].data);
+    try std.testing.expectEqualStrings("shot.png", restored[0].name);
+    try std.testing.expectEqual(@as(usize, 5), restored[0].bytes);
+    try std.testing.expect(loaded.messages.items[1].images == null);
+
+    // The compression file drops the bytes: the compressor reads it page by
+    // page, and a base64 payload is one unpageable line of megabytes.
+    try writeCompressionFile(io, allocator, compress_path, "system", &messages);
+    var compressed = try readCompressionFile(io, allocator, compress_path);
+    defer compressed.deinit(allocator);
+    try std.testing.expectEqualStrings("look at [image: shot.png]", compressed.messages.items[0].content.?);
+    try std.testing.expect(compressed.messages.items[0].images == null);
 }
 
 test "snapshots reject removed fields and require the current schema" {

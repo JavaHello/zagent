@@ -1074,6 +1074,7 @@ test {
     _ = @import("tools/mod.zig");
     _ = @import("diff/mod.zig");
     _ = @import("model/openai.zig");
+    _ = @import("model/media.zig");
     _ = @import("model/config.zig");
     _ = @import("model/provider.zig");
     _ = @import("ui/menu.zig");

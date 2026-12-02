@@ -121,6 +121,40 @@ pub fn toolError(allocator: std.mem.Allocator, comptime fmt: []const u8, args: a
     return .{ .output = try std.fmt.allocPrint(allocator, fmt, args), .is_error = true };
 }
 
+/// One image a message carries, in the shape both protocols send: the file's
+/// bytes as base64, and the media type its magic bytes named. All three
+/// strings are owned by the allocator that frees the message.
+pub const Image = struct {
+    /// The media type the magic bytes named: `image/png` and kin. The
+    /// extension that pointed at the file is not trusted with this.
+    media_type: []const u8,
+    /// The file's bytes as base64: the standard alphabet, padded, on one
+    /// line. Each protocol wraps this its own way.
+    data: []const u8,
+    /// The file's name without its directory: what the placeholder in the
+    /// text and the terminal name it by.
+    name: []const u8,
+    /// How many bytes the file held before the encoding above.
+    bytes: usize,
+
+    pub fn deinit(self: Image, allocator: std.mem.Allocator) void {
+        allocator.free(self.media_type);
+        allocator.free(self.data);
+        allocator.free(self.name);
+    }
+
+    /// A copy whose strings belong to `allocator`.
+    pub fn dupe(self: Image, allocator: std.mem.Allocator) !Image {
+        const media_type = try allocator.dupe(u8, self.media_type);
+        errdefer allocator.free(media_type);
+        const data = try allocator.dupe(u8, self.data);
+        errdefer allocator.free(data);
+        const name = try allocator.dupe(u8, self.name);
+        errdefer allocator.free(name);
+        return .{ .media_type = media_type, .data = data, .name = name, .bytes = self.bytes };
+    }
+};
+
 /// One message of the conversation, in the common shape both protocols reduce
 /// to. `response_items` is the reply's own items, exactly as the server sent
 /// them; `content`, `reasoning_content` and `tool_calls` are the summary the
@@ -139,10 +173,20 @@ pub const Message = struct {
     response_items: ?[]const u8 = null,
     /// Sole owner of tool output and execution metadata; content stays null.
     tool_result: ?ToolResult = null,
+    /// The images attached to this message: the `[image: name]` placeholders
+    /// in `content` name them for the terminal, and this carries the bytes
+    /// the protocols send. Only a user message that named image files has
+    /// any; the field is absent from snapshots written before it existed and
+    /// reads as null.
+    images: ?[]Image = null,
 
     pub fn deinit(self: Message, allocator: std.mem.Allocator) void {
         if (self.content) |c| allocator.free(c);
         if (self.tool_result) |result| result.deinit(allocator);
+        if (self.images) |images| {
+            for (images) |image| image.deinit(allocator);
+            allocator.free(images);
+        }
         if (self.reasoning_content) |c| allocator.free(c);
         if (self.tool_calls) |calls| {
             for (calls) |call| call.deinit(allocator);

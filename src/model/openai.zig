@@ -1791,7 +1791,7 @@ pub const Client = struct {
 const InputItem = union(enum) {
     replay: std.json.Value,
     output: struct { type: []const u8 = "function_call_output", call_id: []const u8, output: []const u8 },
-    message: struct { role: []const u8, content: []const u8 },
+    message: struct { role: []const u8, content: std.json.Value },
     call: struct { type: []const u8 = "function_call", call_id: []const u8, name: []const u8, arguments: []const u8 },
 
     pub fn jsonStringify(self: InputItem, json: *std.json.Stringify) std.json.Stringify.Error!void {
@@ -1879,12 +1879,40 @@ fn appendTurn(
             return;
         }
     }
-    if (message.content) |content| {
-        try input.append(arena, .{ .message = .{ .role = message.role, .content = content } });
+    if (message.content != null or (message.images != null and message.images.?.len > 0)) {
+        try input.append(arena, .{ .message = .{ .role = message.role, .content = try messageContent(arena, message) } });
     }
     if (message.tool_calls) |calls| for (calls) |call| {
         try input.append(arena, .{ .call = .{ .call_id = call.id, .name = call.name, .arguments = call.arguments } });
     };
+}
+
+/// The message content as the Responses API takes it: a plain string while
+/// the message is text alone, and the array of parts once an image rides
+/// along — the images first, then the text.
+fn messageContent(arena: std.mem.Allocator, message: Message) !std.json.Value {
+    const text = message.content orelse "";
+    const images = message.images orelse return .{ .string = text };
+    if (images.len == 0) return .{ .string = text };
+    var parts: std.json.Array = .init(arena);
+    for (images) |image| try parts.append(try imagePart(arena, image));
+    if (text.len > 0) {
+        var object: std.json.ObjectMap = .{};
+        try object.put(arena, "type", .{ .string = "input_text" });
+        try object.put(arena, "text", .{ .string = text });
+        try parts.append(.{ .object = object });
+    }
+    return .{ .array = parts };
+}
+
+/// One image as a Responses part: a data URL of the media type the magic
+/// bytes named and the base64 the message carries.
+fn imagePart(arena: std.mem.Allocator, image: parse_common.Image) !std.json.Value {
+    const url = try std.fmt.allocPrint(arena, "data:{s};base64,{s}", .{ image.media_type, image.data });
+    var object: std.json.ObjectMap = .{};
+    try object.put(arena, "type", .{ .string = "input_image" });
+    try object.put(arena, "image_url", .{ .string = url });
+    return .{ .object = object };
 }
 
 /// Whether a role carries the request's standing instructions rather than the
@@ -3382,4 +3410,43 @@ test "a request with no stop flag is judged on its silence alone" {
     defer stall.stop();
 
     try std.testing.expect(!stall.stoppedByUser());
+}
+
+test "a user message's images become input_image parts before the text" {
+    const a = std.testing.allocator;
+    var images = [_]parse_common.Image{.{
+        .media_type = "image/png",
+        .data = "aGVsbG8=",
+        .name = "shot.png",
+        .bytes = 5,
+    }};
+    const messages = [_]Message{
+        .{ .role = "user", .content = "look at [image: shot.png]", .reasoning_content = null, .tool_calls = null, .tool_call_id = null, .images = &images },
+    };
+    const encoded = try buildRequestWithToolSelection(a, "provider/model", &messages, 32, null, false, .{});
+    defer a.free(encoded);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, encoded, .{});
+    defer parsed.deinit();
+    const input = parsed.value.object.get("input").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), input.len);
+    const parts = input[0].object.get("content").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), parts.len);
+    try std.testing.expectEqualStrings("input_image", parts[0].object.get("type").?.string);
+    try std.testing.expectEqualStrings("data:image/png;base64,aGVsbG8=", parts[0].object.get("image_url").?.string);
+    try std.testing.expectEqualStrings("input_text", parts[1].object.get("type").?.string);
+    try std.testing.expectEqualStrings("look at [image: shot.png]", parts[1].object.get("text").?.string);
+}
+
+test "a text-only message still travels as a plain string" {
+    const a = std.testing.allocator;
+    const messages = [_]Message{
+        .{ .role = "user", .content = "hello", .reasoning_content = null, .tool_calls = null, .tool_call_id = null },
+    };
+    const encoded = try buildRequestWithToolSelection(a, "provider/model", &messages, 32, null, false, .{});
+    defer a.free(encoded);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, encoded, .{});
+    defer parsed.deinit();
+    const input = parsed.value.object.get("input").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), input.len);
+    try std.testing.expectEqualStrings("hello", input[0].object.get("content").?.string);
 }
