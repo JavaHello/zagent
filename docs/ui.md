@@ -122,16 +122,22 @@ it escaped.
 A prompt may name image files to send with it. `@path` attaches the file at
 that path, and a bare name ending in `.png`, `.jpg`, `.jpeg`, `.gif` or
 `.webp` is attached when a file of that name is there — a name only prose
-mentions is left alone. Each file is recognised by its magic bytes rather
-than by its extension, and one that is not an image, is over 50MB or cannot
-be read leaves a note in the prompt saying so rather than going quietly. The
-text the model receives carries a `[image: name]` placeholder for each
-attachment; the bytes travel as base64 image content in the request itself.
+mentions is left alone. A path with spaces in it is quoted the way a shell
+quotes one, `@"my shot.png"` or `'my shot.png'`, with or without the `@`.
+Each file is recognised by its magic bytes rather than by its extension, and
+one that is not an image, is over 50MB or cannot be read leaves a note in the
+prompt saying so rather than going quietly — the terminal says so too, under
+the line that asked. The text the model receives carries a `[image: name]`
+placeholder for each attachment; the bytes travel as base64 image content in
+the request itself.
 
 What happens then is up to the provider: Anthropic's Messages API and the
 OpenAI Responses API both take PNG, JPEG, GIF and WebP, and many endpoints
-refuse an image over 5MB — zagent says so when it attaches one. Audio and
-video files are not attached this way.
+refuse an image over 5MB — zagent says so when it attaches one. Whether the
+model can see it is a separate question the provider answers quietly: on
+DeepSeek, `deepseek-flash` reads an attached picture while `deepseek-v4-pro`
+puts `[Unsupported Image]` in its place and the request still succeeds. Audio
+and video files are not attached this way.
 
 ## Prompt history
 

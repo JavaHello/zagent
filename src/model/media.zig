@@ -19,17 +19,34 @@ pub const max_image_bytes: usize = 50 * 1024 * 1024;
 /// and says so.
 pub const max_images_per_message: usize = 16;
 
+/// A file the line named to attach that is not attached, and why. The reason
+/// is the one the text carries as well, so the terminal shows the user what
+/// the model was told.
+pub const Refusal = struct {
+    /// The file name the line named.
+    name: []u8,
+    /// Why it is not attached.
+    reason: []u8,
+};
+
 /// What `extract` finds in one line of input.
 pub const Attachment = struct {
     /// The input with every attached token replaced by its placeholder.
     text: []u8,
     /// The images the named files held, in the order they were named.
     images: []parse_common.Image,
+    /// The explicit `@` names that attached nothing, for the terminal.
+    refusals: []Refusal,
 
     pub fn deinit(self: Attachment, allocator: std.mem.Allocator) void {
         allocator.free(self.text);
         for (self.images) |image| image.deinit(allocator);
         allocator.free(self.images);
+        for (self.refusals) |refusal| {
+            allocator.free(refusal.name);
+            allocator.free(refusal.reason);
+        }
+        allocator.free(self.refusals);
     }
 };
 
@@ -51,24 +68,71 @@ fn extractLimited(io: std.Io, allocator: std.mem.Allocator, input: []const u8, l
         for (images.items) |image| image.deinit(allocator);
         images.deinit(allocator);
     }
+    var refusals: std.ArrayList(Refusal) = .empty;
+    errdefer {
+        for (refusals.items) |refusal| {
+            allocator.free(refusal.name);
+            allocator.free(refusal.reason);
+        }
+        refusals.deinit(allocator);
+    }
 
     var i: usize = 0;
     while (i < input.len) {
         const start = i;
-        while (i < input.len and !std.ascii.isWhitespace(input[i])) : (i += 1) {}
-        if (i > start) try writeToken(io, allocator, &text, &images, input[start..i], limit);
+        i = tokenEnd(input, i);
+        if (i > start) try writeToken(io, allocator, &text, &images, &refusals, input[start..i], limit);
         const blanks = i;
         while (i < input.len and std.ascii.isWhitespace(input[i])) : (i += 1) {}
         try text.writer.writeAll(input[blanks..i]);
     }
 
+    const owned_refusals = try refusals.toOwnedSlice(allocator);
+    errdefer {
+        for (owned_refusals) |refusal| {
+            allocator.free(refusal.name);
+            allocator.free(refusal.reason);
+        }
+        allocator.free(owned_refusals);
+    }
     const owned_images = try images.toOwnedSlice(allocator);
     errdefer {
         for (owned_images) |image| image.deinit(allocator);
         allocator.free(owned_images);
     }
     const owned_text = try text.toOwnedSlice();
-    return .{ .text = owned_text, .images = owned_images };
+    return .{ .text = owned_text, .images = owned_images, .refusals = owned_refusals };
+}
+
+/// Where the token that starts at `start` ends: at the whitespace that follows
+/// it, or past the quote that closes it — a path with spaces in it is named the
+/// way a shell names one, `@"my shot.png"`, and its spaces are part of the
+/// name rather than the end of it.
+fn tokenEnd(input: []const u8, start: usize) usize {
+    var quote_at = start;
+    if (input[quote_at] == '@') quote_at += 1;
+    if (quote_at < input.len and (input[quote_at] == '"' or input[quote_at] == '\'')) {
+        const quote = input[quote_at];
+        if (std.mem.indexOfScalarPos(u8, input, quote_at + 1, quote)) |close| {
+            // A quote ends a token only where a token would end: one inside a
+            // word is prose, and the word goes on to its whitespace.
+            if (close + 1 == input.len or std.ascii.isWhitespace(input[close + 1])) return close + 1;
+        }
+    }
+    var i = start;
+    while (i < input.len and !std.ascii.isWhitespace(input[i])) : (i += 1) {}
+    return i;
+}
+
+/// The path a name stands for, with the quotes a shell would strip taken off.
+/// An opening quote with no closing one is stripped too: the name the user
+/// meant is the one after it, and a path that starts with a quote is not a
+/// name anyone types to attach a picture.
+fn unquoted(named: []const u8) []const u8 {
+    if (named.len < 2) return named;
+    if (named[0] != '"' and named[0] != '\'') return named;
+    if (named[named.len - 1] == named[0]) return named[1 .. named.len - 1];
+    return named[1..];
 }
 
 /// One token, written out as the placeholder of the image it names or as
@@ -80,18 +144,19 @@ fn writeToken(
     allocator: std.mem.Allocator,
     text: *std.Io.Writer.Allocating,
     images: *std.ArrayList(parse_common.Image),
+    refusals: *std.ArrayList(Refusal),
     token: []const u8,
     limit: usize,
 ) !void {
     const explicit = token.len > 1 and token[0] == '@';
-    const path = if (explicit) token[1..] else token;
+    const path = unquoted(if (explicit) token[1..] else token);
     if (!explicit and !endsWithImageExtension(path)) {
         try text.writer.writeAll(token);
         return;
     }
     if (images.items.len >= max_images_per_message) {
         if (explicit) {
-            try text.writer.print("[image {s} not attached: the message already carries {d} images]", .{ std.fs.path.basename(path), max_images_per_message });
+            try refuse(allocator, text, refusals, std.fs.path.basename(path), "the message already carries {d} images", .{max_images_per_message});
         } else {
             try text.writer.writeAll(token);
         }
@@ -104,14 +169,48 @@ fn writeToken(
         }
         const name = std.fs.path.basename(path);
         switch (err) {
-            error.TooBig => try text.writer.print("[image {s} not attached: larger than the {d} byte limit]", .{ name, limit }),
-            error.NotAnImage => try text.writer.print("[image {s} not attached: not a recognised image format]", .{name}),
-            else => try text.writer.print("[image {s} not attached: {s}]", .{ name, @errorName(err) }),
+            error.TooBig => try refuse(allocator, text, refusals, name, "larger than the {d} byte limit", .{limit}),
+            error.NotAnImage => try refuse(allocator, text, refusals, name, "not a recognised image format", .{}),
+            else => try refuse(allocator, text, refusals, name, "{s}", .{reasonText(err)}),
         }
         return;
     };
     const attached = images.items[images.items.len - 1];
     try text.writer.print("[image: {s}]", .{attached.name});
+}
+
+/// The words a failure is named by, for the ones a user meets: an error name
+/// is what the program calls it, not what the file did.
+fn reasonText(err: anyerror) []const u8 {
+    return switch (err) {
+        error.FileNotFound => "no such file",
+        error.NotDir => "a directory on the way is not one",
+        error.AccessDenied => "permission denied",
+        error.NameTooLong => "the path is too long",
+        else => @errorName(err),
+    };
+}
+
+/// Leave the note a refusal writes into the text, and keep the same words for
+/// the terminal: a name the user typed to attach is not one to answer with
+/// silence.
+fn refuse(
+    allocator: std.mem.Allocator,
+    text: *std.Io.Writer.Allocating,
+    refusals: *std.ArrayList(Refusal),
+    name: []const u8,
+    comptime fmt: []const u8,
+    args: anytype,
+) !void {
+    var reason: std.Io.Writer.Allocating = .init(allocator);
+    defer reason.deinit();
+    try reason.writer.print(fmt, args);
+    const owned_name = try allocator.dupe(u8, name);
+    errdefer allocator.free(owned_name);
+    const owned_reason = try allocator.dupe(u8, reason.written());
+    errdefer allocator.free(owned_reason);
+    try refusals.append(allocator, .{ .name = owned_name, .reason = owned_reason });
+    try text.writer.print("[image {s} not attached: {s}]", .{ name, reason.written() });
 }
 
 /// Read one image file into `images`, recognised by its magic bytes. The
@@ -221,7 +320,7 @@ test "extract reads an explicit @ name and refuses what it finds" {
     var attachment = try extract(io, allocator, input);
     defer attachment.deinit(allocator);
 
-    try testing.expectEqualStrings("[image: real.png] [image fake.png not attached: not a recognised image format] [image missing.png not attached: FileNotFound]", attachment.text);
+    try testing.expectEqualStrings("[image: real.png] [image fake.png not attached: not a recognised image format] [image missing.png not attached: no such file]", attachment.text);
     try testing.expectEqual(@as(usize, 1), attachment.images.len);
 }
 
@@ -254,4 +353,52 @@ test "extract refuses a file over the limit it is given" {
 
     try testing.expectEqualStrings("[image big.png not attached: larger than the 8 byte limit]", attachment.text);
     try testing.expectEqual(@as(usize, 0), attachment.images.len);
+}
+
+test "extract reads a name quoted for the space it holds" {
+    const io = std.testing.io;
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "shot one.png", .data = "\x89PNG\r\n\x1a\npayload" });
+    const directory = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(directory);
+    const path = try std.fs.path.join(allocator, &.{ directory, "shot one.png" });
+    defer allocator.free(path);
+
+    const input = try std.fmt.allocPrint(allocator, "look at \"{s}\" and @'{s}' please", .{ path, path });
+    defer allocator.free(input);
+    var attachment = try extract(io, allocator, input);
+    defer attachment.deinit(allocator);
+
+    try testing.expectEqualStrings("look at [image: shot one.png] and [image: shot one.png] please", attachment.text);
+    try testing.expectEqual(@as(usize, 2), attachment.images.len);
+    try testing.expectEqualStrings("shot one.png", attachment.images[0].name);
+    try testing.expectEqual(@as(usize, 0), attachment.refusals.len);
+}
+
+test "extract leaves quoted prose alone" {
+    const io = std.testing.io;
+    const allocator = testing.allocator;
+    const input = "the words \"hello world\" and 'notes.txt' name no picture";
+    var attachment = try extract(io, allocator, input);
+    defer attachment.deinit(allocator);
+
+    try testing.expectEqualStrings(input, attachment.text);
+    try testing.expectEqual(@as(usize, 0), attachment.images.len);
+    try testing.expectEqual(@as(usize, 0), attachment.refusals.len);
+}
+
+test "a refused name is kept for the terminal as well as written into the text" {
+    const io = std.testing.io;
+    const allocator = testing.allocator;
+    const input = "@\"missing shot.png\" and a note";
+    var attachment = try extract(io, allocator, input);
+    defer attachment.deinit(allocator);
+
+    try testing.expectEqualStrings("[image missing shot.png not attached: no such file] and a note", attachment.text);
+    try testing.expectEqual(@as(usize, 0), attachment.images.len);
+    try testing.expectEqual(@as(usize, 1), attachment.refusals.len);
+    try testing.expectEqualStrings("missing shot.png", attachment.refusals[0].name);
+    try testing.expectEqualStrings("no such file", attachment.refusals[0].reason);
 }

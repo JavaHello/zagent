@@ -976,6 +976,12 @@ pub const Agent = struct {
                 self.emitBestEffort(std.Io.File.stderr(), DIM ++ "    over 5MB: the provider may refuse it\n" ++ RESET, .{});
             }
         }
+        // A name the user typed to attach says why it is not attached here as
+        // well as in the prompt: the answer may not repeat it, and a line that
+        // vanished without a word reads as an attachment that worked.
+        for (attachment.refusals) |refusal| {
+            self.emitBestEffort(std.Io.File.stderr(), DIM ++ "  ↳ {s} not attached: {s}\n" ++ RESET, .{ refusal.name, refusal.reason });
+        }
         // A `$name` the user typed for an installed skill brings that skill's
         // instructions with the request itself, so an explicit choice does not
         // depend on the model deciding to load it.
