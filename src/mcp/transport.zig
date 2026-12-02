@@ -1,6 +1,6 @@
-//! The wire under the MCP client: JSON-RPC envelopes, and the two transports
-//! that carry them — a server subprocess on stdio, and a Streamable HTTP
-//! endpoint.
+//! The wire under the MCP client: JSON-RPC envelopes, and the transports that
+//! carry them — a server subprocess on stdio, a Streamable HTTP endpoint, and
+//! the deprecated HTTP+SSE binding a `2024-11-05` server still speaks.
 //!
 //! Nothing here knows what an MCP method means. A method name and its
 //! already-rendered params go in, and the message that answers them comes back.
@@ -58,6 +58,8 @@ pub const Error = error{
     McpBadEndpoint,
     /// A variable in a server's `env` cannot be written as one.
     McpInvalidEnvKey,
+    /// The server refused the HTTP request.
+    McpRefused,
 };
 
 /// Build a JSON-RPC request. `params_json` is already-rendered JSON: this layer
@@ -97,6 +99,15 @@ pub fn buildRequestWith(
         .method = method,
         .params = params,
     }, .{ .emit_null_optional_fields = false });
+}
+
+/// A notification: JSON-RPC with a method and no id. `notifications/initialized`
+/// is one, and nothing is supposed to answer it.
+pub fn buildNotification(allocator: std.mem.Allocator, method: []const u8) ![]u8 {
+    return std.json.Stringify.valueAlloc(allocator, .{
+        .jsonrpc = "2.0",
+        .method = method,
+    }, .{});
 }
 
 /// Parse the already-rendered params this layer carries. They must be an
@@ -283,6 +294,9 @@ pub const Call = struct {
     /// and the HTTP transport bounds its socket operations with one; anything
     /// that cannot be bounded is left to block, as it did before.
     timeout_ms: i64,
+    /// False for a handshake revision. `Mcp-Method` and `Mcp-Name` belong to
+    /// the stateless revision; an older server has no rule for them.
+    routing_headers: bool = true,
 };
 
 pub const Transport = union(enum) {
@@ -300,11 +314,39 @@ pub const Transport = union(enum) {
         };
     }
 
+    /// Send a notification. Nothing comes back; a transport that would wait
+    /// for an answer must not.
+    pub fn notify(self: *Transport, allocator: std.mem.Allocator, call: Call) !void {
+        return switch (self.*) {
+            .stdio => |*stdio| stdio.notify(call),
+            .http => |*http| http.notify(allocator, call),
+            .scripted => |*scripted| scripted.notify(call),
+        };
+    }
+
+    /// Open the deprecated HTTP+SSE binding: GET the endpoint, read the
+    /// `endpoint` event, and keep that stream for later answers. Stdio has
+    /// no such binding.
+    pub fn openLegacySse(self: *Transport, timeout_ms: i64) !void {
+        return switch (self.*) {
+            .http => |*http| http.openLegacySse(timeout_ms),
+            else => Error.McpProtocol,
+        };
+    }
+
+    /// Whether `openLegacySse` has already taken this connection over.
+    pub fn sseOpen(self: *const Transport) bool {
+        return switch (self.*) {
+            .http => |*http| http.sse != null,
+            else => false,
+        };
+    }
+
     /// Shut the server down. Idempotent.
     pub fn close(self: *Transport) void {
         switch (self.*) {
             .stdio => |*stdio| stdio.close(),
-            .http => {},
+            .http => |*http| http.close(),
             .scripted => {},
         }
     }
@@ -312,7 +354,7 @@ pub const Transport = union(enum) {
     pub fn deinit(self: *Transport) void {
         switch (self.*) {
             .stdio => |*stdio| stdio.deinit(),
-            .http => {},
+            .http => |*http| http.deinit(),
             .scripted => |*scripted| scripted.deinit(),
         }
     }
@@ -525,6 +567,11 @@ pub const Stdio = struct {
         }
     }
 
+    fn notify(self: *Stdio, call: Call) !void {
+        if (self.poisoned) return Error.McpProtocol;
+        try self.write(call.message, call.timeout_ms);
+    }
+
     fn request(self: *Stdio, allocator: std.mem.Allocator, call: Call) !Response {
         if (self.poisoned) return Error.McpProtocol;
         try self.write(call.message, call.timeout_ms);
@@ -641,24 +688,57 @@ pub const HttpSpec = struct {
     headers: []const [2][]const u8 = &.{},
 };
 
-/// A server spoken to over Streamable HTTP: one POST per message, answered by
-/// either a single JSON object or a stream of events.
+/// A server spoken to over HTTP. The current revision is one POST per message.
+/// A handshake revision may answer `initialize` with an `Mcp-Session-Id`, which
+/// is then sent on every later request and deleted when the connection closes.
+/// A `2024-11-05` server that will not take POST is spoken to over HTTP+SSE:
+/// one long-lived GET, and POSTs to the URI that stream names.
 ///
-/// There are no protocol-level sessions in the revision this client speaks.
 /// `std.http` reads with no timeout of its own, so every request is made on an
 /// `Io` that gives socket operations the deadline the call asked for: a server
 /// that takes a request and never answers is waited out, not held for ever.
 pub const Http = struct {
     io: std.Io,
+    allocator: std.mem.Allocator,
     url: []const u8,
     headers: []const [2][]const u8,
+    /// Copied off an `initialize` response. Owned.
+    session_id: ?[]u8 = null,
+    /// Where HTTP+SSE says to POST. Owned. Null until that binding is open.
+    sse_endpoint: ?[]u8 = null,
+    /// The GET that carries HTTP+SSE answers. Heap-allocated: its deadline's
+    /// vtable is what the socket reads through, and that pointer must not move.
+    sse: ?*SseSession = null,
+    /// Set once the SSE stream can no longer be read. Later calls fail at once.
+    sse_broken: bool = false,
 
-    pub fn init(io: std.Io, spec: HttpSpec) Http {
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, spec: HttpSpec) Http {
         return .{
             .io = io,
+            .allocator = allocator,
             .url = spec.url,
             .headers = spec.headers,
         };
+    }
+
+    pub fn close(self: *Http) void {
+        if (self.session_id) |id| {
+            self.deleteSession(id);
+            self.allocator.free(id);
+            self.session_id = null;
+        }
+        if (self.sse) |session| session.shutdown();
+    }
+
+    pub fn deinit(self: *Http) void {
+        self.close();
+        if (self.sse_endpoint) |endpoint| self.allocator.free(endpoint);
+        self.sse_endpoint = null;
+        if (self.sse) |session| {
+            session.deinit(self.allocator);
+            self.allocator.destroy(session);
+            self.sse = null;
+        }
     }
 
     fn request(self: *Http, allocator: std.mem.Allocator, call: Call) !Response {
@@ -673,7 +753,12 @@ pub const Http = struct {
         const outer = deadline.enter();
         defer deadline_mod.Deadline.exit(outer);
 
-        return self.post(allocator, &deadline, call) catch |err| switch (err) {
+        if (self.sse_broken) return Error.McpProtocol;
+        const answered = if (self.sse != null)
+            self.requestViaSse(allocator, &deadline, call)
+        else
+            self.post(allocator, &deadline, call);
+        return answered catch |err| switch (err) {
             // A deadline that has passed is the timeout it stands for; one
             // cut short by anything else is passed on as it came.
             error.Canceled => if (deadline.passed()) Error.McpTimeout else error.Canceled,
@@ -681,8 +766,29 @@ pub const Http = struct {
         };
     }
 
+    fn notify(self: *Http, allocator: std.mem.Allocator, call: Call) !void {
+        if (self.sse_broken) return Error.McpProtocol;
+        const duration: std.Io.Duration = if (call.timeout_ms > 0)
+            .fromMilliseconds(call.timeout_ms)
+        else
+            .fromSeconds(deadline_mod.default_seconds);
+        var deadline: deadline_mod.Deadline = .initDuration(self.io, duration);
+        const outer = deadline.enter();
+        defer deadline_mod.Deadline.exit(outer);
+
+        const response = self.post(allocator, &deadline, call) catch |err| switch (err) {
+            error.Canceled => return if (deadline.passed()) Error.McpTimeout else error.Canceled,
+            else => |other| return other,
+        };
+        defer response.deinit(allocator);
+        // A notification has no answer. `202` is what the binding asks for; a
+        // server that answers with a result anyway has still taken it.
+        if (response == .http_error) return Error.McpProtocol;
+    }
+
     fn post(self: *Http, allocator: std.mem.Allocator, deadline: *deadline_mod.Deadline, call: Call) !Response {
-        const uri = std.Uri.parse(self.url) catch return Error.McpBadEndpoint;
+        const target = self.sse_endpoint orelse self.url;
+        const uri = std.Uri.parse(target) catch return Error.McpBadEndpoint;
 
         var client: std.http.Client = .{ .allocator = allocator, .io = deadline.io() };
         defer client.deinit();
@@ -699,7 +805,14 @@ pub const Http = struct {
         // Either answer is acceptable, and a server picks per request.
         try headers.append(arena, .{ .name = "Accept", .value = "application/json, text/event-stream" });
         try headers.append(arena, .{ .name = "MCP-Protocol-Version", .value = call.protocol_version });
-        try appendRoutingHeaders(arena, &headers, call.method, call.name);
+        if (self.session_id) |id| {
+            try headers.append(arena, .{ .name = "Mcp-Session-Id", .value = id });
+        }
+        // Absent on a notification, and absent on a handshake revision: those
+        // headers are how the stateless revision is routed.
+        if (call.routing_headers and call.method.len > 0) {
+            try appendRoutingHeaders(arena, &headers, call.method, call.name);
+        }
         for (self.headers) |header| {
             try headers.append(arena, .{ .name = header[0], .value = header[1] });
         }
@@ -727,10 +840,18 @@ pub const Http = struct {
         // moment the body is read, so everything wanted from it is taken now.
         const status = response.head.status;
         var content_type: []const u8 = "";
+        var session_value: ?[]const u8 = null;
         var iterator = response.head.iterateHeaders();
         while (iterator.next()) |header| {
             if (std.ascii.eqlIgnoreCase(header.name, "content-type")) content_type = header.value;
+            if (std.ascii.eqlIgnoreCase(header.name, "mcp-session-id") and header.value.len > 0) {
+                session_value = header.value;
+            }
         }
+        // The head is invalidated by the body read below, so the session id is
+        // copied before that. A server may mint one on `initialize` and expect
+        // it back on every later request.
+        if (session_value) |value| try self.rememberSession(value);
 
         if (status == .accepted) {
             // Nothing will drain the body, and deinit's own drain would block
@@ -771,6 +892,148 @@ pub const Http = struct {
                 return Error.McpProtocol;
             },
         }
+    }
+
+    /// POST, and when the server accepts it without a body, read the answer
+    /// off the HTTP+SSE stream instead. A server that puts the JSON-RPC
+    /// response in the POST body is answered from that.
+    fn requestViaSse(self: *Http, allocator: std.mem.Allocator, deadline: *deadline_mod.Deadline, call: Call) !Response {
+        const posted = try self.post(allocator, deadline, call);
+        switch (posted) {
+            .accepted => {
+                posted.deinit(allocator);
+                return self.readSseAnswer(allocator, call.id);
+            },
+            else => return posted,
+        }
+    }
+
+    fn readSseAnswer(self: *Http, allocator: std.mem.Allocator, want_id: i64) !Response {
+        const session = self.sse orelse return Error.McpProtocol;
+        return session.readAnswer(allocator, want_id) catch |err| {
+            if (breaksSseStream(err)) self.sse_broken = true;
+            return err;
+        };
+    }
+
+    fn rememberSession(self: *Http, value: []const u8) !void {
+        if (self.session_id) |current| {
+            if (std.mem.eql(u8, current, value)) return;
+            self.allocator.free(current);
+            self.session_id = null;
+        }
+        self.session_id = try self.allocator.dupe(u8, value);
+    }
+
+    /// Best-effort. A server that does not answer must not hold shutdown.
+    fn deleteSession(self: *Http, id: []const u8) void {
+        var deadline: deadline_mod.Deadline = .initDuration(self.io, .fromSeconds(2));
+        const outer = deadline.enter();
+        defer deadline_mod.Deadline.exit(outer);
+
+        const uri = std.Uri.parse(self.url) catch return;
+        var client: std.http.Client = .{ .allocator = self.allocator, .io = deadline.io() };
+        defer client.deinit();
+        var req = client.request(.DELETE, uri, .{
+            .redirect_behavior = .unhandled,
+            .extra_headers = &.{.{ .name = "Mcp-Session-Id", .value = id }},
+        }) catch return;
+        defer req.deinit();
+        req.sendBodiless() catch return;
+        const connection = req.connection orelse return;
+        connection.flush() catch return;
+        connection.closing = true;
+    }
+
+    /// GET the server URL and wait for the `endpoint` event. Later requests
+    /// POST there and read their answers from this stream.
+    fn openLegacySse(self: *Http, timeout_ms: i64) !void {
+        if (self.sse != null) return;
+        const duration: std.Io.Duration = if (timeout_ms > 0)
+            .fromMilliseconds(timeout_ms)
+        else
+            .fromSeconds(deadline_mod.default_seconds);
+
+        const session = try self.allocator.create(SseSession);
+        errdefer self.allocator.destroy(session);
+        session.* = .{
+            .deadline = .initDuration(self.io, duration),
+            .client = undefined,
+            .request = undefined,
+            .response = undefined,
+            .reader = undefined,
+            .events = .init(self.allocator),
+            .decompress_buffer = &.{},
+        };
+        errdefer session.events.deinit();
+
+        const outer = session.deadline.enter();
+        defer deadline_mod.Deadline.exit(outer);
+
+        session.client = .{ .allocator = self.allocator, .io = session.deadline.io() };
+        errdefer session.client.deinit();
+
+        var arena_state: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var headers: std.ArrayList(std.http.Header) = .empty;
+        defer headers.deinit(arena);
+        try headers.append(arena, .{ .name = "Accept", .value = "text/event-stream" });
+        // The binding this opens is the 2024-11-05 one. A later revision that
+        // still answers GET this way ignores a version header it does not know.
+        try headers.append(arena, .{ .name = "MCP-Protocol-Version", .value = "2024-11-05" });
+        for (self.headers) |header| {
+            try headers.append(arena, .{ .name = header[0], .value = header[1] });
+        }
+
+        const uri = std.Uri.parse(self.url) catch return Error.McpBadEndpoint;
+        session.request = session.client.request(.GET, uri, .{
+            .redirect_behavior = .unhandled,
+            .extra_headers = headers.items,
+        }) catch |err| switch (err) {
+            error.Canceled => return if (session.deadline.passed()) Error.McpTimeout else error.Canceled,
+            else => |other| return other,
+        };
+        // Registered first so it runs after the stream is marked closed: a
+        // GET that has already started must not be drained on the way out.
+        errdefer session.request.deinit();
+        errdefer if (session.request.connection) |connection| {
+            connection.closing = true;
+        };
+        session.request.sendBodiless() catch |err| return err;
+
+        var head_buffer: [16 * 1024]u8 = undefined;
+        session.response = session.request.receiveHead(&head_buffer) catch |err| switch (err) {
+            error.Canceled => return if (session.deadline.passed()) Error.McpTimeout else error.Canceled,
+            else => |other| return other,
+        };
+        if (session.response.head.status != .ok) {
+            if (session.request.connection) |connection| connection.closing = true;
+            return Error.McpRefused;
+        }
+        var content_type: []const u8 = "";
+        var head_headers = session.response.head.iterateHeaders();
+        while (head_headers.next()) |header| {
+            if (std.ascii.eqlIgnoreCase(header.name, "content-type")) content_type = header.value;
+        }
+        if (std.mem.indexOf(u8, content_type, "text/event-stream") == null) {
+            if (session.request.connection) |connection| connection.closing = true;
+            return Error.McpProtocol;
+        }
+
+        session.decompress_buffer = try allocDecompressBuffer(self.allocator, session.response.head.content_encoding);
+        errdefer if (session.decompress_buffer.len > 0) self.allocator.free(session.decompress_buffer);
+        session.reader = session.response.readerDecompressing(&session.transfer_buffer, &session.decompress, session.decompress_buffer);
+
+        var skipped: usize = 0;
+        while (skipped < max_skipped_messages) : (skipped += 1) {
+            const event = try session.nextEvent() orelse return Error.McpClosed;
+            if (!std.mem.eql(u8, event.name, "endpoint")) continue;
+            self.sse_endpoint = try resolveEndpoint(self.allocator, self.url, event.data);
+            self.sse = session;
+            return;
+        }
+        return Error.McpProtocol;
     }
 };
 
@@ -814,12 +1077,12 @@ fn readEvents(
         empty_reads = 0;
 
         try events.push(writer.buffered());
-        while (try events.next()) |payload| {
+        while (try events.next()) |event| {
             // Notifications ride in front of the answer and are dropped here;
             // anything unparseable is stepped over rather than failing the
             // request, because a stream is the one place a server's own
             // chatter can appear.
-            var verdict = try interpret(allocator, payload, want_id);
+            var verdict = try interpret(allocator, event.data, want_id);
             switch (verdict) {
                 .result => |answer| {
                     verdict = .ignore; // Ownership goes to the caller.
@@ -839,20 +1102,26 @@ fn readEvents(
     return Error.McpClosed;
 }
 
-/// Server-Sent Events, as far as this client needs them: the `data` of each
-/// event, assembled from as many `data:` lines as it took. Comments, event
-/// names and ids are read and dropped — a JSON-RPC answer is all this is for.
+/// Server-Sent Events, as far as this client needs them: the name and `data`
+/// of each event. Comments and ids are dropped. A Streamable HTTP answer is
+/// the data; HTTP+SSE also names its first event `endpoint`.
 const Sse = struct {
     allocator: std.mem.Allocator,
     lines: LineBuffer,
     data: std.ArrayList(u8) = .empty,
+    event: std.ArrayList(u8) = .empty,
     /// Whether `data` holds any `data:` line of the current event. It tells a
     /// keep-alive (no data at all) from an event whose payload is empty, and
     /// it decides whether the next line needs a separating newline.
     has_data: bool = false,
-    /// Whether `data` is still the payload last handed out. It is cleared on
-    /// the next ask, so a caller may read what it was given until then.
+    /// Whether the last event is still handed out. It is cleared on the next
+    /// ask, so a caller may read what it was given until then.
     delivered: bool = false,
+
+    const Event = struct {
+        name: []const u8,
+        data: []const u8,
+    };
 
     fn init(allocator: std.mem.Allocator) Sse {
         return .{ .allocator = allocator, .lines = .{ .allocator = allocator } };
@@ -861,17 +1130,19 @@ const Sse = struct {
     fn deinit(self: *Sse) void {
         self.lines.deinit();
         self.data.deinit(self.allocator);
+        self.event.deinit(self.allocator);
     }
 
     fn push(self: *Sse, bytes: []const u8) !void {
         try self.lines.push(bytes);
     }
 
-    /// The next completed event's payload, or null when no event is complete
-    /// yet. The slice is valid until the next call.
-    fn next(self: *Sse) !?[]const u8 {
+    /// The next completed event, or null when no event is complete yet. The
+    /// slices are valid until the next call.
+    fn next(self: *Sse) !?Event {
         if (self.delivered) {
             self.data.clearRetainingCapacity();
+            self.event.clearRetainingCapacity();
             self.has_data = false;
             self.delivered = false;
         }
@@ -881,14 +1152,21 @@ const Sse = struct {
                 // A blank line ends an event. One carrying no data at all is a
                 // keep-alive, and is not an event: the lines it held are
                 // dropped, and its payload is not what the next one continues.
-                if (self.data.items.len == 0) {
-                    self.has_data = false;
+                if (!self.has_data) {
+                    self.event.clearRetainingCapacity();
                     continue;
                 }
                 self.delivered = true;
-                return self.data.items;
+                return .{ .name = self.event.items, .data = self.data.items };
             }
             if (line[0] == ':') continue;
+            if (std.mem.startsWith(u8, line, "event:")) {
+                var value: []const u8 = line["event:".len..];
+                if (value.len > 0 and value[0] == ' ') value = value[1..];
+                self.event.clearRetainingCapacity();
+                try self.event.appendSlice(self.allocator, value);
+                continue;
+            }
             if (!std.mem.startsWith(u8, line, "data:")) continue;
 
             var value: []const u8 = line["data:".len..];
@@ -906,6 +1184,110 @@ const Sse = struct {
         return null;
     }
 };
+
+/// The long-lived GET of an HTTP+SSE server. Heap-allocated so the deadline
+/// vtable the socket reads through does not move when the connection does.
+const SseSession = struct {
+    deadline: deadline_mod.Deadline,
+    client: std.http.Client,
+    request: std.http.Client.Request,
+    response: std.http.Client.Response,
+    reader: *std.Io.Reader,
+    events: Sse,
+    transfer_buffer: [transfer_buffer_bytes]u8 = undefined,
+    decompress_buffer: []u8,
+    decompress: std.http.Decompress = undefined,
+
+    fn shutdown(self: *SseSession) void {
+        if (self.request.connection) |connection| connection.closing = true;
+    }
+
+    fn deinit(self: *SseSession, allocator: std.mem.Allocator) void {
+        self.shutdown();
+        self.events.deinit();
+        if (self.decompress_buffer.len > 0) allocator.free(self.decompress_buffer);
+        self.request.deinit();
+        self.client.deinit();
+    }
+
+    fn nextEvent(self: *SseSession) !?Sse.Event {
+        var chunk: [read_chunk_bytes]u8 = undefined;
+        var empty_reads: usize = 0;
+        while (true) {
+            if (try self.events.next()) |event| return event;
+            var writer: std.Io.Writer = .fixed(&chunk);
+            const read = self.reader.stream(&writer, .limited(chunk.len)) catch |err| switch (err) {
+                error.EndOfStream => return null,
+                error.WriteFailed => return Error.McpProtocol,
+                else => |other| return other,
+            };
+            if (read == 0) {
+                empty_reads += 1;
+                if (empty_reads > 64) return Error.McpProtocol;
+                continue;
+            }
+            empty_reads = 0;
+            try self.events.push(writer.buffered());
+        }
+    }
+
+    fn readAnswer(self: *SseSession, allocator: std.mem.Allocator, want_id: i64) !Response {
+        var skipped: usize = 0;
+        while (skipped < max_skipped_messages) : (skipped += 1) {
+            const event = try self.nextEvent() orelse return Error.McpClosed;
+            // The opening `endpoint` event is consumed while the stream is
+            // opened. Anything else on this stream is a server message.
+            if (std.mem.eql(u8, event.name, "endpoint")) continue;
+            var verdict = try interpret(allocator, event.data, want_id);
+            switch (verdict) {
+                .result => |answer| {
+                    verdict = .ignore;
+                    return .{ .result = answer };
+                },
+                .err => |err| {
+                    verdict = .ignore;
+                    return .{ .err = err };
+                },
+                else => verdict.deinit(allocator),
+            }
+        }
+        return Error.McpProtocol;
+    }
+};
+
+/// Whether an error that came off the HTTP+SSE stream costs the framing. A
+/// timeout does not: the stream is untouched and the answer that arrives late
+/// is stepped over by its id, exactly as on stdio. Memory pressure is not the
+/// stream's fault either.
+fn breaksSseStream(err: anyerror) bool {
+    return switch (err) {
+        error.Canceled, error.OutOfMemory => false,
+        else => true,
+    };
+}
+
+/// Join an HTTP+SSE `endpoint` event to the URL the GET was opened on.
+/// Absolute `http` and `https` URIs are kept; an absolute path replaces the
+/// base path. Anything else is not a URI this client can POST to.
+fn resolveEndpoint(allocator: std.mem.Allocator, base: []const u8, endpoint: []const u8) ![]u8 {
+    const ref = std.mem.trim(u8, endpoint, " \t\r\n");
+    if (ref.len == 0) return Error.McpBadEndpoint;
+    if (std.mem.startsWith(u8, ref, "https://") or std.mem.startsWith(u8, ref, "http://")) {
+        return allocator.dupe(u8, ref);
+    }
+    if (ref[0] != '/') return Error.McpBadEndpoint;
+    const origin = originOf(base) orelse return Error.McpBadEndpoint;
+    return std.fmt.allocPrint(allocator, "{s}{s}", .{ origin, ref });
+}
+
+fn originOf(url: []const u8) ?[]const u8 {
+    const scheme = std.mem.indexOf(u8, url, "://") orelse return null;
+    const host = scheme + "://".len;
+    if (host >= url.len) return null;
+    const slash = std.mem.indexOfScalarPos(u8, url, host, '/') orelse return url;
+    if (slash == host) return null;
+    return url[0..slash];
+}
 
 /// A value as an `Mcp-*` header may carry it.
 ///
@@ -1059,6 +1441,14 @@ pub const Scripted = struct {
             .result => |result| try frameResult(allocator, call.id, result),
         };
     }
+
+    /// A notification has no answer, so it is recorded and does not consume
+    /// the next scripted one.
+    fn notify(self: *Scripted, call: Call) !void {
+        const message = try self.allocator.dupe(u8, call.message);
+        errdefer self.allocator.free(message);
+        try self.sent.append(self.allocator, message);
+    }
 };
 
 /// Wrap a scripted `result` in a response and read it back the way a real one
@@ -1093,18 +1483,18 @@ test "SSE cumulative data limit includes inserted newlines and resets per event"
     const block = @import("../util/text.zig").repeat("x", 1023);
     for (0..4096) |_| {
         try events.push("data: " ++ block ++ "\n");
-        try std.testing.expectEqual(@as(?[]const u8, null), try events.next());
+        try std.testing.expect((try events.next()) == null);
     }
     try std.testing.expectEqual(max_message_bytes - 1, events.data.items.len);
     try events.push("data:\n\n");
-    try std.testing.expectEqual(max_message_bytes, (try events.next()).?.len);
+    try std.testing.expectEqual(max_message_bytes, (try events.next()).?.data.len);
     try events.push("data: ok\n\n");
-    try std.testing.expectEqualStrings("ok", (try events.next()).?);
+    try std.testing.expectEqualStrings("ok", (try events.next()).?.data);
 
     // Fill again, then exceed by the separator alone.
     for (0..4096) |_| {
         try events.push("data: " ++ block ++ "\n");
-        try std.testing.expectEqual(@as(?[]const u8, null), try events.next());
+        try std.testing.expect((try events.next()) == null);
     }
     try events.push("data:\n");
     _ = try events.next();
@@ -1117,7 +1507,7 @@ fn checkSseAllocationFailures(allocator: std.mem.Allocator) !void {
     var events = Sse.init(allocator);
     defer events.deinit();
     try events.push("data:\ndata: x\ndata:\n\n");
-    try std.testing.expectEqualStrings("\nx\n", (try events.next()).?);
+    try std.testing.expectEqualStrings("\nx\n", (try events.next()).?.data);
 }
 
 test "SSE allocation failures clean up partial framing and payload" {
@@ -1371,16 +1761,42 @@ test "sse events are assembled from their data lines" {
 
     // A comment, then an event whose payload arrives in two data lines.
     try events.push(": keep-alive\nevent: message\ndata: {\"a\":\ndata: 1}\n\n");
-    try std.testing.expectEqualStrings("{\"a\":\n1}", (try events.next()).?);
+    const message = (try events.next()).?;
+    try std.testing.expectEqualStrings("message", message.name);
+    try std.testing.expectEqualStrings("{\"a\":\n1}", message.data);
     // The payload stays readable until the next event is asked for.
-    try std.testing.expectEqual(@as(?[]const u8, null), try events.next());
+    try std.testing.expect((try events.next()) == null);
 
     try events.push("data: {\"id\":1}\n\n");
-    try std.testing.expectEqualStrings("{\"id\":1}", (try events.next()).?);
+    try std.testing.expectEqualStrings("{\"id\":1}", (try events.next()).?.data);
 
     // A blank line carrying no data at all is not an event.
     try events.push("\n\n");
-    try std.testing.expectEqual(@as(?[]const u8, null), try events.next());
+    try std.testing.expect((try events.next()) == null);
+}
+
+test "an HTTP+SSE endpoint is resolved against the URL it was opened on" {
+    const allocator = std.testing.allocator;
+    const absolute = try resolveEndpoint(allocator, "http://127.0.0.1:9/sse", "https://example.com/messages");
+    defer allocator.free(absolute);
+    try std.testing.expectEqualStrings("https://example.com/messages", absolute);
+
+    const path = try resolveEndpoint(allocator, "http://127.0.0.1:9/sse", "/messages/?sessionId=abc");
+    defer allocator.free(path);
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/messages/?sessionId=abc", path);
+
+    try std.testing.expectError(error.McpBadEndpoint, resolveEndpoint(allocator, "http://127.0.0.1:9/sse", "messages"));
+}
+
+test "a timeout does not break the HTTP+SSE stream" {
+    // A timeout leaves the stream untouched — the late answer is stepped over
+    // by its id — so it must not take the connection down with it.
+    try std.testing.expect(!breaksSseStream(error.Canceled));
+    try std.testing.expect(!breaksSseStream(error.OutOfMemory));
+    try std.testing.expect(breaksSseStream(Error.McpClosed));
+    try std.testing.expect(breaksSseStream(Error.McpProtocol));
+    try std.testing.expect(breaksSseStream(Error.McpMessageTooLong));
+    try std.testing.expect(breaksSseStream(error.ReadFailed));
 }
 
 test "a scripted transport answers in order and remembers what it was sent" {
@@ -1426,7 +1842,7 @@ test "a message reaches a server that is reading, and a full pipe stops at the d
 
     // The bytes go out as the line they are, and the newline that frames them
     // is part of the same write.
-    var echo = try Stdio.start(a, io, .{ .argv = &.{ "/bin/cat" } }, &env);
+    var echo = try Stdio.start(a, io, .{ .argv = &.{"/bin/cat"} }, &env);
     defer {
         echo.close();
         echo.deinit();

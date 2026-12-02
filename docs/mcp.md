@@ -38,7 +38,8 @@ shows every member it takes:
 ```
 
 An entry with `command` is started as a subprocess and spoken to over its
-standard streams; an entry with `url` is a Streamable HTTP endpoint. `env` adds
+standard streams; an entry with `url` is a Streamable HTTP endpoint, or the
+older HTTP+SSE endpoint when that is all the server offers. `env` adds
 or overrides variables in the subprocess's inherited host environment,
 `headers` are sent with every HTTP request, `timeoutMs` says how long a request
 waits for an answer (default 60000), and `disabled` keeps an entry without
@@ -73,11 +74,16 @@ and what each brought.
 
 ## Seven behaviours worth knowing
 
-- **Revisions.** zagent supports only MCP `2026-07-28`: every request carries
-  the protocol version and the client's capabilities. Discovery failures and
-  older revisions are reported directly; there is no `initialize` handshake
-  fallback, and no legacy HTTP session ID is kept or replayed. `/mcp` shows the
-  revision for connected servers.
+- **Revisions.** zagent prefers MCP `2026-07-28`: every request carries the
+  protocol version and the client's capabilities, and there is no session.
+  A server that does not speak that revision is greeted with `initialize`.
+  The client offers `2025-11-25` and accepts `2025-06-18`, `2025-03-26` and
+  `2024-11-05`. On those revisions a Streamable HTTP server may mint an
+  `Mcp-Session-Id`, which is sent back on later requests and deleted at
+  shutdown. A `2024-11-05` endpoint that rejects POST is spoken to over
+  HTTP+SSE. A modern error that names only versions this client does not
+  know is reported, not downgraded into a handshake. `/mcp` shows the
+  revision each connected server settled on.
 - **Naming.** A tool name outside letters, digits, `_` and `-` — or over 64
   characters, which is what an OpenAI-compatible endpoint accepts — is fitted to
   what the endpoint takes; a name that has to be cut keeps a hash of the whole

@@ -6,9 +6,10 @@
 //! call them, and handed to the agent as extra function tools. `tools/call` on
 //! one of those names comes back through here and is forwarded as it is.
 //!
-//! Only the stateless revision is supported: every request declares the
-//! revision and the client's capabilities in `_meta`. Discovery verifies the
-//! server before tools are listed; older handshake revisions are rejected.
+//! The stateless revision is preferred: every request declares the revision
+//! and the client's capabilities in `_meta`. A server that does not speak it
+//! is met with the `initialize` handshake, on any revision from `2024-11-05`
+//! through `2025-11-25`.
 
 const std = @import("std");
 const transport = @import("transport.zig");
@@ -19,9 +20,18 @@ const config = @import("../model/config.zig");
 const sanitize = @import("../util/terminal/sanitize.zig");
 const style = @import("../util/style.zig");
 
-/// The revision this client speaks. It is the current one: no session, no
-/// handshake, everything a request needs carried in the request.
+/// The stateless revision. No session, no handshake: everything a request
+/// needs is carried in the request.
 pub const modern_protocol_version = "2026-07-28";
+
+/// Handshake revisions, newest first. `initialize` offers the first; a server
+/// answers with the one it will speak, and any of these is accepted.
+pub const legacy_protocol_versions = [_][]const u8{
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+};
 
 const client_name = "zagent";
 const client_version = "0.0.0";
@@ -460,11 +470,43 @@ pub const Connection = struct {
     /// Why it is broken, when there was memory to say so.
     failed: ?[]u8 = null,
     next_id: i64 = 1,
+    /// The request shape: the stateless one, or the one a finished `initialize`
+    /// handshake speaks. A handshake that settles on the stateless revision
+    /// keeps that revision's shape.
+    era: enum { modern, legacy } = .modern,
+    /// The revision this connection settled on. A literal; not freed.
+    protocol_version: []const u8 = modern_protocol_version,
+    /// Cleared by `deinit`, so a restart whose second start fails can deinit
+    /// the already-closed connection without freeing it twice.
+    alive: bool = true,
 
     /// Start a server and find out which revision it speaks. Everything that
     /// can go wrong — the program missing, the endpoint refusing, no answer —
     /// comes back as an error, and the caller keeps the message.
     pub fn connect(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        server: ServerConfig,
+        parent_env: *const std.process.Environ.Map,
+    ) !Connection {
+        var connection = try openTransport(allocator, io, server, parent_env);
+        errdefer connection.deinit();
+
+        connection.negotiate() catch |err| switch (err) {
+            // The probe closed the stdio stream. A legacy server may do that
+            // when `initialize` was not the first message, so the process is
+            // started again and the handshake is the first thing it hears.
+            error.McpNeedsRestart => {
+                connection.deinit();
+                connection = try openTransport(allocator, io, server, parent_env);
+                try connection.handshake();
+            },
+            else => return err,
+        };
+        return connection;
+    }
+
+    fn openTransport(
         allocator: std.mem.Allocator,
         io: std.Io,
         server: ServerConfig,
@@ -491,19 +533,18 @@ pub const Connection = struct {
                 }, parent_env) };
             },
             .http => |http| {
-                connection.transport = .{ .http = transport.Http.init(io, .{
+                connection.transport = .{ .http = transport.Http.init(allocator, io, .{
                     .url = http.url,
                     .headers = http.headers,
                 }) };
             },
         }
-        errdefer connection.deinit();
-
-        try connection.negotiate();
         return connection;
     }
 
     pub fn deinit(self: *Connection) void {
+        if (!self.alive) return;
+        self.alive = false;
         self.transport.close();
         self.transport.deinit();
         if (self.server_info) |info| self.allocator.free(info);
@@ -530,22 +571,140 @@ pub const Connection = struct {
         }
     }
 
-    /// Discover the current stateless revision; never retry an old handshake.
+    /// Prefer the stateless revision. A recognized modern error stays there and
+    /// retries with a version the server listed; anything else, including a
+    /// stdio timeout, is a handshake server. A handshake is not a downgrade:
+    /// it settles the version, and one that settles on the stateless revision
+    /// keeps its request shape.
     pub fn negotiate(self: *Connection) !void {
-        const response = try self.request(.{
+        self.probe(true) catch |err| switch (err) {
+            error.McpLegacy => try self.finishLegacy(),
+            else => return err,
+        };
+    }
+
+    fn probe(self: *Connection, allow_retry: bool) !void {
+        const response = self.request(.{
             .method = "server/discover",
+            .timeout_ms = @min(self.timeout_ms, probe_timeout_cap_ms),
+        }) catch |err| return self.classifyProbe(err);
+
+        defer response.deinit(self.allocator);
+        switch (response) {
+            .result => |answer| try self.readDiscover(answer.value),
+            .err => |err| {
+                if (isModernErrorCode(err.code)) {
+                    if (allow_retry and try self.adoptAdvertised(err.data_json)) return self.probe(false);
+                    return error.McpUnsupportedVersion;
+                }
+                return error.McpLegacy;
+            },
+            .http_error => |refusal| {
+                if (refusal.status == 400) {
+                    if (try readError(self.allocator, refusal.body)) |err| {
+                        defer err.deinit(self.allocator);
+                        if (isModernErrorCode(err.code)) {
+                            if (allow_retry and try self.adoptAdvertised(err.data_json)) return self.probe(false);
+                            return error.McpUnsupportedVersion;
+                        }
+                    }
+                }
+                // A 4xx that is not a modern error is how HTTP says "this is
+                // not the stateless revision". A 5xx is a refusal.
+                return self.judgeRefusal(refusal.status, refusal.body);
+            },
+            .accepted => return error.McpProtocol,
+        }
+    }
+
+    /// Stdio treats a missing or non-modern answer as legacy. HTTP does not:
+    /// a timeout there says nothing about which revision is spoken. A probe
+    /// that closed the stdio stream has to be repeated as the first message
+    /// of a new process.
+    fn classifyProbe(self: *Connection, err: anyerror) anyerror {
+        if (self.transport == .http) return err;
+        return switch (err) {
+            error.McpTimeout, error.McpServerError => error.McpLegacy,
+            error.McpClosed, error.McpProtocol, error.McpMessageTooLong => if (self.transport == .stdio and self.broken)
+                error.McpNeedsRestart
+            else
+                error.McpLegacy,
+            else => err,
+        };
+    }
+
+    /// A modern server named the versions it will take. Stay stateless and
+    /// speak the newest one this client also knows. Returns false when none
+    /// of them is, or when it is the version just refused.
+    fn adoptAdvertised(self: *Connection, data_json: ?[]const u8) !bool {
+        const version = (pickAdvertised(self.allocator, data_json) catch return false) orelse return false;
+        if (std.mem.eql(u8, version, self.protocol_version)) return false;
+        self.protocol_version = version;
+        self.era = .modern;
+        return true;
+    }
+
+    fn finishLegacy(self: *Connection) !void {
+        self.handshake() catch |err| switch (err) {
+            // POST was refused in the way an HTTP+SSE server refuses it.
+            // Open that stream and greet it there.
+            error.McpLegacyTransport => {
+                if (self.transport.sseOpen()) return error.McpRefused;
+                try self.transport.openLegacySse(@min(self.timeout_ms, probe_timeout_cap_ms));
+                try self.handshake();
+            },
+            else => return err,
+        };
+    }
+
+    /// `initialize`, then `notifications/initialized`. The version offered is
+    /// the newest handshake revision; the server may answer with an older one,
+    /// or with the stateless revision — which keeps its request shape.
+    fn handshake(self: *Connection) !void {
+        const settled = try self.initialize(legacy_protocol_versions[0], true);
+        self.protocol_version = settled;
+        self.era = if (std.mem.eql(u8, settled, modern_protocol_version)) .modern else .legacy;
+        try self.notifyInitialized();
+    }
+
+    fn initialize(self: *Connection, offered: []const u8, allow_retry: bool) ![]const u8 {
+        const response = try self.request(.{
+            .method = "initialize",
+            .params = .{ .initialize = offered },
             .timeout_ms = @min(self.timeout_ms, probe_timeout_cap_ms),
         });
         defer response.deinit(self.allocator);
         switch (response) {
-            .result => |answer| try self.readDiscover(answer.value),
-            .err => |err| return if (err.code == unsupported_protocol_version or err.code == -32601)
-                error.McpUnsupportedVersion
-            else
-                error.McpServerError,
-            .http_error => |refusal| try self.judgeRefusal(refusal.status, refusal.body),
+            .result => |answer| {
+                const version = try readHandshake(answer.value);
+                try self.readIdentity(self.allocator, answer.value.object);
+                return version;
+            },
+            .err => |err| {
+                if (!allow_retry) return error.McpUnsupportedVersion;
+                const version = (pickAdvertised(self.allocator, err.data_json) catch return error.McpUnsupportedVersion) orelse return error.McpUnsupportedVersion;
+                if (std.mem.eql(u8, version, offered)) return error.McpUnsupportedVersion;
+                return self.initialize(version, false);
+            },
+            .http_error => |refusal| {
+                if (isSseFallbackStatus(refusal.status) and !self.transport.sseOpen()) return error.McpLegacyTransport;
+                return error.McpRefused;
+            },
             .accepted => return error.McpProtocol,
         }
+    }
+
+    fn notifyInitialized(self: *Connection) !void {
+        const message = try transport.buildNotification(self.allocator, "notifications/initialized");
+        defer self.allocator.free(message);
+        try self.transport.notify(self.allocator, .{
+            .message = message,
+            .id = 0,
+            .method = "notifications/initialized",
+            .protocol_version = self.protocol_version,
+            .timeout_ms = @min(self.timeout_ms, probe_timeout_cap_ms),
+            .routing_headers = false,
+        });
     }
 
     /// Read what a `server/discover` answer says, out of the tree the answer
@@ -555,11 +714,16 @@ pub const Connection = struct {
         const object = value.object;
         if (object.get("supportedVersions")) |versions| {
             if (versions != .array) return error.McpProtocol;
-            if (!versionOffered(versions.array.items, modern_protocol_version)) return error.McpUnsupportedVersion;
+            if (!versionOffered(versions.array.items, self.protocol_version)) return error.McpUnsupportedVersion;
         }
+        self.era = .modern;
         try self.readIdentity(self.allocator, object);
     }
 
+    /// How an HTTP refusal is classified. The era probe delegates here once
+    /// its own version retry is out of the way, and the tests call it without
+    /// a connection that can fall back. A modern error stays modern; any other
+    /// 4xx is legacy.
     fn judgeRefusal(self: *Connection, status: u16, body: []const u8) !void {
         if (status == 400) {
             if (try readError(self.allocator, body)) |err| {
@@ -567,6 +731,7 @@ pub const Connection = struct {
                 if (isModernErrorCode(err.code)) return error.McpUnsupportedVersion;
             }
         }
+        if (status >= 400 and status < 500) return error.McpLegacy;
         return error.McpRefused;
     }
 
@@ -579,7 +744,11 @@ pub const Connection = struct {
             }
         }
 
-        const info = if (object.get("_meta")) |meta|
+        // A handshake puts `serverInfo` at the top. The stateless revision
+        // puts it under `_meta`. Either is the server's name.
+        const info = if (object.get("serverInfo")) |direct|
+            direct
+        else if (object.get("_meta")) |meta|
             (if (meta == .object) meta.object.get("io.modelcontextprotocol/serverInfo") else null)
         else
             null;
@@ -677,6 +846,8 @@ pub const Connection = struct {
         meta,
         list: ?[]const u8,
         call: struct { name: []const u8, arguments: std.json.Value },
+        /// The handshake. The payload is the revision being offered.
+        initialize: []const u8,
     };
 
     const Request = struct {
@@ -695,17 +866,40 @@ pub const Connection = struct {
         const id = self.next_id;
         self.next_id += 1;
 
+        const legacy = switch (options.params) {
+            .initialize => true,
+            else => self.era == .legacy,
+        };
+        const version = switch (options.params) {
+            .initialize => |offered| offered,
+            else => self.protocol_version,
+        };
+        const meta: RequestMeta = .{ .@"io.modelcontextprotocol/protocolVersion" = version };
         const message = switch (options.params) {
-            .meta => try transport.buildRequestWith(self.allocator, id, options.method, .{ ._meta = RequestMeta{} }),
-            .list => |cursor| try transport.buildRequestWith(self.allocator, id, options.method, .{
-                .cursor = cursor,
-                ._meta = RequestMeta{},
+            .meta => try transport.buildRequestWith(self.allocator, id, options.method, .{ ._meta = meta }),
+            .initialize => |offered| try transport.buildRequestWith(self.allocator, id, options.method, .{
+                .protocolVersion = offered,
+                .capabilities = EmptyObject{},
+                .clientInfo = ClientInfo{},
             }),
-            .call => |call| try transport.buildRequestWith(self.allocator, id, options.method, .{
-                .name = call.name,
-                .arguments = call.arguments,
-                ._meta = RequestMeta{},
-            }),
+            .list => |cursor| if (legacy)
+                try transport.buildRequestWith(self.allocator, id, options.method, .{ .cursor = cursor })
+            else
+                try transport.buildRequestWith(self.allocator, id, options.method, .{
+                    .cursor = cursor,
+                    ._meta = meta,
+                }),
+            .call => |call| if (legacy)
+                try transport.buildRequestWith(self.allocator, id, options.method, .{
+                    .name = call.name,
+                    .arguments = call.arguments,
+                })
+            else
+                try transport.buildRequestWith(self.allocator, id, options.method, .{
+                    .name = call.name,
+                    .arguments = call.arguments,
+                    ._meta = meta,
+                }),
         };
         defer self.allocator.free(message);
 
@@ -714,8 +908,9 @@ pub const Connection = struct {
             .id = id,
             .method = options.method,
             .name = options.name,
-            .protocol_version = modern_protocol_version,
+            .protocol_version = version,
             .timeout_ms = options.timeout_ms,
+            .routing_headers = !legacy,
         }) catch |err| {
             switch (err) {
                 // The framing is lost: whatever is left in the stream cannot be
@@ -822,6 +1017,50 @@ fn versionOffered(versions: []const std.json.Value, wanted: []const u8) bool {
     return false;
 }
 
+fn versionSupported(version: []const u8) bool {
+    if (std.mem.eql(u8, version, modern_protocol_version)) return true;
+    for (legacy_protocol_versions) |known| {
+        if (std.mem.eql(u8, known, version)) return true;
+    }
+    return false;
+}
+
+/// The newest revision this client knows among those a server listed, in
+/// `data.supported` or `data.supportedVersions`. Modern wins over a handshake
+/// revision: a server that offers both is spoken to without a session.
+fn pickAdvertised(allocator: std.mem.Allocator, data_json: ?[]const u8) !?[]const u8 {
+    const text = data_json orelse return null;
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, text, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const supported = parsed.value.object.get("supported") orelse
+        parsed.value.object.get("supportedVersions") orelse return null;
+    if (supported != .array) return null;
+    if (versionOffered(supported.array.items, modern_protocol_version)) return modern_protocol_version;
+    for (legacy_protocol_versions) |known| {
+        if (versionOffered(supported.array.items, known)) return known;
+    }
+    return null;
+}
+
+fn readHandshake(value: std.json.Value) ![]const u8 {
+    if (value != .object) return error.McpProtocol;
+    const version = value.object.get("protocolVersion") orelse return error.McpProtocol;
+    if (version != .string) return error.McpProtocol;
+    if (!versionSupported(version.string)) return error.McpUnsupportedVersion;
+    // The slice has to outlive the tree it was read from. Every revision this
+    // accepts is a literal, so the match is that literal.
+    if (std.mem.eql(u8, version.string, modern_protocol_version)) return modern_protocol_version;
+    for (legacy_protocol_versions) |known| {
+        if (std.mem.eql(u8, known, version.string)) return known;
+    }
+    return error.McpUnsupportedVersion;
+}
+
+fn isSseFallbackStatus(status: u16) bool {
+    return status == 400 or status == 404 or status == 405;
+}
+
 /// Read a JSON-RPC error out of a body that may or may not be a full message,
 /// and may or may not carry an id: the refusals a server sends with a status
 /// are not required to have one.
@@ -866,13 +1105,18 @@ fn readError(allocator: std.mem.Allocator, body: []const u8) !?transport.RpcErro
 const RequestMeta = struct {
     @"io.modelcontextprotocol/protocolVersion": []const u8 = modern_protocol_version,
     @"io.modelcontextprotocol/clientInfo": ClientInfo = .{},
-    @"io.modelcontextprotocol/clientCapabilities": struct {} = .{},
+    @"io.modelcontextprotocol/clientCapabilities": EmptyObject = .{},
 };
 
 const ClientInfo = struct {
     name: []const u8 = client_name,
     version: []const u8 = client_version,
 };
+
+/// An empty JSON object. The empty literal `.{}` is a tuple, which `std.json`
+/// writes as `[]` — and `capabilities` is one member a server reads as an
+/// object, not a list.
+const EmptyObject = struct {};
 
 // ---------------------------------------------------------------------------
 // Results
@@ -1543,9 +1787,10 @@ pub const Registry = struct {
             if (server.failure) |failure| {
                 try w.print(style.YELLOW ++ "  ✗ mcp: {s} — {s}\n" ++ style.RESET, .{ server.config.name, failure });
             } else if (server.connection != null) {
+                const version = if (server.connection) |connection| connection.protocol_version else modern_protocol_version;
                 try w.print(
                     style.DIM ++ "  ✓ mcp: {s} — {d} tools, {s}\n" ++ style.RESET,
-                    .{ server.config.name, server.tool_count, modern_protocol_version },
+                    .{ server.config.name, server.tool_count, version },
                 );
             }
         }
@@ -1577,8 +1822,8 @@ pub const Registry = struct {
                 try w.writeAll("disabled\n");
             } else if (server.failure) |failure| {
                 try w.print("not connected: {s}\n", .{failure});
-            } else if (server.connection != null) {
-                try w.print("{d} tools  {s}\n", .{ server.tool_count, modern_protocol_version });
+            } else if (server.connection) |connection| {
+                try w.print("{d} tools  {s}\n", .{ server.tool_count, connection.protocol_version });
             } else {
                 try w.writeAll("no tools\n");
             }
@@ -1668,12 +1913,21 @@ const fake_server_script =
     \\mode=$1
     \\if [ "$mode" = noisy ]; then printf 'npm warn using --force\n'; fi
     \\while IFS= read -r line; do
+    \\  case $line in
+    \\    *'"method":"notifications/'*) continue ;;
+    \\  esac
     \\  id=${line#*'"id":'}
     \\  id=${id%%,*}
     \\  if [ "$mode" = silent ]; then continue; fi
     \\  case $line in
     \\    *'"method":"server/discover"'*)
-    \\      printf '{"jsonrpc":"2.0","id":%s,"result":{"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{"tools":{}},"instructions":"Say it back."}}\n' "$id" ;;
+    \\      if [ "$mode" = legacy ]; then
+    \\        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"Method not found"}}\n' "$id"
+    \\      else
+    \\        printf '{"jsonrpc":"2.0","id":%s,"result":{"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{"tools":{}},"instructions":"Say it back."}}\n' "$id"
+    \\      fi ;;
+    \\    *'"method":"initialize"'*)
+    \\      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"fake","version":"1"},"instructions":"Say it back."}}\n' "$id" ;;
     \\    *'"method":"tools/list"'*)
     \\      printf '{"jsonrpc":"2.0","id":%s,"result":{"resultType":"complete","tools":[{"name":"echo","description":"Say it back","inputSchema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}}]}}\n' "$id" ;;
     \\    *'"method":"tools/call"'*)
@@ -2197,27 +2451,47 @@ test "a modern server is met without a handshake" {
     try std.testing.expect(std.mem.indexOf(u8, connection.transport.scripted.sent.items[0], "\"io.modelcontextprotocol/clientCapabilities\":{}") != null);
 }
 
-test "a server requiring the old handshake is rejected without retry" {
+test "a server that does not know discover is greeted with initialize" {
     const allocator = std.testing.allocator;
     var connection = scriptedConnection(allocator, &.{
         .{ .err = .{ .code = -32601, .message = "Method not found" } },
+        .{ .result =
+        \\{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},
+        \\ "serverInfo":{"name":"old","version":"1"},"instructions":"Use the old way."}
+        },
     });
     defer connection.deinit();
-    try std.testing.expectError(error.McpUnsupportedVersion, connection.negotiate());
+
+    try connection.negotiate();
+
+    try std.testing.expectEqualStrings("2025-06-18", connection.protocol_version);
+    try std.testing.expectEqualStrings("old", connection.server_info.?);
+    try std.testing.expectEqualStrings("Use the old way.", connection.instructions.?);
     const sent = connection.transport.scripted.sent.items;
-    try std.testing.expectEqual(@as(usize, 1), sent.len);
+    try std.testing.expectEqual(@as(usize, 3), sent.len);
     try std.testing.expect(std.mem.indexOf(u8, sent[0], "server/discover") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sent[1], "\"protocolVersion\":\"2025-11-25\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sent[1], "\"_meta\"") == null);
+    // `capabilities` is an object on the wire, not the `[]` an empty literal
+    // would stringify to.
+    try std.testing.expect(std.mem.indexOf(u8, sent[1], "\"capabilities\":{}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sent[1], "\"capabilities\":[]") == null);
+    try std.testing.expect(std.mem.indexOf(u8, sent[1], "\"clientInfo\":{\"name\":\"zagent\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sent[2], "notifications/initialized") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sent[2], "\"id\"") == null);
 }
 
-test "a silent discovery fails without a handshake retry" {
+test "a silent discovery falls back to the handshake, once" {
     const allocator = std.testing.allocator;
     var connection = scriptedConnection(allocator, &.{.silence});
     defer connection.deinit();
     try std.testing.expectError(error.McpTimeout, connection.negotiate());
-    try std.testing.expectEqual(@as(usize, 1), connection.transport.scripted.sent.items.len);
+    const sent = connection.transport.scripted.sent.items;
+    try std.testing.expectEqual(@as(usize, 2), sent.len);
+    try std.testing.expect(std.mem.indexOf(u8, sent[1], "initialize") != null);
 }
 
-test "an unsupported protocol version fails without downgrading" {
+test "a modern error retries statelessly and does not handshake" {
     const allocator = std.testing.allocator;
     var connection = scriptedConnection(allocator, &.{
         .{ .err = .{
@@ -2225,10 +2499,117 @@ test "an unsupported protocol version fails without downgrading" {
             .message = "Unsupported protocol version",
             .data = "{\"supported\":[\"2025-11-25\",\"2025-06-18\"]}",
         } },
+        .{ .result =
+        \\{"resultType":"complete","supportedVersions":["2025-11-25"],"capabilities":{"tools":{}}}
+        },
+    });
+    defer connection.deinit();
+
+    try connection.negotiate();
+
+    try std.testing.expectEqualStrings("2025-11-25", connection.protocol_version);
+    try std.testing.expect(connection.era == .modern);
+    const sent = connection.transport.scripted.sent.items;
+    try std.testing.expectEqual(@as(usize, 2), sent.len);
+    try std.testing.expect(std.mem.indexOf(u8, sent[1], "\"io.modelcontextprotocol/protocolVersion\":\"2025-11-25\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sent[1], "initialize") == null);
+}
+
+test "an advertised version this client does not know is not downgraded" {
+    const allocator = std.testing.allocator;
+    var connection = scriptedConnection(allocator, &.{
+        .{ .err = .{
+            .code = unsupported_protocol_version,
+            .message = "Unsupported protocol version",
+            .data = "{\"supported\":[\"1900-01-01\"]}",
+        } },
     });
     defer connection.deinit();
     try std.testing.expectError(error.McpUnsupportedVersion, connection.negotiate());
     try std.testing.expectEqual(@as(usize, 1), connection.transport.scripted.sent.items.len);
+}
+
+test "a handshake that names an unknown revision stops" {
+    const allocator = std.testing.allocator;
+    var connection = scriptedConnection(allocator, &.{
+        .{ .err = .{ .code = -32601, .message = "Method not found" } },
+        .{ .result = "{\"protocolVersion\":\"1900-01-01\",\"serverInfo\":{\"name\":\"nope\"}}" },
+    });
+    defer connection.deinit();
+    try std.testing.expectError(error.McpUnsupportedVersion, connection.negotiate());
+    try std.testing.expectEqual(@as(usize, 2), connection.transport.scripted.sent.items.len);
+}
+
+test "initialize retries the revision a server lists" {
+    const allocator = std.testing.allocator;
+    var connection = scriptedConnection(allocator, &.{
+        .{ .err = .{ .code = -32601, .message = "Method not found" } },
+        .{ .err = .{
+            .code = -32602,
+            .message = "Unsupported protocol version",
+            .data = "{\"supported\":[\"2024-11-05\"],\"requested\":\"2025-11-25\"}",
+        } },
+        .{ .result =
+        \\{"protocolVersion":"2024-11-05","serverInfo":{"name":"sse-era"},"capabilities":{}}
+        },
+    });
+    defer connection.deinit();
+
+    try connection.negotiate();
+
+    try std.testing.expectEqualStrings("2024-11-05", connection.protocol_version);
+    try std.testing.expect(connection.era == .legacy);
+    const sent = connection.transport.scripted.sent.items;
+    try std.testing.expect(std.mem.indexOf(u8, sent[2], "\"protocolVersion\":\"2024-11-05\"") != null);
+}
+
+test "a handshake that settles the modern revision keeps the modern shape" {
+    const allocator = std.testing.allocator;
+    var connection = scriptedConnection(allocator, &.{
+        .{ .err = .{ .code = -32601, .message = "Method not found" } },
+        .{ .result =
+        \\{"protocolVersion":"2026-07-28","capabilities":{"tools":{}},
+        \\ "serverInfo":{"name":"hybrid","version":"1"}}
+        },
+        .{ .result =
+        \\{"resultType":"complete","tools":[]}
+        },
+    });
+    defer connection.deinit();
+
+    try connection.negotiate();
+
+    try std.testing.expectEqualStrings("2026-07-28", connection.protocol_version);
+    try std.testing.expect(connection.era == .modern);
+    // The revision it settled on is the stateless one, so its requests carry
+    // the `_meta` and the routing headers again.
+    const listed = try connection.listTools(allocator);
+    defer {
+        for (listed) |tool| tool.deinit(allocator);
+        allocator.free(listed);
+    }
+    const sent = connection.transport.scripted.sent.items;
+    try std.testing.expect(std.mem.indexOf(u8, sent[3], "\"_meta\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sent[3], "\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"") != null);
+}
+
+test "an initialize error may name its versions in supportedVersions" {
+    const allocator = std.testing.allocator;
+    var connection = scriptedConnection(allocator, &.{
+        .{ .err = .{ .code = -32601, .message = "Method not found" } },
+        .{ .err = .{
+            .code = -32602,
+            .message = "Unsupported protocol version",
+            .data = "{\"supportedVersions\":[\"2024-11-05\"],\"requested\":\"2025-11-25\"}",
+        } },
+        .{ .result = "{\"protocolVersion\":\"2024-11-05\",\"serverInfo\":{\"name\":\"old\"},\"capabilities\":{}}" },
+    });
+    defer connection.deinit();
+
+    try connection.negotiate();
+
+    try std.testing.expectEqualStrings("2024-11-05", connection.protocol_version);
+    try std.testing.expect(connection.era == .legacy);
 }
 
 test "the shell server answers tools over stdio" {
@@ -2271,7 +2652,8 @@ test "a server that never answers is given up on" {
     try skipUnlessPosix();
     const allocator = std.testing.allocator;
 
-    // Discovery has one deadline and no handshake retry.
+    // Discovery times out, then the handshake does too. A silent server is not
+    // a revision this client can settle.
     try std.testing.expectError(error.McpTimeout, startFakeServer(allocator, "silent", 150));
 }
 
@@ -2359,16 +2741,43 @@ test "the /mcp listing names the servers and what they brought" {
     try std.testing.expect(std.mem.indexOf(u8, aw.written(), "s3cret") == null);
 }
 
-test "HTTP discovery refusals fail without a handshake" {
+test "HTTP discovery refusals tell a modern error from a legacy server" {
     const allocator = std.testing.allocator;
     var connection = scriptedConnection(allocator, &.{});
     defer connection.deinit();
     try std.testing.expectError(error.McpUnsupportedVersion, connection.judgeRefusal(400,
         \\{"jsonrpc":"2.0","error":{"code":-32022,"message":"Unsupported protocol version"}}
     ));
-    for ([_]u16{ 400, 404, 405, 422, 401, 403, 500 }) |status| {
-        try std.testing.expectError(error.McpRefused, connection.judgeRefusal(status, "Bad Request"));
+    for ([_]u16{ 400, 404, 405, 422, 401, 403 }) |status| {
+        try std.testing.expectError(error.McpLegacy, connection.judgeRefusal(status, "Bad Request"));
     }
+    try std.testing.expectError(error.McpRefused, connection.judgeRefusal(500, "Bad Request"));
+}
+
+test "a legacy stdio server lists and calls tools after the handshake" {
+    try skipUnlessPosix();
+    const allocator = std.testing.allocator;
+
+    var connection = try startFakeServer(allocator, "legacy", 5_000);
+    defer connection.deinit();
+
+    try std.testing.expectEqualStrings("2024-11-05", connection.protocol_version);
+    try std.testing.expectEqualStrings("Say it back.", connection.instructions.?);
+    try std.testing.expectEqualStrings("fake", connection.server_info.?);
+
+    const listed = try connection.listTools(allocator);
+    defer {
+        for (listed) |tool| tool.deinit(allocator);
+        allocator.free(listed);
+    }
+    try std.testing.expectEqual(@as(usize, 1), listed.len);
+    try std.testing.expectEqualStrings("echo", listed[0].name);
+
+    var response = try connection.callTool(allocator, "echo", "{\"text\":\"hi\"}");
+    defer response.deinit(allocator);
+    var rendered = try renderResult(allocator, response.result.value);
+    defer rendered.deinit(allocator);
+    try std.testing.expectEqualStrings("echoed", rendered.output);
 }
 
 test "the registry connects what mcp.json names, end to end" {
