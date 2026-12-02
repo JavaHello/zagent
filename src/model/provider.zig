@@ -52,6 +52,9 @@ pub const Provider = enum {
     /// Anthropic's own API, speaking the Messages API.
     anthropic,
     codex,
+    /// Grok's own API with a subscription signed in through the device-code
+    /// flow, speaking the Responses API. See docs/grok.md.
+    grok,
     /// Any endpoint implementing the OpenAI Responses API — Alibaba Cloud
     /// Model Studio (百炼), Moonshot, Zhipu, a local vLLM server, and so on.
     /// The vendor, and therefore the base URL, is unknown here: the preset
@@ -108,6 +111,11 @@ pub const Provider = enum {
                 .base_url = @import("codex_auth.zig").base_url,
                 .model = "gpt-5.4",
                 .api_key_env = "ZAGENT_CODEX_UNUSED_API_KEY",
+            },
+            .grok => .{
+                .base_url = @import("grok_auth.zig").base_url,
+                .model = "grok-4",
+                .api_key_env = "ZAGENT_GROK_UNUSED_API_KEY",
             },
             .deepseek => .{
                 .base_url = "https://api.deepseek.com",
@@ -179,6 +187,13 @@ test "provider specs" {
     try std.testing.expectEqualStrings("https://api.deepseek.com", deepseek.base_url);
     try std.testing.expectEqualStrings("deepseek-flash", deepseek.model);
     try std.testing.expectEqualStrings("DEEPSEEK_API_KEY", deepseek.api_key_env);
+
+    // The Grok preset speaks the Responses API against xAI, signed in by
+    // device code instead of an API key.
+    const grok = Provider.grok.spec();
+    try std.testing.expectEqualStrings("https://api.x.ai/v1", grok.base_url);
+    try std.testing.expectEqualStrings("grok-4", grok.model);
+    try std.testing.expectEqual(Protocol.responses, grok.protocol);
 
     // The openai preset must stay byte-identical to the built-in defaults so
     // that selecting it is a no-op.

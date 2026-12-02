@@ -145,7 +145,8 @@ pub fn main(init: std.process.Init) !void {
             "  --version           Show version\n" ++
             "  --resume [<id>]     Resume a saved session; without an ID, choose one\n" ++
             (if (debug.enabled) DEBUG_FLAGS else "") ++
-            "  login / logout      Sign in with ChatGPT / remove local credentials\n" ++
+            "  login / logout      Sign in a subscription and back out; `zagent login\n" ++
+            "                      [codex|grok]` picks one, AI_PROVIDER=grok does too\n" ++
             "  models              List models for the selected provider\n\n" ++
             "AI_PROVIDER=deepseek  Use DEEPSEEK_API_KEY\n" ++
             "AI_PROVIDER=openai-compatible  Any Responses-compatible vendor; set AI_URL and AI_MODEL.\n" ++
@@ -175,16 +176,38 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    if (args.items.len == 2 and (std.mem.eql(u8, args.items[1], "login") or std.mem.eql(u8, args.items[1], "logout"))) {
-        const auth = @import("model/codex_auth.zig");
-        const auth_path = try auth.path(allocator, env);
-        defer allocator.free(auth_path);
-        if (std.mem.eql(u8, args.items[1], "login")) {
-            try auth.login(allocator, io, auth_path);
-        } else {
-            try auth.logout(io, auth_path);
+    if ((args.items.len == 2 or args.items.len == 3) and (std.mem.eql(u8, args.items[1], "login") or std.mem.eql(u8, args.items[1], "logout"))) {
+        const action = args.items[1];
+        // The sign-in to act on: named by the argument, chosen by AI_PROVIDER
+        // when it says `grok`, and `codex` otherwise — which is what a bare
+        // `zagent login` has always done.
+        const named: []const u8 = if (args.items.len == 3) args.items[2] else blk: {
+            if (env.get("AI_PROVIDER")) |value| {
+                if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, value, " \t\r\n"), "grok")) break :blk "grok";
+            }
+            break :blk "codex";
+        };
+        const is_login = std.mem.eql(u8, action, "login");
+        if (std.mem.eql(u8, named, "codex")) {
+            const auth = @import("model/codex_auth.zig");
+            const auth_path = try auth.path(allocator, env);
+            defer allocator.free(auth_path);
+            if (is_login) try auth.login(allocator, io, auth_path) else try auth.logout(io, auth_path);
+            return;
         }
-        return;
+        if (std.mem.eql(u8, named, "grok")) {
+            const auth = @import("model/grok_auth.zig");
+            const auth_path = try auth.path(allocator, env);
+            defer allocator.free(auth_path);
+            if (is_login) {
+                const issuer = try auth.issuerOf(allocator, env);
+                defer allocator.free(issuer);
+                try auth.login(allocator, io, auth_path, issuer);
+            } else try auth.logout(io, auth_path);
+            return;
+        }
+        try printToStderr(allocator, io, "Usage: zagent {s} [codex|grok]\n  Signs in the ChatGPT or the Grok subscription on this machine. Without a\n  name, AI_PROVIDER selects it when it says `grok`; `codex` is the default.\n", .{action});
+        std.process.exit(1);
     }
 
     // Trust must precede state loading, API requests and local MCP startup.
@@ -815,7 +838,9 @@ fn writeHeader(
     }
     try writeOut(screen, stdout, io, DIM ++ "  Enter to send, Shift+Enter for newline, Ctrl+Z to suspend, Ctrl+D to exit. /help for commands.\n\n" ++ RESET);
 
-    if (config.api_key.len == 0 and config.provider != .codex) {
+    // The subscription presets sign in instead of carrying a key, so an empty
+    // one is expected for them rather than a thing to warn about.
+    if (config.api_key.len == 0 and config.provider != .codex and config.provider != .grok) {
         // Name the variable that actually applies, so a provider user is not
         // told to export a key for some other service.
         const key_var = if (config.provider) |selected| selected.spec().api_key_env else "OPENAI_API_KEY";

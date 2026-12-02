@@ -537,6 +537,12 @@ pub const Config = struct {
     /// the Responses API, the only protocol there was before this choice.
     protocol: provider.Protocol = .responses,
     codex_auth_path: ?[]const u8 = null,
+    /// The Grok subscription's device-code credentials, and where they were
+    /// signed in against and where their usage is read from. Only set for the
+    /// `grok` preset, which authenticates with them instead of an API key.
+    grok_auth_path: ?[]const u8 = null,
+    grok_auth_issuer: ?[]const u8 = null,
+    grok_quota_url: ?[]const u8 = null,
     /// Whether to record a debug trace and render its report. `--debug` on the
     /// command line turns it on as well; nothing here can turn it off.
     debug: bool = false,
@@ -559,11 +565,23 @@ pub const Config = struct {
             if (!std.mem.eql(u8, config.base_url, @import("codex_auth.zig").base_url)) return error.CodexEndpointMustBeOfficial;
             config.codex_auth_path = try @import("codex_auth.zig").path(allocator, env);
         }
+        if (config.provider == .grok) {
+            // The subscription credentials are Grok's own: sending them to a
+            // host the user did not choose would leak the sign-in, so the
+            // endpoint is the official one or a startup error.
+            if (!std.mem.eql(u8, config.base_url, @import("grok_auth.zig").base_url)) return error.GrokEndpointMustBeOfficial;
+            config.grok_auth_path = try @import("grok_auth.zig").path(allocator, env);
+            config.grok_auth_issuer = try @import("grok_auth.zig").issuerOf(allocator, env);
+            config.grok_quota_url = try @import("grok_auth.zig").quotaURLOf(allocator, env);
+        }
         return config;
     }
 
     pub fn deinit(self: Config) void {
         if (self.codex_auth_path) |path| self.allocator.free(path);
+        if (self.grok_auth_path) |path| self.allocator.free(path);
+        if (self.grok_auth_issuer) |value| self.allocator.free(value);
+        if (self.grok_quota_url) |value| self.allocator.free(value);
         if (self.web_search_url) |value| self.allocator.free(value);
         if (self.web_search_key) |value| self.allocator.free(value);
         if (self.web_fetch_url) |value| self.allocator.free(value);

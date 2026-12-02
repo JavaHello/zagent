@@ -56,8 +56,9 @@ between runs.
   it. [Debug tracing](docs/debug.md)
 - **Provider presets** — `openai`, `deepseek` and `openai-compatible` for the
   Responses API, `anthropic` and `anthropic-compatible` for the Anthropic
-  Messages API, and `codex` for a ChatGPT subscription.
-  [Providers](docs/providers.md) · [ChatGPT / Codex](docs/codex.md)
+  Messages API, `codex` for a ChatGPT subscription, and `grok` for a Grok
+  subscription signed in through the device-code flow.
+  [Providers](docs/providers.md) · [ChatGPT / Codex](docs/codex.md) · [Grok](docs/grok.md)
 - **Markdown rendering and ANSI colour** — styled in a terminal, raw markdown
   when piped. [Rendering](docs/ui.md#rendering)
 
@@ -120,6 +121,7 @@ are in [Configuration](docs/configuration.md). Start with a copy of
 | `openai-compatible`    | `responses` | *(set with `AI_URL`)*       | *(set with `AI_MODEL`)* | `AI_KEY`      |
 | `anthropic-compatible` | `messages`  | *(set with `AI_URL`)*       | *(set with `AI_MODEL`)* | `AI_KEY`      |
 | `codex`                | `responses` | ChatGPT backend             | `gpt-5.4`          | — (`zagent login`) |
+| `grok`                 | `responses` | xAI Responses API           | `grok-4`           | — (`zagent login grok`) |
 
 An explicit `AI_URL`, `AI_MODEL` or key always wins over the preset, and
 `AI_PROVIDER` unset is autodetected from the exported keys. Details, including
@@ -184,6 +186,7 @@ before pointing it at anything unfamiliar.
 | [Configuration](docs/configuration.md) | Config file, environment variables, output budget, retries |
 | [Providers](docs/providers.md) | Presets, autodetection, Responses- and Messages-compatible endpoints |
 | [ChatGPT / Codex](docs/codex.md) | Subscription login, models, quotas, credentials |
+| [Grok](docs/grok.md) | Subscription login, models, quotas, credentials |
 | [Interface](docs/ui.md) | Full-screen session, commands, history, popups, menus, rendering |
 | [The agent loop](docs/agent-loop.md) | Tool chaining, completion, how a turn ends |
 | [Tools](docs/tools.md) | The built-in tool set and the result limits |

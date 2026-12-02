@@ -4,6 +4,7 @@
 const std = @import("std");
 const search_tools = @import("../tools/mod.zig");
 const codex_auth = @import("codex_auth.zig");
+const grok_auth = @import("grok_auth.zig");
 const trace_mod = @import("../debug/trace.zig");
 const anthropic = @import("anthropic.zig");
 const provider = @import("provider.zig");
@@ -614,6 +615,12 @@ pub const Client = struct {
     http_client: std.http.Client,
     api_key: []const u8,
     codex_auth_path: ?[]const u8 = null,
+    /// The Grok subscription's sign-in: where its device-code credentials
+    /// live, the accounts service that issued them, and where their usage is
+    /// read from. Set only for the `grok` preset, in place of an API key.
+    grok_auth_path: ?[]const u8 = null,
+    grok_auth_issuer: ?[]const u8 = null,
+    grok_quota_url: ?[]const u8 = null,
     /// Standard Responses reasoning effort, sent as the outer-level
     /// `reasoning.effort` for every provider, not only for Codex.
     reasoning_effort: ?[]const u8 = null,
@@ -636,6 +643,7 @@ pub const Client = struct {
     /// Borrowed from Config, with the same lifetime as model and the fields above.
     prompt_cache_retention: ?[]const u8 = null,
     credentials: ?codex_auth.Credentials = null,
+    grok_credentials: ?grok_auth.Credentials = null,
     base_url: []const u8,
     model: []const u8,
     max_tokens: u32,
@@ -734,6 +742,9 @@ pub const Client = struct {
             .http_client = .{ .allocator = allocator, .io = io },
             .api_key = config.api_key,
             .codex_auth_path = config.codex_auth_path,
+            .grok_auth_path = config.grok_auth_path,
+            .grok_auth_issuer = config.grok_auth_issuer,
+            .grok_quota_url = config.grok_quota_url,
             .reasoning_effort = config.reasoning_effort,
             .reasoning_summary = switch (config.provider orelse .openai) {
                 .openai, .codex => true,
@@ -753,6 +764,15 @@ pub const Client = struct {
         };
     }
 
+    /// The token a request is signed with: the access token of whichever
+    /// subscription this client signed in to, or the configured API key when
+    /// it signed in to none.
+    fn requestKey(self: *Client) []const u8 {
+        if (self.credentials) |credentials| return credentials.parsed.value.access_token;
+        if (self.grok_credentials) |credentials| return credentials.parsed.value.access_token;
+        return self.api_key;
+    }
+
     /// The credentials this request is sent with, read from the file only
     /// when what the client already holds cannot be sent as it is.
     ///
@@ -765,15 +785,26 @@ pub const Client = struct {
     /// with `reauthenticate`, which reads the file itself whatever the
     /// cache says.
     fn authenticate(self: *Client) !void {
-        const path = self.codex_auth_path orelse return;
-        if (self.credentials) |credentials| {
+        if (self.codex_auth_path) |path| {
+            if (self.credentials) |credentials| {
+                if (credentials.expires_at) |expiration| {
+                    if (expiration > std.Io.Timestamp.now(self.io, .real).toSeconds() + 60) return;
+                }
+            }
+            const credentials = try codex_auth.load(self.allocator, self.io, path);
+            if (self.credentials) |previous| previous.deinit(self.allocator);
+            self.credentials = credentials;
+            return;
+        }
+        const path = self.grok_auth_path orelse return;
+        if (self.grok_credentials) |credentials| {
             if (credentials.expires_at) |expiration| {
                 if (expiration > std.Io.Timestamp.now(self.io, .real).toSeconds() + 60) return;
             }
         }
-        const credentials = try codex_auth.load(self.allocator, self.io, path);
-        if (self.credentials) |previous| previous.deinit(self.allocator);
-        self.credentials = credentials;
+        const credentials = try grok_auth.load(self.allocator, self.io, path, self.grok_auth_issuer orelse grok_auth.default_issuer);
+        if (self.grok_credentials) |previous| previous.deinit(self.allocator);
+        self.grok_credentials = credentials;
     }
 
     /// Trade the token the backend has just refused for a new one.
@@ -783,14 +814,24 @@ pub const Client = struct {
     /// survives the refresh is the end of the sign-in, and says so instead of
     /// leaving the 401 as the last word.
     fn reauthenticate(self: *Client) !void {
-        const path = self.codex_auth_path orelse return;
-        const rejected = if (self.credentials) |credentials| credentials.parsed.value.access_token else return;
-        const credentials = codex_auth.refresh(self.allocator, self.io, path, rejected) catch |err| {
-            self.setHttpError("Codex sign-in expired and could not be refreshed: run `zagent login`");
+        if (self.codex_auth_path) |path| {
+            const rejected = if (self.credentials) |credentials| credentials.parsed.value.access_token else return;
+            const credentials = codex_auth.refresh(self.allocator, self.io, path, rejected) catch |err| {
+                self.setHttpError("Codex sign-in expired and could not be refreshed: run `zagent login`");
+                return err;
+            };
+            if (self.credentials) |previous| previous.deinit(self.allocator);
+            self.credentials = credentials;
+            return;
+        }
+        const path = self.grok_auth_path orelse return;
+        const rejected = if (self.grok_credentials) |credentials| credentials.parsed.value.access_token else return;
+        const credentials = grok_auth.refresh(self.allocator, self.io, path, self.grok_auth_issuer orelse grok_auth.default_issuer, rejected) catch |err| {
+            self.setHttpError("Grok sign-in expired and could not be refreshed: run `zagent login grok`");
             return err;
         };
-        if (self.credentials) |previous| previous.deinit(self.allocator);
-        self.credentials = credentials;
+        if (self.grok_credentials) |previous| previous.deinit(self.allocator);
+        self.grok_credentials = credentials;
     }
 
     /// Whether a failed request is one where a fresh token is worth spending.
@@ -798,7 +839,7 @@ pub const Client = struct {
     /// credentials this client can refresh.
     fn shouldReauthenticate(self: *Client, err: anyerror, retried: bool) bool {
         if (retried or err != error.ApiError) return false;
-        if (self.codex_auth_path == null) return false;
+        if (self.codex_auth_path == null and self.grok_auth_path == null) return false;
         const status = self.last_status orelse return false;
         return @backingInt(status) == 401;
     }
@@ -869,14 +910,14 @@ pub const Client = struct {
     }
     pub fn listModels(self: *Client) ![]u8 {
         try self.authenticate();
-        const key = if (self.credentials) |c| c.parsed.value.access_token else self.api_key;
+        const key = self.requestKey();
         var wire = try self.buildWire(key, .models);
         defer wire.deinit(self.allocator);
         // The Codex backend is the one the CLI's version is sent to, and it
         // will not answer without it: the list it returns is the models whose
         // own minimum version this client satisfies.
         const version = self.codex_client_version orelse codex_auth.client_version;
-        const url = if (self.credentials != null)
+        const url = if (self.codex_auth_path != null)
             try modelsUrl(self.allocator, wire.url, version)
         else
             try self.allocator.dupe(u8, wire.url);
@@ -899,6 +940,7 @@ pub const Client = struct {
     /// starts, so the counts the spinner shows belong to this query only.
     /// Query subscription limits without making a model request.
     pub fn quotaStatus(self: *Client) ![]u8 {
+        if (self.grok_auth_path != null) return self.grokQuotaStatus();
         if (self.codex_auth_path == null) return self.allocator.dupe(u8, "Account quota: unavailable for this provider; check its billing dashboard.\n");
         try self.authenticate();
         const credentials = self.credentials.?;
@@ -916,6 +958,38 @@ pub const Client = struct {
         if (result.status == .unauthorized) return error.CodexLoginRequired;
         if (result.status != .ok) return error.QuotaRequestFailed;
         return @import("status.zig").formatQuota(self.allocator, out.written());
+    }
+
+    /// The Grok subscription's credit usage, straight from the billing
+    /// backend the CLI proxy fronts. No model request is made; a lookup that
+    /// fails does not interrupt the conversation.
+    fn grokQuotaStatus(self: *Client) ![]u8 {
+        try self.authenticate();
+        const credentials = self.grok_credentials orelse return error.GrokLoginRequired;
+        const bearer = try std.fmt.allocPrint(self.allocator, "Bearer {s}", .{credentials.parsed.value.access_token});
+        defer self.allocator.free(bearer);
+        var extra: std.ArrayList(std.http.Header) = .empty;
+        defer extra.deinit(self.allocator);
+        // The proxy identifies the client beside the token and takes the
+        // subject the sign-in answered with.
+        try extra.append(self.allocator, .{ .name = "X-XAI-Token-Auth", .value = "xai-grok-cli" });
+        try extra.append(self.allocator, .{ .name = "x-grok-client-version", .value = "zagent" });
+        if (credentials.user_id.len > 0)
+            try extra.append(self.allocator, .{ .name = "x-userid", .value = credentials.user_id });
+        const headers = try extra.toOwnedSlice(self.allocator);
+        defer self.allocator.free(headers);
+        var out: std.Io.Writer.Allocating = .init(self.allocator);
+        defer out.deinit();
+        const result = try self.http_client.fetch(.{
+            .location = .{ .url = self.grok_quota_url orelse grok_auth.quota_url },
+            .headers = .{ .authorization = .{ .override = bearer } },
+            .extra_headers = headers,
+            .redirect_behavior = .unhandled,
+            .response_writer = &out.writer,
+        });
+        if (result.status == .unauthorized) return error.GrokLoginRequired;
+        if (result.status != .ok) return error.QuotaRequestFailed;
+        return @import("status.zig").formatGrokQuota(self.allocator, out.written());
     }
 
     pub fn resetTokenCounters(self: *Client) void {
@@ -994,6 +1068,7 @@ pub const Client = struct {
     pub fn deinit(self: *Client) void {
         if (self.http_error) |message| self.allocator.free(message);
         if (self.credentials) |credentials| credentials.deinit(self.allocator);
+        if (self.grok_credentials) |credentials| credentials.deinit(self.allocator);
         if (self.tools_cache) |*cache| cache.deinit();
         if (self.items_cache) |*cache| cache.deinit();
         self.http_client.deinit();
@@ -1109,7 +1184,7 @@ pub const Client = struct {
 
         var retried = false;
         while (true) {
-            const key = if (self.credentials) |c| c.parsed.value.access_token else self.api_key;
+            const key = self.requestKey();
             var wire = try self.buildWire(key, .request);
             const attempt = self.performResponseStream(&wire, req_json, sink);
             wire.deinit(self.allocator);

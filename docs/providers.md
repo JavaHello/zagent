@@ -16,6 +16,7 @@ protocol that goes with them. Anything you set explicitly wins over the preset.
 | `openai-compatible`    | `responses` | *(set with `AI_URL`)*       | *(set with `AI_MODEL`)* | `AI_KEY`      |
 | `anthropic-compatible` | `messages`  | *(set with `AI_URL`)*       | *(set with `AI_MODEL`)* | `AI_KEY`      |
 | `codex`                | `responses` | ChatGPT backend (see [ChatGPT / Codex](codex.md)) | `gpt-5.4` | — (`zagent login`) |
+| `grok`                 | `responses` | xAI Responses API (see [Grok](grok.md)) | `grok-4` | — (`zagent login grok`) |
 
 An unknown provider name is a startup error rather than a silent fallback, and
 the message lists the valid names.
@@ -60,6 +61,9 @@ Three deliberate details:
   variable must not move the endpoint out from under it.
 - `AI_KEY` alone never selects a provider. The endpoint stays the OpenAI
   default.
+- The two subscription presets, `codex` and `grok`, are never autodetected
+  either: they are chosen with `AI_PROVIDER` or `zagent login [codex|grok]`,
+  and a shell that exports neither key is not a reason to guess one.
 
 ## Any Responses-compatible endpoint
 
@@ -210,7 +214,12 @@ A reply cut off by `max_tokens` is read like a truncated Responses reply: its
 text is kept and continued, and a tool call whose arguments were still arriving
 is dropped rather than executed or replayed.
 
-## ChatGPT subscription
+## Subscription logins
 
 The `codex` preset uses the ChatGPT backend with a device-code login instead of
-an API key; it has its own page: [ChatGPT / Codex](codex.md).
+an API key; it has its own page: [ChatGPT / Codex](codex.md). The `grok` preset
+does the same with a Grok subscription (SuperGrok, or the Grok that comes with
+X Premium+) against the xAI Responses API: [Grok](grok.md). Neither takes a
+custom `AI_URL` or an `AI_KEY` — the credential is the sign-in itself — and
+neither is autodetected; `AI_PROVIDER` or `zagent login [codex|grok]` chooses
+between them.

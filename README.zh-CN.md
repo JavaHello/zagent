@@ -46,8 +46,9 @@
   [调试追踪（英文）](docs/debug.md)
 - **服务商预设** — `openai`、`deepseek` 与面向任意 Responses 兼容厂商的
   `openai-compatible`，面向 Anthropic Messages API 的 `anthropic` 和
-  `anthropic-compatible`，以及用 ChatGPT 订阅的 `codex`。
-  [服务商](docs/providers.md) · [ChatGPT / Codex](docs/codex.md)
+  `anthropic-compatible`，以及用 ChatGPT 订阅的 `codex`、用 Grok 订阅（设备码
+  登录）的 `grok`。
+  [服务商](docs/providers.md) · [ChatGPT / Codex](docs/codex.md) · [Grok（英文）](docs/grok.md)
 - **Markdown 渲染与 ANSI 颜色** — 终端里渲染，管道输出保留原始 Markdown。
   [渲染](docs/ui.md#rendering)
 
@@ -109,6 +110,7 @@ zagent
 | `openai-compatible` | `responses` | 由 `AI_URL` 指定 | 由 `AI_MODEL` 指定 | `AI_KEY` |
 | `anthropic-compatible` | `messages` | 由 `AI_URL` 指定 | 由 `AI_MODEL` 指定 | `AI_KEY` |
 | `codex` | `responses` | ChatGPT 后端 | `gpt-5.4` | 无需（`zagent login`） |
+| `grok` | `responses` | xAI Responses API | `grok-4` | 无需（`zagent login grok`） |
 
 显式设置的 `AI_URL`、`AI_MODEL` 和 key 总是覆盖预设；未设置 `AI_PROVIDER` 时按
 已导出的 key 自动选择。自动选择规则和两种协议的用法见
@@ -167,6 +169,7 @@ Enter 提交，Shift+Enter 换行（终端不上报时用 Ctrl+J），`Ctrl+Z` �
 | [Configuration](docs/configuration.md) | 配置文件、环境变量、输出预算、重试 |
 | [Providers](docs/providers.md) | 预设、自动选择、Responses 与 Messages 兼容端点 |
 | [ChatGPT / Codex](docs/codex.md) | 订阅登录、模型、额度、凭据 |
+| [Grok](docs/grok.md) | 订阅登录、模型、额度、凭据（英文） |
 | [Interface](docs/ui.md) | 全屏会话、命令、历史、补全、菜单、渲染 |
 | [The agent loop](docs/agent-loop.md) | 工具链、完成判断、轮次如何结束 |
 | [Tools](docs/tools.md) | 内置工具集合与结果长度限制 |
