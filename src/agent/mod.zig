@@ -460,6 +460,14 @@ pub const Agent = struct {
         try printFmt(file, self.io, self.allocator, fmt, args);
     }
 
+    /// One diagnostic line: what `emit` writes, but a terminal that will not
+    /// take it is never a reason to end the turn. The work and the answer are
+    /// what a turn is for; a status line is best-effort, and a failed write of
+    /// one is not even worth another line of its own.
+    fn emitBestEffort(self: *Agent, file: std.Io.File, comptime fmt: []const u8, args: anytype) void {
+        self.emit(file, fmt, args) catch {};
+    }
+
     /// Clear conversation history (keeps the system prompt).
     pub fn clearHistory(self: *Agent) void {
         // The ids of the runs this conversation started do not survive it. A
@@ -498,11 +506,28 @@ pub const Agent = struct {
             const message = self.history.items[index];
             if (std.mem.eql(u8, message.role, "assistant")) {
                 if (message.tool_calls) |calls| {
-                    if (calls.len > 0) return index;
+                    if (calls.len > 0 and !allAnswered(self.history.items[index + 1 ..], calls)) return index;
                 }
             }
         }
         return self.history.items.len;
+    }
+
+    /// Whether every call has a tool message answering it among `messages`.
+    fn allAnswered(messages: []const Message, calls: []const ToolCallData) bool {
+        for (calls) |call| {
+            var answered = false;
+            for (messages) |message| {
+                if (message.tool_call_id) |id| {
+                    if (std.mem.eql(u8, id, call.id)) {
+                        answered = true;
+                        break;
+                    }
+                }
+            }
+            if (!answered) return false;
+        }
+        return true;
     }
 
     /// Replace the settled conversation — every message after the system prompt
@@ -691,19 +716,7 @@ pub const Agent = struct {
         while (index > 0) {
             index -= 1;
             const calls = self.history.items[index].tool_calls orelse continue;
-            for (calls) |call| {
-                var answered = false;
-                for (self.history.items[index + 1 ..]) |message| {
-                    if (message.tool_call_id) |id| {
-                        if (std.mem.eql(u8, id, call.id)) {
-                            answered = true;
-                            break;
-                        }
-                    }
-                }
-                if (!answered) return true;
-            }
-            return false;
+            return !allAnswered(self.history.items[index + 1 ..], calls);
         }
         return false;
     }
@@ -941,7 +954,7 @@ pub const Agent = struct {
         }
 
         try self.appendUserMessage(aw.written());
-        try self.emit(std.Io.File.stderr(), DIM ++ "  ↳ guidance from the terminal added to this task\n" ++ RESET, .{});
+        self.emitBestEffort(std.Io.File.stderr(), DIM ++ "  ↳ guidance from the terminal added to this task\n" ++ RESET, .{});
         if (self.trace) |trace| trace.note(self.traceCtx(), "info", "guidance typed while the task ran was added to this request");
         self.checkpoint();
         return true;
@@ -968,7 +981,7 @@ pub const Agent = struct {
         self.terminal_title.update("ready", self.current_task);
         const elapsed_ms = self.query_started.?.untilNow(self.io, .awake).toMilliseconds();
         const counts = self.client.tokenCounts();
-        try self.emit(std.Io.File.stderr(), DIM ++ "  Worked for {d}.{d}s · in {d} (cached {d}, {s}; cache reports {d}/{d}) · out {d} (reasoning {d}) · total {d} tokens · usage {d}/{d} calls\n" ++ RESET, .{
+        self.emitBestEffort(std.Io.File.stderr(), DIM ++ "  Worked for {d}.{d}s · in {d} (cached {d}, {s}; cache reports {d}/{d}) · out {d} (reasoning {d}) · total {d} tokens · usage {d}/{d} calls\n" ++ RESET, .{
             @divTrunc(elapsed_ms, 1000),
             @divTrunc(@mod(elapsed_ms, 1000), 100),
             counts.input,
@@ -984,7 +997,7 @@ pub const Agent = struct {
         });
         try self.checkInterrupted();
         // The final answer settles the turn; its text is not a status protocol.
-        try self.emit(std.Io.File.stderr(), BOLD ++ GREEN ++ "  ✓ Turn finished" ++ RESET ++ "\n", .{});
+        self.emitBestEffort(std.Io.File.stderr(), BOLD ++ GREEN ++ "  ✓ Turn finished" ++ RESET ++ "\n", .{});
     }
 
     /// The task as the model receives it: a `$name` for an installed skill is
@@ -1207,9 +1220,11 @@ pub const Agent = struct {
     /// report; the grace after that is for that report, not for more work, and
     /// a child that misses it is stopped where it stands.
     ///
-    /// A command that is already running is never cut short, because a report
-    /// that claims a check it did not finish is worse than a report that
-    /// arrives late.
+    /// The deadline itself never cuts a command short: the child is asked at
+    /// its next request boundary, because a report that claims a check it did
+    /// not finish is worse than a report that arrives late. It is the run
+    /// being stopped outright — Esc, or the grace running out — that reaches
+    /// into a running command and kills it, partial output and all.
     pub fn waitRun(self: *Agent, run: *Run, self_check_seconds: u32, deadline_seconds: u32) anyerror!tools.ToolResult {
         const interval_ms: i64 = @as(i64, @intCast(self_check_seconds)) * std.time.ms_per_s;
         const deadline_at = inMs(run.started, @as(i64, @intCast(deadline_seconds)) * std.time.ms_per_s);
@@ -1248,8 +1263,10 @@ pub const Agent = struct {
                     if (cut_at) |cut| {
                         // The deadline stands until the run ends: a child that
                         // answered it with more work instead of its report is
-                        // told again at the boundary after that.
-                        run.supervisor.setDeadline();
+                        // told again at the boundary after that. A child that
+                        // has not reached a boundary since the first telling
+                        // is not told twice for one deadline.
+                        if (!run.supervisor.deadlinePending()) run.supervisor.setDeadline();
                         if (cut.untilNow(self.io, .awake).nanoseconds >= 0) return self.cutRun(run);
                         continue;
                     }
@@ -1293,7 +1310,7 @@ pub const Agent = struct {
         try line.writer.writeAll(" · carrying on, Esc stops it\n");
         try sanitize.writeSanitized(&line.writer, report);
         try line.writer.writeAll("\n");
-        try self.emit(std.Io.File.stderr(), CYAN ++ "{s}" ++ RESET, .{line.written()});
+        self.emitBestEffort(std.Io.File.stderr(), CYAN ++ "{s}" ++ RESET, .{line.written()});
     }
 
     /// Read the answer a run ended on and close it. `heading` says how the run
@@ -1389,12 +1406,16 @@ pub const Agent = struct {
         self.allocator.destroy(run);
     }
 
-    /// Close a run that is still going: tell the child to stop, which it sees
-    /// at its next request boundary, and wait for it to be gone. A command that
-    /// is already running is not cut: there is no way to end it that does not
-    /// also lose what it printed.
+    /// Close a run that is still going: tell the child to stop and wait for it
+    /// to be gone. The flag reaches the child wherever it is — a request it is
+    /// waiting on is shut down, a command it is running is killed with its
+    /// group (the partial output kept and marked) — and its next request
+    /// boundary ends the turn around it. The waiter is woken too, so a wait
+    /// elsewhere on this run feels the stop at once rather than at its next
+    /// look at the clock.
     fn abortRun(self: *Agent, run: *Run) void {
         run.child.interrupted.store(true, .release);
+        run.supervisor.signal();
         self.closeRun(run);
     }
 
@@ -1410,11 +1431,11 @@ pub const Agent = struct {
         // asks for a status line, the other is the end of the work.
         if (due.deadline) {
             try self.appendUserMessage(deadline_prompt);
-            try self.emit(std.Io.File.stderr(), DIM ++ "  ↳ the deadline passed: the final report\n" ++ RESET, .{});
+            self.emitBestEffort(std.Io.File.stderr(), DIM ++ "  ↳ the deadline passed: the final report\n" ++ RESET, .{});
             if (self.trace) |trace| trace.note(self.traceCtx(), "info", "the deadline passed: the final report");
         } else {
             try self.appendUserMessage(self_check_prompt);
-            try self.emit(std.Io.File.stderr(), DIM ++ "  ↳ a self-check: report progress and carry on\n" ++ RESET, .{});
+            self.emitBestEffort(std.Io.File.stderr(), DIM ++ "  ↳ a self-check: report progress and carry on\n" ++ RESET, .{});
             if (self.trace) |trace| trace.note(self.traceCtx(), "info", "a self-check: report progress and carry on");
         }
         self.checkpoint();
@@ -1468,7 +1489,7 @@ pub const Agent = struct {
     fn reportHttpError(self: *Agent) !void {
         const message = self.client.takeHttpError() orelse return;
         defer self.allocator.free(message);
-        try self.emit(std.Io.File.stderr(), RED ++ "  ✗ {s}\n" ++ RESET, .{message});
+        self.emitBestEffort(std.Io.File.stderr(), RED ++ "  ✗ {s}\n" ++ RESET, .{message});
     }
 
     /// Run the tool-call loop until the model answers. Nothing counts the
@@ -1528,7 +1549,7 @@ pub const Agent = struct {
                 // The reasoning stops where the request did, before the line
                 // that says it failed.
                 self.thinking.close(self);
-                try self.emit(std.Io.File.stderr(), RED ++ "Error: failed to call API: {s}\n" ++ RESET, .{modelFailure(err)});
+                self.emitBestEffort(std.Io.File.stderr(), RED ++ "Error: failed to call API: {s}\n" ++ RESET, .{modelFailure(err)});
                 return err;
             };
             defer response.deinit(self.allocator);
@@ -1550,7 +1571,7 @@ pub const Agent = struct {
                     if (continuation_start == null) continuation_start = self.history.items.len;
                     try carried.appendSlice(self.allocator, partial);
                     try self.appendAssistantFragment(partial, response.reasoning_content);
-                    try self.emit(std.Io.File.stderr(), DIM ++ "  … reply cut off by the output limit; continuing where it stopped\n" ++ RESET, .{});
+                    self.emitBestEffort(std.Io.File.stderr(), DIM ++ "  … reply cut off by the output limit; continuing where it stopped\n" ++ RESET, .{});
                     if (self.trace) |trace| trace.note(self.traceCtx(), "warn", "the reply was cut off by the output limit; the model was asked to continue");
                     try self.appendUserMessage(continue_prompt);
                     continue;
@@ -1561,7 +1582,7 @@ pub const Agent = struct {
                 }
                 empty_continuations += 1;
                 if (continuation_start == null) continuation_start = self.history.items.len;
-                try self.emit(std.Io.File.stderr(), DIM ++ "  … reply cut off before any text; asking for a smaller step\n" ++ RESET, .{});
+                self.emitBestEffort(std.Io.File.stderr(), DIM ++ "  … reply cut off before any text; asking for a smaller step\n" ++ RESET, .{});
                 if (self.trace) |trace| trace.note(self.traceCtx(), "warn", "the reply was cut off before any text; the model was asked for a smaller step");
                 try self.appendUserMessage(if (carried.items.len > 0) continue_prompt else restart_prompt);
                 continue;
@@ -1569,7 +1590,7 @@ pub const Agent = struct {
             if (std.mem.eql(u8, response.finish_reason, "tool_calls")) {
                 const tool_calls = response.tool_calls orelse {
                     self.settleContinuations(&continuation_start, carried.items, null) catch {};
-                    try self.emit(std.Io.File.stderr(), RED ++ "Error: finish_reason=tool_calls but no tool_calls\n" ++ RESET, .{});
+                    self.emitBestEffort(std.Io.File.stderr(), RED ++ "Error: finish_reason=tool_calls but no tool_calls\n" ++ RESET, .{});
                     return error.InvalidResponse;
                 };
 
@@ -1927,7 +1948,7 @@ pub const Agent = struct {
         // loop knows is that continuing the reply did not get past the budget.
         // It also sends nobody to a setting — a reply the budget cut off is
         // recovered by continuing it, never by retrying with a larger budget.
-        try self.emit(std.Io.File.stderr(), RED ++ "Error: the reply was still being cut off by the output budget after being continued; split the task into smaller steps.\n" ++ RESET, .{});
+        self.emitBestEffort(std.Io.File.stderr(), RED ++ "Error: the reply was still being cut off by the output budget after being continued; split the task into smaller steps.\n" ++ RESET, .{});
     }
 
     /// Announce a tool call on the line above whatever it prints.
@@ -1951,7 +1972,7 @@ pub const Agent = struct {
             try sanitize.writeSanitized(&line.writer, if (self.child_record) |record| record.id else "subagent");
             try line.writer.writeAll(RESET ++ "\n");
             try self.writeToolCall(&line.writer, name, arguments);
-            return parent.emit(std.Io.File.stderr(), "{s}", .{line.written()});
+            return parent.emitBestEffort(std.Io.File.stderr(), "{s}", .{line.written()});
         }
         // Written through a fixed buffer rather than built up in memory first:
         // a patch is read as it is drawn, and a long one never has to be held
@@ -1962,13 +1983,16 @@ pub const Agent = struct {
             if (screen.isActive()) {
                 var log_writer = screen.logWriter(&buf);
                 try self.writeToolCall(&log_writer.writer, name, arguments);
-                return log_writer.writer.flush();
+                // The announcement is a diagnostic: a terminal that will not
+                // take it does not end the turn.
+                log_writer.writer.flush() catch {};
+                return;
             }
         }
 
         var file_writer = std.Io.File.stderr().writerStreaming(self.io, &buf);
         try self.writeToolCall(&file_writer.interface, name, arguments);
-        try file_writer.interface.flush();
+        file_writer.interface.flush() catch {};
     }
 
     fn writeToolCall(self: *Agent, w: *std.Io.Writer, name: []const u8, arguments: []const u8) !void {
@@ -2215,7 +2239,7 @@ pub const Agent = struct {
         } else {
             try writeResultPreview(&aw.writer, body.written(), status);
         }
-        try self.emit(std.Io.File.stderr(), "{s}", .{aw.written()});
+        self.emitBestEffort(std.Io.File.stderr(), "{s}", .{aw.written()});
     }
 
     /// Print the model's answer: rendered for a terminal, raw otherwise.

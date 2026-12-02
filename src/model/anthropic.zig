@@ -56,7 +56,23 @@ pub const Options = struct {
 /// One message of the request: a role and the blocks it carries.
 const OutMessage = struct {
     role: []const u8,
-    content: []const std.json.Value,
+    content: []std.json.Value,
+};
+
+/// A cache breakpoint the API reads and writes prompt caches at. The TTL is
+/// the default one (`ephemeral`): it is all every compatible endpoint has to
+/// understand.
+const CacheControl = struct {
+    type: []const u8 = "ephemeral",
+};
+
+/// The system prompt as the one text block that can carry a breakpoint; the
+/// API takes `system` as a string or as blocks, and only a block can be
+/// marked.
+const OutSystemBlock = struct {
+    type: []const u8 = "text",
+    text: []const u8,
+    cache_control: ?CacheControl = null,
 };
 
 /// A tool as the Messages API defines it: `input_schema`, not `parameters`.
@@ -64,6 +80,7 @@ const OutTool = struct {
     name: []const u8,
     description: ?[]const u8 = null,
     input_schema: std.json.Value,
+    cache_control: ?CacheControl = null,
 };
 
 const OutThinking = struct {
@@ -75,7 +92,7 @@ const Request = struct {
     model: []const u8,
     max_tokens: u32,
     stream: bool,
-    system: ?[]const u8 = null,
+    system: ?[]const OutSystemBlock = null,
     messages: []const OutMessage,
     tools: ?[]const OutTool = null,
     thinking: ?OutThinking = null,
@@ -109,15 +126,48 @@ pub fn buildRequest(allocator: std.mem.Allocator, options: Options) ![]u8 {
     }
 
     const tools = try outTools(arena, options.tools);
+    // Prompt caching: a turn's requests resend the whole conversation, and
+    // everything before the newest message is byte-identical to what the
+    // request before it sent. Three breakpoints mark that stable prefix — the
+    // system prompt, the tools (their breakpoint rides on the last one), and
+    // the last block of the last message — so the next call reads the prefix
+    // back from the cache instead of paying input price for it again. The
+    // last message moves forward every call, which is the rolling end of the
+    // prefix being cached.
+    if (threads.items.len > 0) {
+        const last = &threads.items[threads.items.len - 1];
+        if (last.content.len > 0) {
+            last.content[last.content.len - 1] = try withCacheControl(arena, last.content[last.content.len - 1]);
+        }
+    }
     return std.json.Stringify.valueAlloc(allocator, Request{
         .model = options.model,
         .max_tokens = options.max_tokens,
         .stream = options.stream,
-        .system = if (system.items.len > 0) system.items else null,
+        .system = if (system.items.len > 0) try arena.dupe(OutSystemBlock, &.{.{ .text = system.items, .cache_control = .{} }}) else null,
         .messages = threads.items,
         .tools = if (tools.len > 0) tools else null,
         .thinking = if (options.thinking_budget) |budget| .{ .budget_tokens = budget } else null,
     }, .{ .emit_null_optional_fields = false });
+}
+
+/// The block as itself with a cache breakpoint attached. The copy matters: a
+/// replayed block belongs to the caller's parsed-items cache and is shared by
+/// every later request, so a breakpoint written into it would ride along into
+/// requests that never asked for one.
+fn withCacheControl(arena: std.mem.Allocator, block: std.json.Value) !std.json.Value {
+    if (block != .object) return block;
+    var copy: std.json.ObjectMap = .{};
+    var entries = block.object.iterator();
+    while (entries.next()) |entry| try copy.put(arena, entry.key_ptr.*, entry.value_ptr.*);
+    try copy.put(arena, "cache_control", try cacheControlValue(arena));
+    return .{ .object = copy };
+}
+
+fn cacheControlValue(arena: std.mem.Allocator) !std.json.Value {
+    var object: std.json.ObjectMap = .{};
+    try object.put(arena, "type", .{ .string = "ephemeral" });
+    return .{ .object = object };
 }
 
 /// Add one message to the thread, merging it into the previous one when both
@@ -135,7 +185,12 @@ fn appendThread(arena: std.mem.Allocator, threads: *std.ArrayList(OutMessage), r
             return;
         }
     }
-    try threads.append(arena, .{ .role = role, .content = blocks });
+    // Copied rather than borrowed: the caller may write a breakpoint into the
+    // last block, and a borrowed slice can point into a cache of parsed items
+    // shared by later requests.
+    const owned = try arena.alloc(std.json.Value, blocks.len);
+    @memcpy(owned, blocks);
+    try threads.append(arena, .{ .role = role, .content = owned });
 }
 
 /// The blocks one stored message becomes.
@@ -246,6 +301,9 @@ fn outTools(arena: std.mem.Allocator, functions: []const tool_schema.Function) !
             .input_schema = try inputSchema(arena, function.parameters),
         });
     }
+    // The tools sit at the front of every request, so their cache breakpoint
+    // rides on the last of them and marks the end of their part of the prefix.
+    if (tools.items.len > 0) tools.items[tools.items.len - 1].cache_control = .{};
     return tools.items;
 }
 
@@ -725,7 +783,12 @@ test "a request hoists the system prompt, merges tool results and maps the tools
     try std.testing.expectEqualStrings("claude-sonnet-4-5", root.get("model").?.string);
     try std.testing.expectEqual(@as(i64, 4096), root.get("max_tokens").?.integer);
     try std.testing.expect(root.get("stream").?.bool);
-    try std.testing.expectEqualStrings("You are zagent.", root.get("system").?.string);
+    // The system prompt travels as the one block that can carry a cache
+    // breakpoint: a turn resends it on every request.
+    const system_blocks = root.get("system").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), system_blocks.len);
+    try std.testing.expectEqualStrings("You are zagent.", system_blocks[0].object.get("text").?.string);
+    try std.testing.expectEqualStrings("ephemeral", system_blocks[0].object.get("cache_control").?.object.get("type").?.string);
     try std.testing.expect(root.get("thinking") == null);
 
     // user, assistant, user: the two results are one turn, not two.
@@ -748,6 +811,9 @@ test "a request hoists the system prompt, merges tool results and maps the tools
     try std.testing.expect(results[0].object.get("content") == null or results[0].object.get("content").? == .string);
     try std.testing.expect(results[0].object.get("is_error") == null);
     try std.testing.expect(results[1].object.get("is_error").?.bool);
+    // The cache prefix ends at the last block of the last message: the part of
+    // the conversation the next request adds on is what is not yet cached.
+    try std.testing.expectEqualStrings("ephemeral", results[1].object.get("cache_control").?.object.get("type").?.string);
 
     const tool = root.get("tools").?.array.items[0].object;
     try std.testing.expectEqualStrings("ls", tool.get("name").?.string);
@@ -755,6 +821,9 @@ test "a request hoists the system prompt, merges tool results and maps the tools
     // A schema without a type is refused by the API, so one is supplied.
     try std.testing.expectEqualStrings("object", tool.get("input_schema").?.object.get("type").?.string);
     try std.testing.expect(tool.get("strict") == null);
+    // The tools sit at the front of every request, so their breakpoint is on
+    // the last of them.
+    try std.testing.expectEqualStrings("ephemeral", tool.get("cache_control").?.object.get("type").?.string);
 }
 
 test "developer instructions are hoisted with the system prompt" {
@@ -775,7 +844,7 @@ test "developer instructions are hoisted with the system prompt" {
     defer parsed.deinit();
     // Both roles stand for the request rather than the conversation, so both
     // join the system text and neither is sent as a turn the model answers.
-    try std.testing.expectEqualStrings("You are zagent.\n\nPrefer short answers.", parsed.value.object.get("system").?.string);
+    try std.testing.expectEqualStrings("You are zagent.\n\nPrefer short answers.", parsed.value.object.get("system").?.array.items[0].object.get("text").?.string);
     const out = parsed.value.object.get("messages").?.array.items;
     try std.testing.expectEqual(@as(usize, 1), out.len);
     try std.testing.expectEqualStrings("user", out[0].object.get("role").?.string);

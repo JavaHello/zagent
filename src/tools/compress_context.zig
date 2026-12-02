@@ -93,6 +93,9 @@ pub fn execute(self: *Agent, arguments: []const u8) anyerror!tool.ToolResult {
             .is_error = true,
         };
     };
+    // The file is this call's working copy and goes with it, whichever way the
+    // call ends: only the reloaded history outlives a compression.
+    defer std.Io.Dir.cwd().deleteFile(self.io, path) catch {};
 
     const task = try buildCompressionTask(self.allocator, path);
     defer self.allocator.free(task);
@@ -113,7 +116,7 @@ pub fn execute(self: *Agent, arguments: []const u8) anyerror!tool.ToolResult {
 
     var compressed = session.readCompressionFile(self.io, self.allocator, path) catch |err| {
         return .{
-            .output = try std.fmt.allocPrint(self.allocator, "Compression finished but the compressed file could not be read: {s}. The context was left unchanged.", .{@errorName(err)}),
+            .output = try std.fmt.allocPrint(self.allocator, "Compression finished but the compressed conversation was rejected: {s}. The rules the compressor must follow: every assistant tool call is answered in order by one tool message, and a message that keeps its response_items keeps its content and tool_calls unchanged (to compress such a message, set response_items to null). The context was left unchanged.", .{@errorName(err)}),
             .is_error = true,
         };
     };
@@ -127,7 +130,6 @@ pub fn execute(self: *Agent, arguments: []const u8) anyerror!tool.ToolResult {
     const owned = try compressed.messages.toOwnedSlice(self.allocator);
     try self.replaceSettledHistory(owned);
 
-    std.Io.Dir.cwd().deleteFile(self.io, path) catch {};
     return .{
         .output = try std.fmt.allocPrint(self.allocator, "Context compressed and reloaded. The compressor reported:\n{s}", .{report.output}),
         .is_error = false,
@@ -139,7 +141,7 @@ fn buildCompressionTask(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
         \\You are compressing the conversation history of the agent that called you, to save context. The full settled request is the JSON file at:
         \\{s}
         \\
-        \\Read it with the read tool. It has exactly this shape: {{"system":"<caller system prompt>","messages":[...]}}.
+        \\Read it with the read tool. It is indented JSON, one field per line, so page through it with 'offset' and 'limit' rather than reading it all at once. It has exactly this shape: {{"system":"<caller system prompt>","messages":[...]}}.
         \\Edit that file so its messages carry the same information in far fewer tokens, using the json_patch tool (RFC 6902 JSON Patch, applied to the file in place).
         \\
         \\Rules:
@@ -147,7 +149,7 @@ fn buildCompressionTask(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
         \\- Each message has role, content, reasoning_content, tool_calls (array of id/name/arguments), tool_call_id, response_items, and tool_result (output/is_error/exit_code/timed_out/termination/ccr_id).
         \\- Preserve the tool-call protocol exactly: an assistant message with tool_calls must be followed, in order, by one tool message per call whose tool_call_id matches the call id. If you remove a tool result, also remove its call; if you remove a call, remove that result. Never leave an unmatched call or result.
         \\- Compress a tool result by replacing its tool_result.output with a short summary; keep tool_call_id and the other tool_result fields.
-        \\- Compress assistant text by replacing content with a summary AND setting response_items to null. If you keep response_items, leave content and tool_calls unchanged.
+        \\- Compress assistant text by replacing content with a summary AND setting response_items to null. If you keep response_items, leave content and tool_calls unchanged — the loader verifies this and rejects the whole compression otherwise.
         \\- Keep every user message's actual request; compress long user text only into a faithful summary.
         \\- Prefer replace operations on long strings; remove a whole message only when it is safe to forget. Do not reorder messages and do not change roles.
         \\

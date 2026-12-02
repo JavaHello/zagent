@@ -140,6 +140,12 @@ const Collector = struct {
 /// Run one shell command with a deadline and hand back everything it printed.
 /// What a result too long to show becomes is the cache's business: this tool
 /// knows how to run a command, not where an oversized answer goes.
+///
+/// `cancel` is the flag a caller stops the run with: set it and the shell's
+/// whole process group is killed at once, while what the command printed up to
+/// that point is kept and marked partial. The deadline alone is unchanged — a
+/// timeout means the call failed for taking too long, and a half-written
+/// answer would read as one the command chose to stop at.
 pub fn executeShellTimed(
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -147,6 +153,7 @@ pub fn executeShellTimed(
     cwd: ?[]const u8,
     env: ?*const std.process.Environ.Map,
     timeout_seconds: u32,
+    cancel: ?*const std.atomic.Value(bool),
 ) !ToolResult {
     var collector: Collector = .{ .allocator = allocator };
     defer collector.deinit();
@@ -173,6 +180,7 @@ pub fn executeShellTimed(
         .env = env,
         .cwd = if (dir) |open| .{ .dir = open } else .inherit,
         .timeout_seconds = timeout_seconds,
+        .cancel = cancel,
     }, &collector) catch |err| return .{
         .output = try std.fmt.allocPrint(allocator, "Error: the shell could not be run ({s}).", .{@errorName(err)}),
         .is_error = true,
@@ -187,6 +195,24 @@ pub fn executeShellTimed(
             .is_error = true,
             .timed_out = true,
         };
+    }
+
+    if (shell.canceled) {
+        // Stopped early by the caller's choice, not the command's: what it
+        // printed before the kill stands, marked as the part of the answer
+        // that arrived before the stop.
+        try collector.finish();
+        const partial = try collector.take();
+        defer allocator.free(partial);
+        const marker = "[Command interrupted by the caller. The output above is partial.]";
+        const output = if (partial.len == 0)
+            try allocator.dupe(u8, marker)
+        else
+            try std.fmt.allocPrint(allocator, "{s}\n{s}", .{ partial, marker });
+        return ownedResult(output, .{
+            .is_error = true,
+            .termination = shell.termination(),
+        });
     }
 
     try collector.finish();
@@ -240,7 +266,11 @@ fn run(ctx: tool.Context, arguments: []const u8) !ToolResult {
         error.InvalidTimeout => return ctx.refuse("Invalid timeout_seconds: use a whole number of seconds, at least 1."),
     };
     defer call.deinit(ctx.allocator);
-    return executeShellTimed(ctx.io, ctx.allocator, call.command, call.cwd, ctx.env, call.timeout_seconds);
+    // Esc reaches a running command here: the agent's own stop flag, which a
+    // parent's abort sets as well. A call made with no agent behind it runs
+    // uncancellable.
+    const cancel: ?*const std.atomic.Value(bool) = if (ctx.agent) |agent| &agent.interrupted else null;
+    return executeShellTimed(ctx.io, ctx.allocator, call.command, call.cwd, ctx.env, call.timeout_seconds, cancel);
 }
 
 /// One call: its command, the directory it runs in and how long it may run,
@@ -309,7 +339,7 @@ fn parseTimeoutField(value: ?std.json.Value) !u32 {
 /// One command run at the default deadline, in the working directory: what the
 /// tests below assert on.
 fn runShell(io: std.Io, allocator: std.mem.Allocator, command: []const u8) !ToolResult {
-    return executeShellTimed(io, allocator, command, null, null, default_timeout_seconds);
+    return executeShellTimed(io, allocator, command, null, null, default_timeout_seconds, null);
 }
 
 test "a call's cwd is read from its arguments and shown on its line" {
@@ -385,14 +415,14 @@ test "a command runs in the directory its call names, and only there" {
     // The directory is the shell's own, so `pwd` is the answer to which one it
     // started in: a command that means to work in a subdirectory says so once,
     // instead of carrying `cd ... &&` in front of everything it runs.
-    const nested = try executeShellTimed(std.testing.io, a, "pwd", "src/tools", null, default_timeout_seconds);
+    const nested = try executeShellTimed(std.testing.io, a, "pwd", "src/tools", null, default_timeout_seconds, null);
     defer nested.deinit(a);
     try std.testing.expect(!nested.is_error);
     try std.testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, nested.output, "\n"), "/src/tools"));
 
     // The next call is unaffected: the directory was this call's, not the
     // session's, so there is nothing to undo and nothing to remember.
-    const inherited = try executeShellTimed(std.testing.io, a, "pwd", null, null, default_timeout_seconds);
+    const inherited = try executeShellTimed(std.testing.io, a, "pwd", null, null, default_timeout_seconds, null);
     defer inherited.deinit(a);
     const here = try std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, ".", a);
     defer a.free(here);
@@ -400,7 +430,7 @@ test "a command runs in the directory its call names, and only there" {
 
     // A directory that is not there is refused as the directory it named, with
     // the path in the message, and nothing is run.
-    const missing = try executeShellTimed(std.testing.io, a, "pwd", "no such directory", null, default_timeout_seconds);
+    const missing = try executeShellTimed(std.testing.io, a, "pwd", "no such directory", null, default_timeout_seconds, null);
     defer missing.deinit(a);
     try std.testing.expect(missing.is_error);
     try std.testing.expect(std.mem.indexOf(u8, missing.output, "no such directory") != null);
@@ -499,8 +529,22 @@ test "a command that prints without end is ended by its deadline" {
     const a = std.testing.allocator;
     // Printing slowly keeps the test about the deadline rather than about how
     // much the collector keeps: a slow line does not reach the ceiling.
-    const result = try executeShellTimed(std.testing.io, a, "while :; do sleep 0.05; printf 'y\\n'; done", null, null, 1);
+    const result = try executeShellTimed(std.testing.io, a, "while :; do sleep 0.05; printf 'y\\n'; done", null, null, 1, null);
     defer result.deinit(a);
     try std.testing.expect(result.is_error and result.timed_out);
     try std.testing.expectEqualStrings("Tool timed out after 1s.", result.output);
+}
+
+test "a cancelled command is killed and keeps what it printed" {
+    const a = std.testing.allocator;
+    // The flag stands for Esc arriving while the command runs: the group is
+    // killed at once, and the output that had arrived is kept and marked
+    // partial rather than thrown away with the run.
+    var flag = std.atomic.Value(bool).init(true);
+    const result = try executeShellTimed(std.testing.io, a, "printf 'first\\n'; sleep 5", null, null, 10, &flag);
+    defer result.deinit(a);
+    try std.testing.expect(result.is_error and !result.timed_out);
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "first") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "[Command interrupted by the caller.") != null);
+    try std.testing.expect(result.termination != null);
 }

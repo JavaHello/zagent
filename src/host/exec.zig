@@ -20,6 +20,11 @@ pub const Run = struct {
     /// The deadline passed and the group was killed; `term` is then what the
     /// wait reported, which is not an exit the program chose.
     timed_out: bool = false,
+    /// The caller's cancel flag asked for the stop (or its task was cancelled)
+    /// and the group was killed. Unlike a deadline, this keeps what the
+    /// program had printed: stopping early is a decision, not a failure that
+    /// makes the output worthless.
+    canceled: bool = false,
 
     /// The exit code, when the program exited rather than being killed.
     pub fn exitCode(self: Run) ?u8 {
@@ -65,6 +70,11 @@ pub const Options = struct {
     cwd: std.process.Child.Cwd = .inherit,
     /// How long the program may run before its group is killed.
     timeout_seconds: u32,
+    /// The flag that says the caller wants this run to stop now, wherever it
+    /// is. Null runs uncancellable, on the one deadline above alone. The flag
+    /// is a plain atomic rather than a task cancellation, so it reaches a run
+    /// that is blocked on a silent program's pipes.
+    cancel: ?*const std.atomic.Value(bool) = null,
 };
 
 /// Bytes asked of the pipes in one read: large enough that an ordinary command
@@ -109,15 +119,36 @@ pub fn run(io: std.Io, allocator: std.mem.Allocator, options: Options, sink: any
     } }).toDeadline(io);
 
     while (true) {
-        multi.fill(read_chunk, deadline) catch |err| switch (err) {
+        // A cancellable run waits in short slices and looks at the flag
+        // between them: the flag is a plain atomic, and a silent program would
+        // otherwise hold the pipes until the run's whole deadline before
+        // anyone could notice. A run nobody can cancel waits on its one
+        // deadline, exactly as long as it takes.
+        const slice = if (options.cancel != null)
+            (std.Io.Timeout{ .duration = .{
+                .raw = std.Io.Duration.fromMilliseconds(cancel_poll_ms),
+                .clock = .awake,
+            } }).toDeadline(io)
+        else
+            deadline;
+        multi.fill(read_chunk, slice) catch |err| switch (err) {
             error.EndOfStream => break,
-            error.Timeout => return .{ .term = .{ .unknown = 0 }, .timed_out = true },
+            error.Timeout => {
+                if (isCanceled(options.cancel)) return canceledRun(&child, io);
+                if (expired(deadline, io)) return .{ .term = .{ .unknown = 0 }, .timed_out = true };
+                continue;
+            },
+            // A cancelled task reads `error.Canceled` at its next cancelation
+            // point. The caller is stopping this run either way, so it ends
+            // the same as a run that saw the flag.
+            error.Canceled => return canceledRun(&child, io),
             else => |other| return other,
         };
         try drain(io, &multi, sink);
         // A command that never stops printing keeps a pipe ready every time it
         // is polled, so the deadline is not what ends the wait: it has to be
         // looked at here, between one chunk and the next.
+        if (isCanceled(options.cancel)) return canceledRun(&child, io);
         if (expired(deadline, io)) return .{ .term = .{ .unknown = 0 }, .timed_out = true };
     }
 
@@ -138,6 +169,22 @@ fn expired(deadline: std.Io.Timeout, io: std.Io) bool {
     const remaining = deadline.toDurationFromNow(io) orelse return false;
     return remaining.raw.nanoseconds <= 0;
 }
+
+/// Whether the caller has asked for this run to stop.
+fn isCanceled(cancel: ?*const std.atomic.Value(bool)) bool {
+    const flag = cancel orelse return false;
+    return flag.load(.acquire);
+}
+
+/// The run was stopped at the caller's request: kill the group and report the
+/// end of it, keeping what the sink has already collected.
+fn canceledRun(child: *std.process.Child, io: std.Io) Run {
+    return .{ .term = killGroup(child, io) orelse .{ .unknown = 1 }, .canceled = true };
+}
+
+/// How long a cancellable run sleeps before it looks at the flag again: small
+/// enough that a stop is felt at once, large enough to cost nothing.
+const cancel_poll_ms: i64 = 100;
 
 /// Hand every byte the reader is holding to the sink, then let the reader
 /// forget about it.

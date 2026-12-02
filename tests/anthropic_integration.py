@@ -142,11 +142,20 @@ try:
         for absent in ('input', 'max_output_tokens', 'store', 'thinking', 'reasoning'):
             assert absent not in body, (absent, body)
         assert body['messages'][0]['role'] == 'user', body['messages']
-        assert body['system'].startswith('You are zagent'), body['system']
+        system = body['system']
+        assert isinstance(system, list) and system[0]['type'] == 'text', system
+        assert system[0]['text'].startswith('You are zagent'), system
+        # Prompt caching: breakpoints on the system prompt, on the last tool,
+        # and on the last block of the last message — the stable prefix every
+        # request of a turn resends.
+        assert system[0]['cache_control'] == {'type': 'ephemeral'}, system
         tools = {tool['name']: tool for tool in body['tools']}
         assert 'bash' in tools and 'read' in tools, sorted(tools)
         assert tools['read']['input_schema']['type'] == 'object', tools['read']
         assert 'parameters' not in tools['read'] and 'strict' not in tools['read'], tools['read']
+        assert body['tools'][-1].get('cache_control') == {'type': 'ephemeral'}, body['tools'][-1]
+        last_blocks = body['messages'][-1]['content']
+        assert last_blocks[-1].get('cache_control') == {'type': 'ephemeral'}, last_blocks
         # Cache reads count inside the prompt, as the summary line promises.
         assert 'in 150 (cached 50, reported; cache reports 1/1)' in result.stderr, result.stderr
         assert 'total 170 tokens' in result.stderr, result.stderr

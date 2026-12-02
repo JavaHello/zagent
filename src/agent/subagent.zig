@@ -103,6 +103,25 @@ pub const Supervisor = struct {
         return self.progress_due;
     }
 
+    /// Whether the child has yet to take the deadline it was told about, so a
+    /// caller that keeps the deadline standing does not set it again for a
+    /// child that has not even read the first telling.
+    pub fn deadlinePending(self: *Supervisor) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.deadline_due;
+    }
+
+    /// Wake whoever is waiting on this run so it re-checks the cancel flags
+    /// now rather than at its next look at the clock. The flags are plain
+    /// atomics a thread may set from anywhere; this is what turns a set one
+    /// into a felt one.
+    pub fn signal(self: *Supervisor) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.cond.broadcast(self.io);
+    }
+
     /// Tell the child its deadline has passed: the work ends and the final
     /// report is written now.
     pub fn setDeadline(self: *Supervisor) void {

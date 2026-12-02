@@ -116,6 +116,12 @@ test "compression file round-trips the system prompt and messages" {
     };
     try writeCompressionFile(io, a, path, system, &messages);
 
+    // One field per line, so the compression agent can page through it: a
+    // minified conversation would be one line no offset can reach into.
+    const raw = try tmp.dir.readFileAlloc(io, "compress.json", a, .limited(64 * 1024));
+    defer a.free(raw);
+    try std.testing.expect(std.mem.count(u8, raw, "\n") > messages.len);
+
     var loaded = try readCompressionFile(io, a, path);
     defer loaded.deinit(a);
     try std.testing.expectEqualStrings(system, loaded.system);
@@ -136,6 +142,57 @@ test "compression file rejects an unmatched tool call" {
     const path = try std.fs.path.join(a, &.{ directory, "compress.json" });
     defer a.free(path);
     try std.testing.expectError(error.InvalidSessionToolSequence, readCompressionFile(io, a, path));
+}
+
+test "compression file rejects a summary edit the recording ignores" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // `content` was summarized but the recording kept the original text: the
+    // request builders replay the recording, so such an edit would change
+    // nothing the model reads and is refused.
+    try tmp.dir.writeFile(io, .{ .sub_path = "compress.json", .data = "{\"system\":\"s\",\"messages\":[{\"role\":\"assistant\",\"content\":\"a short summary\",\"reasoning_content\":null,\"tool_calls\":null,\"tool_call_id\":null,\"response_items\":\"[{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"the original long words\\\"}]\",\"tool_result\":null}]}" });
+    const directory = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(directory);
+    const path = try std.fs.path.join(a, &.{ directory, "compress.json" });
+    defer a.free(path);
+    try std.testing.expectError(error.InvalidSessionResponseItems, readCompressionFile(io, a, path));
+}
+
+test "compression file rejects calls the recording no longer matches" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // The summary names two calls, the recording kept one: the pairing above
+    // is intact, but a replay would ask for one result where the conversation
+    // holds two.
+    try tmp.dir.writeFile(io, .{ .sub_path = "compress.json", .data = "{\"system\":\"s\",\"messages\":[{\"role\":\"assistant\",\"content\":null,\"reasoning_content\":null,\"tool_calls\":[{\"id\":\"c1\",\"name\":\"read\",\"arguments\":\"{}\"},{\"id\":\"c2\",\"name\":\"read\",\"arguments\":\"{}\"}],\"tool_call_id\":null,\"response_items\":\"[{\\\"type\\\":\\\"function_call\\\",\\\"call_id\\\":\\\"c1\\\",\\\"name\\\":\\\"read\\\",\\\"arguments\\\":\\\"{}\\\"}]\",\"tool_result\":null},{\"role\":\"tool\",\"content\":null,\"reasoning_content\":null,\"tool_calls\":null,\"tool_call_id\":\"c1\",\"response_items\":null,\"tool_result\":{\"output\":\"a\",\"is_error\":false,\"exit_code\":null,\"timed_out\":false,\"termination\":null,\"ccr_id\":null}},{\"role\":\"tool\",\"content\":null,\"reasoning_content\":null,\"tool_calls\":null,\"tool_call_id\":\"c2\",\"response_items\":null,\"tool_result\":{\"output\":\"b\",\"is_error\":false,\"exit_code\":null,\"timed_out\":false,\"termination\":null,\"ccr_id\":null}}]}" });
+    const directory = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(directory);
+    const path = try std.fs.path.join(a, &.{ directory, "compress.json" });
+    defer a.free(path);
+    try std.testing.expectError(error.InvalidSessionResponseItems, readCompressionFile(io, a, path));
+}
+
+test "compression file accepts a recording that still matches its summary" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // Words unchanged, spacing not: a text block that says nothing is dropped
+    // from recordings while its spaces stay in `content`, so only the words
+    // are compared.
+    try tmp.dir.writeFile(io, .{ .sub_path = "compress.json", .data = "{\"system\":\"s\",\"messages\":[{\"role\":\"assistant\",\"content\":\"hello world\",\"reasoning_content\":null,\"tool_calls\":[{\"id\":\"c1\",\"name\":\"read\",\"arguments\":\"{}\"}],\"tool_call_id\":null,\"response_items\":\"[{\\\"type\\\":\\\"message\\\",\\\"role\\\":\\\"assistant\\\",\\\"content\\\":[{\\\"type\\\":\\\"output_text\\\",\\\"text\\\":\\\"hello   world\\\"}]},{\\\"type\\\":\\\"function_call\\\",\\\"call_id\\\":\\\"c1\\\",\\\"name\\\":\\\"read\\\",\\\"arguments\\\":\\\"{}\\\"}]\",\"tool_result\":null},{\"role\":\"tool\",\"content\":null,\"reasoning_content\":null,\"tool_calls\":null,\"tool_call_id\":\"c1\",\"response_items\":null,\"tool_result\":{\"output\":\"a\",\"is_error\":false,\"exit_code\":null,\"timed_out\":false,\"termination\":null,\"ccr_id\":null}}]}" });
+    const directory = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(directory);
+    const path = try std.fs.path.join(a, &.{ directory, "compress.json" });
+    defer a.free(path);
+    var loaded = try readCompressionFile(io, a, path);
+    defer loaded.deinit(a);
+    try std.testing.expectEqual(@as(usize, 2), loaded.messages.items.len);
+    try std.testing.expect(loaded.messages.items[0].response_items != null);
 }
 
 test "session IDs are unique and cannot escape the session directory" {
@@ -205,6 +262,11 @@ pub const CompressionFile = struct {
 /// Write `system` and `messages` as one compression file, atomically. The
 /// system prompt is written exactly as it is: the compressor is told to leave
 /// it alone, and the reader confirms it did.
+///
+/// The file is written indented, not minified: the compression agent reads it
+/// with the `read` and `ccr_retrieve` tools, which page by lines, and a
+/// minified conversation is one unpageable line no offset can reach into.
+/// Indentation costs nothing on the way back — the reader parses either.
 pub fn writeCompressionFile(io: std.Io, allocator: std.mem.Allocator, path: []const u8, system: []const u8, messages: []const Message) !void {
     const cwd = std.Io.Dir.cwd();
     const temporary = try std.fmt.allocPrint(allocator, "{s}.tmp", .{path});
@@ -215,7 +277,7 @@ pub fn writeCompressionFile(io: std.Io, allocator: std.mem.Allocator, path: []co
     errdefer cwd.deleteFile(io, temporary) catch {};
     var buf: [64 * 1024]u8 = undefined;
     var file_writer = file.writer(io, &buf);
-    try std.json.Stringify.value(.{ .system = system, .messages = messages }, .{}, &file_writer.interface);
+    try std.json.Stringify.value(.{ .system = system, .messages = messages }, .{ .whitespace = .indent_2 }, &file_writer.interface);
     try file_writer.interface.flush();
     try file.sync(io);
     try cwd.rename(temporary, cwd, path, io);
@@ -265,7 +327,7 @@ fn readCompressionSource(io: std.Io, allocator: std.mem.Allocator, source: *std.
     }
     const owned_system = system orelse return error.MissingField;
     if (!messages_seen) return error.MissingField;
-    try validateCompressionMessages(&messages);
+    try validateCompressionMessages(allocator, &messages);
     return .{ .system = owned_system, .messages = messages };
 }
 
@@ -283,11 +345,14 @@ fn readOwnedString(source: *std.json.Reader, allocator: std.mem.Allocator) ![]u8
 /// Canonical roles and reject a conversation whose tool calls and results no
 /// longer pair up. A compression file is not a child snapshot, so an
 /// unmatched call at the end is corruption rather than an interrupted run.
-pub fn validateCompressionMessages(messages: *std.ArrayList(Message)) !void {
+/// Each message's recorded items are checked against its summary fields too:
+/// see `validateResponseItems`.
+pub fn validateCompressionMessages(allocator: std.mem.Allocator, messages: *std.ArrayList(Message)) !void {
     var pending: ?[]parse_common.ToolCallData = null;
     var next_tool: usize = 0;
     for (messages.items) |*message| {
         message.role = if (std.mem.eql(u8, message.role, "user")) "user" else if (std.mem.eql(u8, message.role, "assistant")) "assistant" else if (std.mem.eql(u8, message.role, "tool")) "tool" else return error.InvalidSessionRole;
+        try validateResponseItems(allocator, message);
         if (std.mem.eql(u8, message.role, "tool")) {
             if (message.content != null or message.tool_result == null) return error.InvalidSessionToolResult;
         } else if (message.tool_result != null) return error.InvalidSessionToolResult;
@@ -303,6 +368,103 @@ pub fn validateCompressionMessages(messages: *std.ArrayList(Message)) !void {
         }
     }
     if (pending != null) return error.InvalidSessionToolSequence;
+}
+
+/// A message's recorded items replay in place of its summary fields: the
+/// request builders prefer `response_items` over `content` and `tool_calls`
+/// when both are there. A compression that replaces `content` while leaving
+/// the recording alone would therefore change nothing the model reads — it is
+/// rejected here rather than accepted as a compression that silently did
+/// nothing. When the recording stays, its text and calls must still be the
+/// summary's; when the summary is edited, the recording must go with it.
+///
+/// Items this client cannot read — another protocol's shape, or JSON that is
+/// not a recording at all — are left to the request builders, which drop them
+/// and fall back to the summary. A message with nothing recognizable in its
+/// items is likewise not this check's business.
+fn validateResponseItems(allocator: std.mem.Allocator, message: *const Message) !void {
+    const recorded = message.response_items orelse return;
+    if (!std.mem.eql(u8, message.role, "assistant")) return;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, recorded, .{}) catch return;
+    if (parsed != .array) return;
+
+    // What the recording would replay: the text of its message blocks in
+    // order, and the ids and names of its calls in order. Both spellings are
+    // read — Messages blocks (`text`, `tool_use`) and Responses items
+    // (`message`, `function_call`) — because either can be what a session
+    // carries.
+    var text: std.ArrayList(u8) = .empty;
+    var calls: std.ArrayList(struct { id: []const u8, name: []const u8 }) = .empty;
+    var recognized: usize = 0;
+    for (parsed.array.items) |item| {
+        if (item != .object) return;
+        const kind = parse_common.stringValue(item.object.get("type")) orelse return;
+        if (std.mem.eql(u8, kind, "text")) {
+            const value = parse_common.stringValue(item.object.get("text")) orelse return;
+            try text.appendSlice(arena, value);
+            recognized += 1;
+        } else if (std.mem.eql(u8, kind, "tool_use")) {
+            const id = parse_common.stringValue(item.object.get("id")) orelse return;
+            const name = parse_common.stringValue(item.object.get("name")) orelse return;
+            try calls.append(arena, .{ .id = id, .name = name });
+            recognized += 1;
+        } else if (std.mem.eql(u8, kind, "message")) {
+            const blocks = item.object.get("content") orelse return;
+            if (blocks != .array) return;
+            for (blocks.array.items) |block| {
+                if (block != .object) return;
+                const block_type = parse_common.stringValue(block.object.get("type")) orelse return;
+                const field = if (std.mem.eql(u8, block_type, "output_text")) "text" else if (std.mem.eql(u8, block_type, "refusal")) "refusal" else return;
+                const value = parse_common.stringValue(block.object.get(field)) orelse return;
+                try text.appendSlice(arena, value);
+                recognized += 1;
+            }
+        } else if (std.mem.eql(u8, kind, "function_call")) {
+            const id = parse_common.stringValue(item.object.get("call_id")) orelse return;
+            const name = parse_common.stringValue(item.object.get("name")) orelse return;
+            try calls.append(arena, .{ .id = id, .name = name });
+            recognized += 1;
+        } else if (std.mem.eql(u8, kind, "thinking") or std.mem.eql(u8, kind, "redacted_thinking") or std.mem.eql(u8, kind, "reasoning")) {
+            // Carried for the signature, saying nothing this check compares.
+            recognized += 1;
+        } else return;
+    }
+    if (recognized == 0) return;
+
+    const calls_match = blk: {
+        const summary_calls = message.tool_calls orelse break :blk calls.items.len == 0;
+        if (calls.items.len != summary_calls.len) break :blk false;
+        for (calls.items, summary_calls) |recorded_call, summary_call| {
+            if (!std.mem.eql(u8, recorded_call.id, summary_call.id)) break :blk false;
+            if (!std.mem.eql(u8, recorded_call.name, summary_call.name)) break :blk false;
+        }
+        break :blk true;
+    };
+    if (!calls_match) return error.InvalidSessionResponseItems;
+    // Whitespace-blind because the recorders are: a text block that says
+    // nothing is dropped from the recording but its spaces stay in `content`,
+    // so only the words have to agree. An edit that changed the words changed
+    // what the summary says while the recording kept the original — exactly
+    // the compression this rejects.
+    if (!equateIgnoringWhitespace(message.content orelse "", text.items)) return error.InvalidSessionResponseItems;
+}
+
+/// Whether two texts are the same once every ASCII whitespace byte is left
+/// out.
+fn equateIgnoringWhitespace(a: []const u8, b: []const u8) bool {
+    var ai: usize = 0;
+    var bi: usize = 0;
+    while (true) {
+        while (ai < a.len and std.ascii.isWhitespace(a[ai])) : (ai += 1) {}
+        while (bi < b.len and std.ascii.isWhitespace(b[bi])) : (bi += 1) {}
+        if (ai >= a.len or bi >= b.len) return ai >= a.len and bi >= b.len;
+        if (a[ai] != b[bi]) return false;
+        ai += 1;
+        bi += 1;
+    }
 }
 
 /// Returns owned messages with canonical static role strings, ready for Agent,
