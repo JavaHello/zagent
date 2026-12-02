@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """The Messages API is spoken over /messages, with blocks and a system field."""
+import base64
 import http.server
 import json
 from pathlib import Path
@@ -90,6 +91,23 @@ def tool_call():
     ]
 
 
+def image_call(path='shot.png'):
+    """A call that reads a picture: the path arrives as partial JSON."""
+    return [
+        start({'input_tokens': 40, 'output_tokens': 1}),
+        {'type': 'content_block_start', 'index': 0,
+         'content_block': {'type': 'tool_use', 'id': 'toolu_img', 'name': 'read_image',
+                           'input': {}}},
+        {'type': 'content_block_delta', 'index': 0,
+         'delta': {'type': 'input_json_delta', 'partial_json': '{"path":'}},
+        {'type': 'content_block_delta', 'index': 0,
+         'delta': {'type': 'input_json_delta', 'partial_json': ' "%s"}' % path}},
+        {'type': 'content_block_stop', 'index': 0},
+        {'type': 'message_delta', 'delta': {'stop_reason': 'tool_use'},
+         'usage': {'output_tokens': 5}},
+        {'type': 'message_stop'},
+    ]
+
 class API(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
@@ -107,7 +125,9 @@ class API(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         requests.append({'path': self.path, 'headers': dict(self.headers), 'body': body})
-        if len(requests) == 1 and scenario != 'text':
+        if len(requests) == 1 and scenario == 'image':
+            reply(self, image_call())
+        elif len(requests) == 1 and scenario != 'text':
             reply(self, tool_call())
         else:
             reply(self, text_answer('Done.'))
@@ -217,9 +237,42 @@ try:
         assert [block['type'] for block in assistant] == ['thinking', 'text', 'tool_use'], assistant
         assert assistant[0]['thinking'] == 'weigh it', assistant[0]
         assert assistant[0]['signature'] == 'sig-xyz', assistant[0]
+        # A picture a tool read is a user block too, in the same turn as the
+        # result it belongs with: this client folds the consecutive user
+        # messages into one, tool_result first, and the image travels as base64
+        # with its media type rather than as a data URL.
+        (Path(directory) / 'shot.png').write_bytes(b'\x89PNG\r\n\x1a\npayload')
+        requests.clear()
+        scenario = 'image'
+        result = subprocess.run([str(binary), 'Look at the screenshot'], cwd=directory,
+                                env=env, capture_output=True, text=True, timeout=20)
+        assert result.returncode == 0, result.stderr
+        assert len(requests) == 2, requests
+        second = requests[1]['body']
+        roles = [message['role'] for message in second['messages']]
+        assert roles == ['user', 'assistant', 'user'], roles
+        assert [block['type'] for block in second['messages'][1]['content']] == ['tool_use'], \
+            second['messages'][1]['content']
+        blocks = second['messages'][2]['content']
+        assert [block['type'] for block in blocks] == ['tool_result', 'image', 'text'], blocks
+        assert blocks[0]['tool_use_id'] == 'toolu_img', blocks[0]
+        # The result carries the news and not the bytes, which are in the
+        # block after it.
+        raw = blocks[0]['content']
+        status = json.loads(raw if isinstance(raw, str) else raw[0]['text'])
+        assert status['is_error'] is False, status
+        assert 'Image read: shot.png (image/png' in status['output'], status
+        assert 'iVBOR' not in json.dumps(status), status
+        assert blocks[1]['source'] == {'type': 'base64', 'media_type': 'image/png',
+                                       'data': base64.b64encode(b'\x89PNG\r\n\x1a\npayload').decode()}, \
+            blocks[1]
+        assert blocks[2]['text'] == '[image: shot.png]', blocks[2]
+        assert '↳ attached shot.png (image/png' in result.stderr, result.stderr
+
         print('PASS: Messages requests use /messages and /models with x-api-key, a '
               'system field, input_schema tools and a thinking budget, and return '
-              'tool results as user blocks with the signed thought intact')
+              'tool results as user blocks with the signed thought intact, with a '
+              'read picture in the same user turn')
 finally:
     server.shutdown()
     server.server_close()

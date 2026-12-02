@@ -11,9 +11,9 @@
 - **交互式 REPL** — 全屏对话，提示符固定在最后一行；↑/↓ 可以调出本次及以往运行
   的输入历史；`Ctrl+Z` 挂起、`fg` 重绘整屏。[说明](docs/ui.md)
 - **单次查询** — 直接把问题作为命令行参数传入
-- **工具调用** — `bash`、`read`、`write`（整文件写入）、`edit`（精确替换）、`apply_patch`、`ls`、`rg`/`grep`、
-  `fd`/`find`、`web_search`、`web_fetch`、`ask_user`、`plan`、`memory_save`/`memory_search`、
-  `announce_task`。[工具](docs/tools.md) · [搜索](docs/searching.md) ·
+- **工具调用** — `bash`、`read`、`read_image`（把图片附到对话里）、`write`（整文件写入）、
+  `edit`（精确替换）、`apply_patch`、`ls`、`rg`/`grep`、`fd`/`find`、`web_search`、`web_fetch`、
+  `ask_user`、`plan`、`memory_save`/`memory_search`、`announce_task`。[工具](docs/tools.md) · [搜索](docs/searching.md) ·
   [补丁](docs/patching.md) · [网络搜索与抓取](docs/web.md)
 - **多轮工具链** — 模型循环调用工具直到任务完成。[代理循环](docs/agent-loop.md)
 - **子 agent** — 把一件自足的任务交给同一个进程里的第二个 agent，并「看着」它：

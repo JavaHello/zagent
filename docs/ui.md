@@ -139,6 +139,14 @@ DeepSeek, `deepseek-flash` reads an attached picture while `deepseek-v4-pro`
 puts `[Unsupported Image]` in its place and the request still succeeds. Audio
 and video files are not attached this way.
 
+A picture need not come from the prompt either: the model attaches one itself
+with [`read_image`](tools.md#read_image), and it arrives in the same shape — an
+image content part of a user message of its own, named by a `[image: name]`
+placeholder. What the tool result carries is that the picture is there, with its
+format and size, because a tool result is text: the bytes travel in the message
+that follows it, and the request after that batch holds them. Every later
+request holds them too, as it holds the rest of the conversation.
+
 ## Prompt history
 
 ↑ and ↓ walk back and forward through the prompts of this session and earlier

@@ -75,6 +75,7 @@ pub fn build(b: *std.Build) void {
         "tests/responses_failure_integration.py",
         "tests/anthropic_integration.py",
         "tests/image_integration.py",
+        "tests/read_image_integration.py",
         "tests/grok_auth_integration.py",
         "tests/menu_integration.py",
         "tests/popup_integration.py",

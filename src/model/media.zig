@@ -187,6 +187,7 @@ fn reasonText(err: anyerror) []const u8 {
         error.NotDir => "a directory on the way is not one",
         error.AccessDenied => "permission denied",
         error.NameTooLong => "the path is too long",
+        error.NotAFile => "not a file",
         else => @errorName(err),
     };
 }
@@ -216,9 +217,27 @@ fn refuse(
 /// Read one image file into `images`, recognised by its magic bytes. The
 /// entry is appended only once the whole file is read and encoded.
 fn load(io: std.Io, allocator: std.mem.Allocator, images: *std.ArrayList(parse_common.Image), path: []const u8, limit: usize) !void {
+    const image = try readImageLimited(io, allocator, path, limit);
+    errdefer image.deinit(allocator);
+    try images.append(allocator, image);
+}
+
+/// Read one image file into the shape a message carries: the bytes as base64,
+/// the media type its magic bytes name, and the file's own name. This is the
+/// same reading a file named in a prompt goes through, asked by a tool that
+/// reads one on its own; the entry it returns is the caller's to free.
+pub fn readImage(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !parse_common.Image {
+    return readImageLimited(io, allocator, path, max_image_bytes);
+}
+
+/// `readImage` with the ceiling named, so the refusal of a file over it is
+/// cheap to test.
+fn readImageLimited(io: std.Io, allocator: std.mem.Allocator, path: []const u8, limit: usize) !parse_common.Image {
     const cwd = std.Io.Dir.cwd();
     const stat = try cwd.statFile(io, path, .{});
-    if (stat.kind != .file) return error.NotAnImage;
+    // A directory, a socket or a device is not a picture: the read that would
+    // follow is a failure dressed as one, and saying so here is cheaper.
+    if (stat.kind != .file) return error.NotAFile;
     if (stat.size > limit) return error.TooBig;
     const bytes = try cwd.readFileAlloc(io, path, allocator, .limited(limit));
     defer allocator.free(bytes);
@@ -231,12 +250,12 @@ fn load(io: std.Io, allocator: std.mem.Allocator, images: *std.ArrayList(parse_c
     errdefer allocator.free(name);
     const owned_type = try allocator.dupe(u8, media_type);
     errdefer allocator.free(owned_type);
-    try images.append(allocator, .{
+    return .{
         .media_type = owned_type,
         .data = data,
         .name = name,
         .bytes = bytes.len,
-    });
+    };
 }
 
 /// The media type the magic bytes name, or null when the file is not one of
@@ -401,4 +420,34 @@ test "a refused name is kept for the terminal as well as written into the text" 
     try testing.expectEqual(@as(usize, 1), attachment.refusals.len);
     try testing.expectEqualStrings("missing shot.png", attachment.refusals[0].name);
     try testing.expectEqualStrings("no such file", attachment.refusals[0].reason);
+}
+
+test "readImage hands back one image the tool that asked owns" {
+    const io = std.testing.io;
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "shot.png", .data = "\x89PNG\r\n\x1a\npayload" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "notes.txt", .data = "plain text" });
+    const directory = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(directory);
+    const shot = try std.fs.path.join(allocator, &.{ directory, "shot.png" });
+    defer allocator.free(shot);
+    const notes = try std.fs.path.join(allocator, &.{ directory, "notes.txt" });
+    defer allocator.free(notes);
+
+    const image = try readImage(io, allocator, shot);
+    defer image.deinit(allocator);
+    try testing.expectEqualStrings("image/png", image.media_type);
+    try testing.expectEqualStrings("shot.png", image.name);
+    try testing.expectEqual(@as(usize, 15), image.bytes);
+    const expected = try allocator.alloc(u8, std.base64.standard.Encoder.calcSize(15));
+    defer allocator.free(expected);
+    _ = std.base64.standard.Encoder.encode(expected, "\x89PNG\r\n\x1a\npayload");
+    try testing.expectEqualStrings(expected, image.data);
+
+    // A file that is not an image, and a name that is no file at all, are told
+    // apart from each other: the tool that asked says which one it met.
+    try testing.expectError(error.NotAnImage, readImage(io, allocator, notes));
+    try testing.expectError(error.NotAFile, readImage(io, allocator, directory));
 }

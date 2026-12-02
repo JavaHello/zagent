@@ -11,6 +11,7 @@ answer with the result — until the task is done, see
 |------|--------------|------|
 | `bash` | Run a Bash command | below |
 | `read` | Read one numbered page of a file | below |
+| `read_image` | Attach an image file to the conversation | below |
 | `write` | Create or overwrite a whole file | below |
 | `edit` | Replace one exact block in a file | below |
 | `ls` | List a directory | below |
@@ -139,6 +140,40 @@ output are identical to an earlier one is answered with a one-line marker naming
 that earlier result and the SHA-256 of the contents. The marker is never counted
 as the earlier result still being there — once it is gone from the context, the
 page is read in full again, see [Sessions](sessions.md#context).
+
+## `read_image`
+
+Reads one image file and attaches it to the conversation, so the model can look
+at a picture it found itself — a screenshot, a diagram, a plot — rather than
+only the ones a prompt named.
+
+| Argument | Required | Description |
+|----------|----------|-------------|
+| `path`   | yes | Path to the image file, relative to the working directory or absolute |
+
+A tool result is text and only text, and a picture cannot travel in it: a
+base64 payload long enough to hold one would cost the context the picture is
+supposed to save. So the result does not carry the bytes. It says the picture
+is there — the file's name, the format its magic bytes named and its size — and
+the bytes follow in a **user message of their own**, appended once the batch of
+tool results is in the history and named by the `[image: name]` placeholder the
+result quotes. (The Messages protocol takes tool results and images in one user
+turn, so there the picture joins the turn its result opened.) The request after the batch carries it, and every later request
+holds it as part of the conversation, as it holds any other message — until the
+conversation is [compressed](#compress_context), which drops the bytes of every
+image: the placeholders stay, and a picture still needed after that is read
+again.
+
+A file is recognised the way an image named in a prompt is: by its magic bytes,
+not its extension, and PNG, JPEG, GIF and WebP are the formats read. A name
+that is not there, a path that is not a file, a file that is not one of those
+formats and a file past the size ceiling are refused with the reason in the
+result — the ceiling lives in the code, not in the description the model is
+offered.
+
+How many images one message may carry and whether the provider accepts the
+picture at all are the limits described for [attachments](ui.md#image-attachments);
+a batch that reads more pictures than one message holds gets a message each.
 
 ## `write`
 

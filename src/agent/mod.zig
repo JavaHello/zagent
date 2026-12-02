@@ -91,6 +91,13 @@ pub const Agent = struct {
     io: std.Io,
     client: openai.Client,
     history: std.ArrayList(Message),
+    /// Images a tool read that the next request must carry. A tool result is
+    /// text and only text, so a picture cannot travel in it: `read_image`
+    /// leaves the bytes here and says so in its result, and the tool loop
+    /// appends them as a user message of their own once the batch of results
+    /// is in the history. Emptied by `flushQueuedImages` and by `deinit`, so
+    /// an interrupted turn frees what it read.
+    pending_images: std.ArrayList(parse_common.Image) = .empty,
     /// The skills whose instructions the conversation already carries, named
     /// by the activation block both `$name` and `load_skill` write. Maintained
     /// as messages join the history, so the question "is this skill already in
@@ -397,6 +404,8 @@ pub const Agent = struct {
         self.allocator.free(self.workspace);
         self.allocator.free(self.omit_names);
         self.terminal_title.deinit();
+        for (self.pending_images.items) |image| image.deinit(self.allocator);
+        self.pending_images.deinit(self.allocator);
         for (self.history.items) |msg| msg.deinit(self.allocator);
         self.history.deinit(self.allocator);
         self.client.deinit();
@@ -1711,6 +1720,11 @@ pub const Agent = struct {
                     // the append succeeds, so nothing frees it twice.
                     try self.appendOwnedToolMessage(result, call.id);
                 }
+                // A tool that read a picture cannot send it inside its
+                // result, so the bytes were queued: they travel as the user
+                // message after this batch, and the next request sees them
+                // together with the result that pointed at them.
+                try self.flushQueuedImages();
                 // A sub-agent's report is the reply that stands on its finished
                 // work, not the commentary it wrote before asking for tools:
                 // the next round starts the text the caller reads back.
@@ -1954,6 +1968,76 @@ pub const Agent = struct {
             .images = if (owned_images.len == 0) null else owned_images,
         });
         if (owned_images.len == 0) self.allocator.free(owned_images);
+        self.checkpoint();
+    }
+
+    /// Take an image a tool read, for the next request to carry. The caller
+    /// hands over the bytes and the strings that name them: the queue owns
+    /// them from here, and frees them if the turn never reaches the message
+    /// that would have carried them.
+    pub fn queueImage(self: *Agent, image: parse_common.Image) !void {
+        try self.pending_images.append(self.allocator, image);
+    }
+
+    /// Attach the images tools read since the last batch of results: one user
+    /// message per page of `media.max_images_per_message`, each carrying the
+    /// `[image: name]` placeholders that name it in the text. A batch that
+    /// read none appends nothing, so ordinary tool calls are unchanged.
+    ///
+    /// The message comes after the results rather than beside them because the
+    /// protocols have no other place for it: a tool result is a string, and a
+    /// user message is where an image belongs.
+    fn flushQueuedImages(self: *Agent) !void {
+        const queued = self.pending_images.items;
+        if (queued.len == 0) return;
+        // The queue is emptied before anything is appended: what a failure
+        // leaves behind is freed here, and what a message took is its own.
+        self.pending_images.items.len = 0;
+        var index: usize = 0;
+        while (index < queued.len) {
+            const end = @min(index + media.max_images_per_message, queued.len);
+            const page = queued[index..end];
+            self.appendImagePage(page) catch |err| {
+                // Nothing of this page reached the history, so the page and
+                // everything after it is freed here.
+                for (queued[index..]) |image| image.deinit(self.allocator);
+                return err;
+            };
+            for (page) |image| {
+                self.emitBestEffort(std.Io.File.stderr(), DIM ++ "  ↳ attached {s} ({s}, {d} KiB)\n" ++ RESET, .{ image.name, image.media_type, image.bytes / 1024 });
+                // Past this the provider decides, the same as for an image the
+                // prompt named: many refuse a picture this size.
+                if (image.bytes > 5 * 1024 * 1024) {
+                    self.emitBestEffort(std.Io.File.stderr(), DIM ++ "    over 5MB: the provider may refuse it\n" ++ RESET, .{});
+                }
+            }
+            index = end;
+        }
+    }
+
+    /// Append one page of queued images as the user message that carries them.
+    /// The images stay the caller's on failure: this copies the slice the
+    /// message holds and frees that copy, so only a message that joined the
+    /// history frees the bytes themselves.
+    fn appendImagePage(self: *Agent, page: []const parse_common.Image) !void {
+        var text: std.Io.Writer.Allocating = .init(self.allocator);
+        defer text.deinit();
+        for (page, 0..) |image, i| {
+            if (i > 0) try text.writer.writeByte(' ');
+            try text.writer.print("[image: {s}]", .{image.name});
+        }
+        const content = try self.allocator.dupe(u8, text.written());
+        errdefer self.allocator.free(content);
+        const images = try self.allocator.dupe(parse_common.Image, page);
+        errdefer self.allocator.free(images);
+        try self.history.append(self.allocator, .{
+            .role = "user",
+            .content = content,
+            .reasoning_content = null,
+            .tool_calls = null,
+            .tool_call_id = null,
+            .images = images,
+        });
         self.checkpoint();
     }
 
@@ -3518,6 +3602,58 @@ test "unified tools receive the owning agent through Context" {
     const plan = try tools.execute(ctx, "plan", "{}");
     defer plan.deinit(allocator);
     try std.testing.expect(!plan.is_error);
+}
+
+test "a picture a tool read becomes a user message of its own, after the batch" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const harness = try TestHarness.init(allocator, io);
+    defer harness.deinit(allocator);
+    const ctx: tools.Context = .{
+        .io = io,
+        .allocator = allocator,
+        .agent = &harness.agent,
+    };
+    try harness.tmp.dir.writeFile(io, .{ .sub_path = "shot.png", .data = "\x89PNG\r\n\x1a\npayload" });
+    const directory = try harness.tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(directory);
+    const shot = try std.fs.path.join(allocator, &.{ directory, "shot.png" });
+    defer allocator.free(shot);
+    const arguments = try std.fmt.allocPrint(allocator, "{{\"path\":\"{s}\"}}", .{shot});
+    defer allocator.free(arguments);
+
+    const result = try tools.execute(ctx, "read_image", arguments);
+    defer result.deinit(allocator);
+    try std.testing.expect(!result.is_error);
+    // The result names the picture and says where it went; the bytes are not
+    // in it, which is the whole reason the message below exists.
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "(image/png") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "[image: shot.png]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "tool result") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "base64") == null);
+
+    const before = harness.agent.history.items.len;
+    try harness.agent.flushQueuedImages();
+    try std.testing.expectEqual(before + 1, harness.agent.history.items.len);
+    const message = harness.agent.history.items[before];
+    try std.testing.expectEqualStrings("user", message.role);
+    try std.testing.expectEqualStrings("[image: shot.png]", message.content.?);
+    const images = message.images.?;
+    try std.testing.expectEqual(@as(usize, 1), images.len);
+    try std.testing.expectEqualStrings("image/png", images[0].media_type);
+    try std.testing.expectEqualStrings("shot.png", images[0].name);
+
+    // A second flush writes nothing: the queue it drained is empty, so a batch
+    // that read no picture appends no message.
+    try harness.agent.flushQueuedImages();
+    try std.testing.expectEqual(before + 1, harness.agent.history.items.len);
+
+    // The picture is read again only when a tool asks for it again.
+    const repeated = try tools.execute(ctx, "read_image", arguments);
+    defer repeated.deinit(allocator);
+    try std.testing.expect(!repeated.is_error);
+    try harness.agent.flushQueuedImages();
+    try std.testing.expectEqual(before + 2, harness.agent.history.items.len);
 }
 
 test "the sub-agent's progress line names its task and keeps to one line" {

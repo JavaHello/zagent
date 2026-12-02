@@ -14,6 +14,7 @@ const std = @import("std");
 const tool = @import("tool.zig");
 const bash = @import("bash.zig");
 const read = @import("read.zig");
+const read_image = @import("read_image.zig");
 const write = @import("write.zig");
 const edit = @import("edit.zig");
 const apply_patch = @import("apply_patch.zig");
@@ -34,6 +35,7 @@ const ToolResult = tool.ToolResult;
 pub const all = [_]tool.Tool{
     bash.spec,
     read.spec,
+    read_image.spec,
     write.spec,
     edit.spec,
     apply_patch.spec,

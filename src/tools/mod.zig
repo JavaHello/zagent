@@ -3,8 +3,8 @@
 //! specs, schemas and dispatch share the same registry as host tools.
 //!
 //! Each tool keeps its implementation, its arguments and its tests together —
-//! `bash.zig`, `read.zig`, `write.zig`, `edit.zig`, `apply_patch.zig`, `ls.zig`, `rg.zig`, `grep.zig`,
-//! `fd.zig`, `find.zig`, `web_fetch.zig`, `web_search.zig` — over a small shared floor: `result.zig`
+//! `bash.zig`, `read.zig`, `read_image.zig`, `write.zig`, `edit.zig`, `apply_patch.zig`, `ls.zig`,
+//! `rg.zig`, `grep.zig`, `fd.zig`, `find.zig`, `web_fetch.zig`, `web_search.zig` — over a small shared floor: `result.zig`
 //! for the shape of a result, `progress.zig` for the progress labels,
 //! `args.zig` for reading a call's JSON arguments, `summary.zig` for writing
 //! them as the line that announces the call, `search.zig` for what the
