@@ -468,8 +468,13 @@ const Decoded = struct {
 /// The character one entity stands for, and where the text after it starts.
 fn decodeEntity(text: []const u8, at: usize) ?Decoded {
     if (at >= text.len or text[at] != '&') return null;
-    const end = std.mem.indexOfScalarPos(u8, text, at, ';') orelse return null;
-    if (end - at > 12) return null;
+    // An entity is at most 12 bytes, so look for the ';' no further than that:
+    // scanning to the next one wherever it is would make every '&' in a
+    // document without a ';' walk the rest of the text, and the callers reach
+    // this once per byte.
+    const stop = @min(at + 13, text.len);
+    const rel = std.mem.indexOfScalar(u8, text[at..stop], ';') orelse return null;
+    const end = at + rel;
     const name = text[at + 1 .. end];
     if (name.len == 0) return null;
 
@@ -588,4 +593,34 @@ fn resolveLink(allocator: std.mem.Allocator, base_url: ?[]const u8, href: []cons
         return if (trimmed.len == 0) null else try allocator.dupe(u8, trimmed);
     };
     return try web.join(allocator, base, href);
+}
+
+test "entities decode by name and by number" {
+    try std.testing.expectEqual(@as(u21, '&'), decodeEntity("&amp;", 0).?.cp);
+    try std.testing.expectEqual(@as(u21, 'A'), decodeEntity("&#65;", 0).?.cp);
+    try std.testing.expectEqual(@as(u21, 'A'), decodeEntity("&#x41;", 0).?.cp);
+    try std.testing.expectEqual(@as(u21, 0x10ffff), decodeEntity("&#x10ffff;", 0).?.cp);
+    try std.testing.expectEqual(@as(usize, 5), decodeEntity("&amp;x", 0).?.next);
+    try std.testing.expectEqual(@as(u21, '&'), decodeEntity("x&amp;", 1).?.cp);
+    // An unknown name, an empty one, a number out of range: the '&' is text.
+    try std.testing.expectEqual(@as(?Decoded, null), decodeEntity("&nope;", 0));
+    try std.testing.expectEqual(@as(?Decoded, null), decodeEntity("&;", 0));
+    try std.testing.expectEqual(@as(?Decoded, null), decodeEntity("&#0;", 0));
+    try std.testing.expectEqual(@as(?Decoded, null), decodeEntity("&#x110000;", 0));
+}
+
+test "an entity that does not fit the 12-byte window is text" {
+    // '&', eleven bytes of name and ';' is the longest window that counts.
+    try std.testing.expectEqual(@as(?Decoded, null), decodeEntity("&abcdefghijk;", 0));
+    try std.testing.expectEqual(@as(?Decoded, null), decodeEntity("&abcdefghijkl;", 0));
+    // A ';' past the window is not an entity terminator, no matter how far the
+    // scan would have to go to find it.
+    try std.testing.expectEqual(@as(?Decoded, null), decodeEntity("&aaaaaaaaaaaaaaaaaaaa;", 0));
+}
+
+test "decodeEntities leaves loose ampersands alone" {
+    const a = std.testing.allocator;
+    const decoded = try decodeEntities(a, "&& &&amp; &x");
+    defer a.free(decoded);
+    try std.testing.expectEqualStrings("&& && &x", decoded);
 }
