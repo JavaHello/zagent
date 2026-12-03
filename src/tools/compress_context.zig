@@ -15,7 +15,7 @@ const tool = @import("tool.zig");
 
 pub const spec: tool.Tool = .{
     .name = "compress_context",
-    .description = "Compress the settled conversation to save context. It serializes the conversation (system prompt plus settled messages) to a JSON file, runs a compression agent that edits that file with RFC 6902 JSON Patch operations, then reloads the compressed messages and continues. The system prompt is never compressed. The turn that made this call is left intact. Give optional 'task' guidance about what must be preserved, and optional 'self_check_seconds' (default 60) and 'deadline_seconds' (default 300) for the compression run.",
+    .description = "Compress the settled conversation to save context: a compression agent summarizes the older messages, and the run continues on the shorter history. The system prompt is never compressed, and the turn that made this call is left intact. Give optional 'task' guidance about what must be preserved, and optional 'self_check_seconds' (default 60) and 'deadline_seconds' (default 300) for the compression run.",
     .parameters_json =
     \\{"type":"object","properties":{"task":{"type":"string","description":"Optional guidance for the compression agent: what must be preserved exactly, and what can be summarized or dropped."},"self_check_seconds":{"type":"integer","minimum":0,"maximum":3600,"description":"How long the compression agent works between self-checks, default 60."},"deadline_seconds":{"type":"integer","minimum":1,"maximum":86400,"description":"How long the compression agent may run, default 300."}},"required":[]}
     ,

@@ -15,7 +15,7 @@ const tool = @import("tool.zig");
 
 pub const spec: tool.Tool = .{
     .name = "read_video",
-    .description = "Read a video file and attach it to the conversation so you can watch it. A tool result carries text only, so the video is not in this result: it follows in a user message of its own, named by a `[video: name]` placeholder, at the end of this batch of calls. The file is recognised by its magic bytes; MP4, MOV, WebM/Matroska and AVI are read. `read` would hand back the bytes as text — this is the tool that reads a clip.",
+    .description = "Read a video file and attach it to the conversation so you can watch it; it is named by a `[video: name]` placeholder. The file is recognised by its magic bytes; MP4, MOV, WebM/Matroska and AVI are read. `read` would hand back the bytes as text — this is the tool that reads a clip.",
     .parameters_json =
     \\{"type":"object","properties":{"path":{"type":"string","description":"Path to the video file, relative to the working directory or absolute"}},"required":["path"]}
     ,

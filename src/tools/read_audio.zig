@@ -15,7 +15,7 @@ const tool = @import("tool.zig");
 
 pub const spec: tool.Tool = .{
     .name = "read_audio",
-    .description = "Read an audio file and attach it to the conversation so you can listen to it. A tool result carries text only, so the audio is not in this result: it follows in a user message of its own, named by a `[audio: name]` placeholder, at the end of this batch of calls. The file is recognised by its magic bytes; WAV, MP3, FLAC, OGG and M4A are read. `read` would hand back the bytes as text — this is the tool that reads a sound.",
+    .description = "Read an audio file and attach it to the conversation so you can listen to it; it is named by a `[audio: name]` placeholder. The file is recognised by its magic bytes; WAV, MP3, FLAC, OGG and M4A are read. `read` would hand back the bytes as text — this is the tool that reads a sound.",
     .parameters_json =
     \\{"type":"object","properties":{"path":{"type":"string","description":"Path to the audio file, relative to the working directory or absolute"}},"required":["path"]}
     ,

@@ -79,7 +79,7 @@ try:
         # The prompt gives fixed usage guidance, never runtime plan state.
         output = run('Plan the refactor')
         assert len(requests) == len(calls) + 1, (len(requests), output)
-        assert 'with no arguments to read the complete current plan' in instructions(requests[0])
+        assert 'with no arguments to read the current plan' in instructions(requests[0])
         assert all(instructions(body) == instructions(requests[0]) for body in requests)
         assert 'No plan is saved yet' not in instructions(requests[0])
         plan_schema = next(tool['parameters'] for tool in requests[0]['tools']
@@ -145,7 +145,7 @@ try:
         run('--resume', session, 'where were we?')
         assert len(requests) == before + 1
         assert '2/3 done' not in instructions(requests[-1]), instructions(requests[-1])
-        assert 'with no arguments to read the complete current plan' in instructions(requests[-1])
+        assert 'with no arguments to read the current plan' in instructions(requests[-1])
 
         # /plan clear empties it in memory and in the snapshot.
         output = run('--resume', session, stdin='/plan clear\n/plan\n/quit\n')

@@ -21,7 +21,7 @@ const tool = @import("tool.zig");
 
 pub const spec: tool.Tool = .{
     .name = "read_image",
-    .description = "Read an image file and attach it to the conversation so you can look at it. A tool result carries text only, so the picture is not in this result: it follows in a user message of its own, named by a `[image: name]` placeholder, at the end of this batch of calls. The file is recognised by its magic bytes; PNG, JPEG, GIF and WebP are read. `read` would hand back the bytes as text — this is the tool that reads a picture.",
+    .description = "Read an image file and attach it to the conversation so you can look at it; it is named by a `[image: name]` placeholder. The file is recognised by its magic bytes; PNG, JPEG, GIF and WebP are read. `read` would hand back the bytes as text — this is the tool that reads a picture.",
     .parameters_json =
     \\{"type":"object","properties":{"path":{"type":"string","description":"Path to the image file, relative to the working directory or absolute"}},"required":["path"]}
     ,
