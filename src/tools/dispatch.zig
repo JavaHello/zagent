@@ -15,6 +15,8 @@ const tool = @import("tool.zig");
 const bash = @import("bash.zig");
 const read = @import("read.zig");
 const read_image = @import("read_image.zig");
+const read_audio = @import("read_audio.zig");
+const read_video = @import("read_video.zig");
 const write = @import("write.zig");
 const edit = @import("edit.zig");
 const apply_patch = @import("apply_patch.zig");
@@ -36,6 +38,8 @@ pub const all = [_]tool.Tool{
     bash.spec,
     read.spec,
     read_image.spec,
+    read_audio.spec,
+    read_video.spec,
     write.spec,
     edit.spec,
     apply_patch.spec,

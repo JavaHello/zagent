@@ -121,12 +121,51 @@ pub fn toolError(allocator: std.mem.Allocator, comptime fmt: []const u8, args: a
     return .{ .output = try std.fmt.allocPrint(allocator, fmt, args), .is_error = true };
 }
 
-/// One image a message carries, in the shape both protocols send: the file's
-/// bytes as base64, and the media type its magic bytes named. All three
-/// strings are owned by the allocator that frees the message.
-pub const Image = struct {
-    /// The media type the magic bytes named: `image/png` and kin. The
-    /// extension that pointed at the file is not trusted with this.
+/// What a carried file is, for the protocols that spell their parts by kind
+/// and for the placeholder the text writes.
+pub const Kind = enum { image, audio, video };
+
+/// What a media type names: the kind of file it describes, read off its
+/// prefix.
+pub fn kindOf(media_type: []const u8) Kind {
+    if (std.mem.startsWith(u8, media_type, "audio/")) return .audio;
+    if (std.mem.startsWith(u8, media_type, "video/")) return .video;
+    return .image;
+}
+
+/// Which kinds of media this conversation may carry, as the configuration
+/// resolved them: images are offered by default everywhere, while audio and
+/// video follow the model — the full-modality backends (MiMo and kin) take
+/// them and no other endpoint does. Every kind is a switch of its own the
+/// settings can turn off or on against that default.
+///
+/// A kind that is off is refused where it would be carried: a file named in a
+/// prompt is left unattached with the reason in the text, and the tool that
+/// reads one of that kind is not offered and refuses the call.
+pub const Caps = struct {
+    image: bool = true,
+    audio: bool = false,
+    video: bool = false,
+
+    /// Whether a file of this kind may be attached.
+    pub fn enabled(self: Caps, kind: Kind) bool {
+        return switch (kind) {
+            .image => self.image,
+            .audio => self.audio,
+            .video => self.video,
+        };
+    }
+};
+
+/// One file a message carries, in the shape both protocols send: the file's
+/// bytes as base64, and the media type its magic bytes named. It began as
+/// images alone and now carries audio and video as well; the kind travels in
+/// the media type rather than in a field of its own. All three strings are
+/// owned by the allocator that frees the message.
+pub const Media = struct {
+    /// The media type the magic bytes named: `image/png`, `audio/wav`,
+    /// `video/mp4` and kin. The extension that pointed at the file is not
+    /// trusted with this.
     media_type: []const u8,
     /// The file's bytes as base64: the standard alphabet, padded, on one
     /// line. Each protocol wraps this its own way.
@@ -137,14 +176,19 @@ pub const Image = struct {
     /// How many bytes the file held before the encoding above.
     bytes: usize,
 
-    pub fn deinit(self: Image, allocator: std.mem.Allocator) void {
+    /// What this file is, read off the media type the magic bytes named.
+    pub fn kind(self: Media) Kind {
+        return kindOf(self.media_type);
+    }
+
+    pub fn deinit(self: Media, allocator: std.mem.Allocator) void {
         allocator.free(self.media_type);
         allocator.free(self.data);
         allocator.free(self.name);
     }
 
     /// A copy whose strings belong to `allocator`.
-    pub fn dupe(self: Image, allocator: std.mem.Allocator) !Image {
+    pub fn dupe(self: Media, allocator: std.mem.Allocator) !Media {
         const media_type = try allocator.dupe(u8, self.media_type);
         errdefer allocator.free(media_type);
         const data = try allocator.dupe(u8, self.data);
@@ -173,12 +217,14 @@ pub const Message = struct {
     response_items: ?[]const u8 = null,
     /// Sole owner of tool output and execution metadata; content stays null.
     tool_result: ?ToolResult = null,
-    /// The images attached to this message: the `[image: name]` placeholders
-    /// in `content` name them for the terminal, and this carries the bytes
-    /// the protocols send. Only a user message that named image files has
-    /// any; the field is absent from snapshots written before it existed and
-    /// reads as null.
-    images: ?[]Image = null,
+    /// The media attached to this message: the `[image: name]`, `[audio:
+    /// name]` and `[video: name]` placeholders in `content` name them for the
+    /// terminal, and this carries the bytes the protocols send. Only a user
+    /// message that named media files has any; the field is absent from
+    /// snapshots written before it existed and reads as null. The name is
+    /// what it began with — images alone — and stays `images` because that is
+    /// the key the session schema writes and reads.
+    images: ?[]Media = null,
 
     pub fn deinit(self: Message, allocator: std.mem.Allocator) void {
         if (self.content) |c| allocator.free(c);

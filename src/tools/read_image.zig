@@ -11,12 +11,12 @@
 //!
 //! The file is recognised the way an image named in a prompt is recognised —
 //! by its magic bytes rather than its extension, and refused with the reason
-//! in the result when it is not one of the formats both protocols send.
+//! in the result when it is not one of the formats both protocols send. The
+//! reading, the attaching and the refusals are shared with the two tools that
+//! read audio and video; this file holds the name, the description and the
+//! tests of the image one.
 const std = @import("std");
-const media = @import("../model/media.zig");
-const Agent = @import("../agent/mod.zig").Agent;
-const args_mod = @import("args.zig");
-const summary = @import("summary.zig");
+const read_media = @import("read_media.zig");
 const tool = @import("tool.zig");
 
 pub const spec: tool.Tool = .{
@@ -26,73 +26,16 @@ pub const spec: tool.Tool = .{
     \\{"type":"object","properties":{"path":{"type":"string","description":"Path to the image file, relative to the working directory or absolute"}},"required":["path"]}
     ,
     .label = "reading image…",
-    .summary = writeSummary,
+    .summary = read_media.writeSummary,
     .run = run,
 };
-
-/// The picture is named by its file: the format and the size are in the
-/// result, and the path is what tells two reads apart on the call's line.
-fn writeSummary(ctx: tool.Context, w: *std.Io.Writer, arguments: []const u8) !bool {
-    return summary.writeFields(w, ctx.allocator, arguments, &.{"path"});
-}
 
 fn run(ctx: tool.Context, arguments: []const u8) !tool.ToolResult {
     return execute(ctx, arguments);
 }
 
 pub fn execute(ctx: tool.Context, arguments: []const u8) !tool.ToolResult {
-    const path = args_mod.requiredString(ctx.allocator, arguments, "path") catch {
-        return ctx.refuse("Error: read_image needs a non-empty 'path' string naming the image file.");
-    };
-    defer ctx.allocator.free(path);
-    if (path.len == 0) {
-        return ctx.refuse("Error: read_image needs a non-empty 'path' string naming the image file.");
-    }
-    // The bytes are read before the agent is asked for: a call that names a
-    // file which is not an image is refused whether or not there is anywhere
-    // to attach one.
-    const image = media.readImage(ctx.io, ctx.allocator, path) catch |err| return failure(ctx, path, err);
-    // Freed here unless the queue takes it over below: every way out of this
-    // function but that hand-over comes through here, success or error alike.
-    var handed_over = false;
-    defer if (!handed_over) image.deinit(ctx.allocator);
-    const agent = ctx.agent orelse return ctx.refuse("Error: this tool requires an agent context.");
-    var text: std.Io.Writer.Allocating = .init(ctx.allocator);
-    defer text.deinit();
-    try text.writer.print(
-        "Image read: {s} ({s}, {d} KiB). A tool result carries text only, so the picture is not in this result: it follows in a user message of its own, named [image: {s}], which the next request carries. Analyse it there.",
-        .{ image.name, image.media_type, image.bytes / 1024, image.name },
-    );
-    // The same warning a prompt's own attachment gets: past this the provider
-    // decides, and a refusal said quietly is worse than a word.
-    if (image.bytes > media.warn_image_bytes) {
-        try text.writer.print(" It is over {d} MB, and the provider may refuse it.", .{media.warn_image_bytes / (1024 * 1024)});
-    }
-    const output = try text.toOwnedSlice();
-    errdefer ctx.allocator.free(output);
-    // Past this the agent owns the bytes the message will carry.
-    try agent.queueImage(image);
-    handed_over = true;
-    return .{ .output = output, .is_error = false };
-}
-
-/// Why a file was not read, in the words the model can act on. The size
-/// ceiling is the one in the code, quoted here where it refused a call rather
-/// than in the description the model is offered.
-fn failure(ctx: tool.Context, path: []const u8, err: anyerror) !tool.ToolResult {
-    return switch (err) {
-        error.TooBig, error.StreamTooLong => ctx.refuseFmt(
-            "Error: {s}: larger than the {d} MB limit; it was not read",
-            .{ path, media.max_image_bytes / (1024 * 1024) },
-        ),
-        error.NotAnImage => ctx.refuseFmt(
-            "Error: {s}: not a recognised image format; PNG, JPEG, GIF and WebP are read",
-            .{path},
-        ),
-        // The words a prompt's own attachment writes for the same failure, so
-        // a name refused either way is refused the same way.
-        else => ctx.refuseFmt("Error: {s}: {s}", .{ path, media.reasonText(err) }),
-    };
+    return read_media.execute(ctx, arguments, .image);
 }
 
 const testing = std.testing;

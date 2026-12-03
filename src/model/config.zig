@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const paths = @import("../util/paths.zig");
+const parse_common = @import("parse_common.zig");
 const provider = @import("provider.zig");
 
 const Provider = provider.Provider;
@@ -53,6 +54,12 @@ const ConfigFile = struct {
     prompt_cache_retention: ?[]u8 = null,
     max_tokens: ?u32 = null,
     debug: ?bool = null,
+    /// The media switches, tri-state: absent leaves the model's own default
+    /// standing; a value is on unless it is plainly off (`0`, `false`, `off`,
+    /// `no`).
+    media_image: ?bool = null,
+    media_audio: ?bool = null,
+    media_video: ?bool = null,
     web_search_url: ?[]u8 = null,
     web_search_key: ?[]u8 = null,
     web_fetch_url: ?[]u8 = null,
@@ -200,6 +207,14 @@ fn applyConfigValue(allocator: std.mem.Allocator, config: *ConfigFile, key: []co
         if (value.len > 0) config.max_tokens = try parseMaxTokens(value);
     } else if (std.ascii.eqlIgnoreCase(key, "AI_DEBUG")) {
         config.debug = flagValue(value);
+    } else if (std.ascii.eqlIgnoreCase(key, "AI_MEDIA_IMAGE")) {
+        // A blank value is the setting written to nothing — unset, like a
+        // blank environment entry — so the model's default stands.
+        if (value.len > 0) config.media_image = flagValue(value);
+    } else if (std.ascii.eqlIgnoreCase(key, "AI_MEDIA_AUDIO")) {
+        if (value.len > 0) config.media_audio = flagValue(value);
+    } else if (std.ascii.eqlIgnoreCase(key, "AI_MEDIA_VIDEO")) {
+        if (value.len > 0) config.media_video = flagValue(value);
     } else if (std.ascii.eqlIgnoreCase(key, "WEB_SEARCH_URL")) {
         try setString(allocator, &config.web_search_url, value);
     } else if (std.ascii.eqlIgnoreCase(key, "WEB_SEARCH_KEY")) {
@@ -221,6 +236,29 @@ fn flagValue(value: []const u8) bool {
         !std.ascii.eqlIgnoreCase(trimmed, "false") and
         !std.ascii.eqlIgnoreCase(trimmed, "off") and
         !std.ascii.eqlIgnoreCase(trimmed, "no");
+}
+
+/// One media switch: the environment, then the file, and null where neither
+/// spoke — the model's own default then stands. A blank exported value is the
+/// setting exported to nothing, so it leaves the file's answer in place.
+fn resolveMediaFlag(
+    allocator: std.mem.Allocator,
+    env: *const std.process.Environ.Map,
+    name: []const u8,
+    file_value: ?bool,
+) !?bool {
+    const raw = try envVarOwned(allocator, env, name) orelse return file_value;
+    defer allocator.free(raw);
+    if (raw.len == 0) return file_value;
+    return flagValue(raw);
+}
+
+/// Whether the model a request names is one of the full-modality backends —
+/// MiMo and kin — that accept audio and video parts where every other
+/// endpoint carries images alone. The name is all that is known at
+/// configuration time, and it is the model the user wrote that says.
+fn fullModalityModel(model: []const u8) bool {
+    return std.ascii.findIgnoreCase(model, "mimo") != null;
 }
 
 /// Read a whole file through a `std.Io.File.Reader`, growing the buffer as needed.
@@ -491,6 +529,17 @@ fn resolve(
     // by the command line rather than here.
     const debug = if (env.get("AI_DEBUG")) |value| flagValue(value) else (file_config.debug orelse false);
 
+    // The media switches follow the model where they are silent: images
+    // everywhere, audio and video only on a full-modality backend. Each kind
+    // is a switch of its own, and a setting wins over that default in either
+    // direction.
+    const full_modality = fullModalityModel(model);
+    const media = parse_common.Caps{
+        .image = (try resolveMediaFlag(allocator, env, "AI_MEDIA_IMAGE", file_config.media_image)) orelse true,
+        .audio = (try resolveMediaFlag(allocator, env, "AI_MEDIA_AUDIO", file_config.media_audio)) orelse full_modality,
+        .video = (try resolveMediaFlag(allocator, env, "AI_MEDIA_VIDEO", file_config.media_video)) orelse full_modality,
+    };
+
     return .{
         .allocator = allocator,
         .api_key = api_key,
@@ -505,6 +554,7 @@ fn resolve(
         .provider = selected_provider,
         .protocol = spec.protocol,
         .debug = debug,
+        .media = media,
         .web_search_url = web_search_url,
         .web_search_key = web_search_key,
         .web_fetch_url = web_fetch_url,
@@ -546,6 +596,10 @@ pub const Config = struct {
     /// Whether to record a debug trace and render its report. `--debug` on the
     /// command line turns it on as well; nothing here can turn it off.
     debug: bool = false,
+    /// Which kinds of media a conversation may carry: the `AI_MEDIA_*`
+    /// switches as they resolved against the model's own default — images
+    /// everywhere, audio and video only on a full-modality backend.
+    media: parse_common.Caps = .{},
     /// Where `web_search` sends a query, and the key the service wants; null
     /// searches DuckDuckGo's own results page.
     web_search_url: ?[]const u8 = null,
@@ -867,6 +921,75 @@ test "debug tracing is a switch the file and the environment can both set" {
     const off = try resolve(allocator, &on_file, &off_env);
     defer off.deinit();
     try std.testing.expect(!off.debug);
+}
+
+test "media kinds follow the model, and the switches decide against it" {
+    const allocator = std.testing.allocator;
+
+    // An ordinary model carries images alone: audio and video belong to the
+    // full-modality backends, and are off everywhere else.
+    var plain_env = try testEnv(allocator, &.{});
+    defer plain_env.deinit();
+    var plain_file = try testFile(allocator, &.{.{ "AI_MODEL", "test-model" }});
+    defer plain_file.deinit(allocator);
+    const plain = try resolve(allocator, &plain_file, &plain_env);
+    defer plain.deinit();
+    try std.testing.expect(plain.media.image);
+    try std.testing.expect(!plain.media.audio);
+    try std.testing.expect(!plain.media.video);
+
+    // A MiMo name opens all three, by default and without a word of config.
+    var mimo_env = try testEnv(allocator, &.{.{ "AI_MODEL", "MiMo-VL-7B" }});
+    defer mimo_env.deinit();
+    var mimo_file = ConfigFile{};
+    defer mimo_file.deinit(allocator);
+    const mimo = try resolve(allocator, &mimo_file, &mimo_env);
+    defer mimo.deinit();
+    try std.testing.expect(mimo.media.image);
+    try std.testing.expect(mimo.media.audio);
+    try std.testing.expect(mimo.media.video);
+
+    // Every kind is a switch of its own and wins against the default in
+    // either direction, with the environment over the file: here images go
+    // off and audio goes on for a plain model.
+    var off_env = try testEnv(allocator, &.{.{ "AI_MEDIA_IMAGE", "off" }});
+    defer off_env.deinit();
+    var overrides = try testFile(allocator, &.{
+        .{ "AI_MODEL", "test-model" },
+        .{ "AI_MEDIA_AUDIO", "on" },
+        .{ "AI_MEDIA_VIDEO", "yes" },
+        .{ "AI_MEDIA_IMAGE", "on" },
+    });
+    defer overrides.deinit(allocator);
+    const mixed = try resolve(allocator, &overrides, &off_env);
+    defer mixed.deinit();
+    try std.testing.expect(!mixed.media.image);
+    try std.testing.expect(mixed.media.audio);
+    try std.testing.expect(mixed.media.video);
+
+    // A MiMo model can be reined in the same way.
+    var quiet_env = try testEnv(allocator, &.{
+        .{ "AI_MODEL", "mimo-test" },
+        .{ "AI_MEDIA_AUDIO", "0" },
+    });
+    defer quiet_env.deinit();
+    var quiet_file = try testFile(allocator, &.{.{ "AI_MEDIA_VIDEO", "false" }});
+    defer quiet_file.deinit(allocator);
+    const quiet = try resolve(allocator, &quiet_file, &quiet_env);
+    defer quiet.deinit();
+    try std.testing.expect(quiet.media.image);
+    try std.testing.expect(!quiet.media.audio);
+    try std.testing.expect(!quiet.media.video);
+
+    // A blank exported value is the setting exported to nothing: the file's
+    // answer stands.
+    var blank_env = try testEnv(allocator, &.{.{ "AI_MEDIA_AUDIO", "" }});
+    defer blank_env.deinit();
+    var blank_file = try testFile(allocator, &.{.{ "AI_MEDIA_AUDIO", "off" }});
+    defer blank_file.deinit(allocator);
+    const blank = try resolve(allocator, &blank_file, &blank_env);
+    defer blank.deinit();
+    try std.testing.expect(!blank.media.audio);
 }
 
 test "provider preset supplies defaults" {

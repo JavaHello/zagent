@@ -3,12 +3,13 @@
 //! specs, schemas and dispatch share the same registry as host tools.
 //!
 //! Each tool keeps its implementation, its arguments and its tests together —
-//! `bash.zig`, `read.zig`, `read_image.zig`, `write.zig`, `edit.zig`, `apply_patch.zig`, `ls.zig`,
+//! `bash.zig`, `read.zig`, `read_image.zig`, `read_audio.zig`, `read_video.zig`, `write.zig`, `edit.zig`, `apply_patch.zig`, `ls.zig`,
 //! `rg.zig`, `grep.zig`, `fd.zig`, `find.zig`, `web_fetch.zig`, `web_search.zig` — over a small shared floor: `result.zig`
 //! for the shape of a result, `progress.zig` for the progress labels,
 //! `args.zig` for reading a call's JSON arguments, `summary.zig` for writing
 //! them as the line that announces the call, `search.zig` for what the
-//! four search tools have in common, `web.zig` for the one HTTP client both web
+//! four search tools have in common, `read_media.zig` for what the three
+//! media tools have in common, `web.zig` for the one HTTP client both web
 //! tools ask through, `html.zig` for reading a page as text, and `util.zig` for
 //! a handful of helpers.
 //! `ccr.zig` is the cache a tool's output is kept in when it is too long for one

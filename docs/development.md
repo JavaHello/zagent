@@ -80,6 +80,8 @@ src/
     bash.zig     — bash
     read.zig     — read: one numbered page of a file, a repeat folded into a marker
     read_image.zig — read_image: an image file attached to the conversation
+    read_audio.zig — read_audio: an audio file attached to the conversation
+    read_video.zig — read_video: a video file attached to the conversation
     write.zig    — write: whole-file writes
     edit.zig     — edit: exact-block replacements
     apply_patch.zig — apply_patch: a Git unified diff
@@ -187,11 +189,13 @@ Session tools — memory, the plan, sub-agents, questions to the user, the MCP
 loader and `announce_task` — also own their implementations in `src/tools/` and
 share the dispatch registry. They access session state through `ctx.agent`;
 Agent retains session ownership, supervised-run lifecycles and terminal IO.
-`read_image` uses that access for the one thing a tool result cannot carry:
-it reads the file itself and hands the picture to the agent's queue
-(`Agent.queueImage`), which the tool loop drains into a user message of its own
-after the batch of results — a result is text, and the bytes travel in the
-message that follows it.
+The three media tools — `read_image`, `read_audio` and `read_video`, whose
+shared floor is `read_media.zig` — use that access for the one thing a tool
+result cannot carry: they read the file themselves and hand it to the agent's
+queue (`Agent.queueImage`), which the tool loop drains into a user message of
+its own after the batch of results — a result is text, and the bytes travel in
+the message that follows it. Each refuses a file of another kind and a kind
+the `AI_MEDIA_*` switches turned off.
 Tool-specific argument summaries and dynamic progress labels belong to the
 spec's optional `summary` and `progress` callbacks, not name checks in Agent.
 Only a connected MCP server's tool is matched by its prefix rather than a

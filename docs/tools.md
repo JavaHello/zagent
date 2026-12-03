@@ -12,6 +12,8 @@ answer with the result — until the task is done, see
 | `bash` | Run a Bash command | below |
 | `read` | Read one numbered page of a file | below |
 | `read_image` | Attach an image file to the conversation | below |
+| `read_audio` | Attach an audio file to the conversation | below |
+| `read_video` | Attach a video file to the conversation | below |
 | `write` | Create or overwrite a whole file | below |
 | `edit` | Replace one exact block in a file | below |
 | `ls` | List a directory | below |
@@ -172,8 +174,47 @@ result — the ceiling lives in the code, not in the description the model is
 offered.
 
 How many images one message may carry and whether the provider accepts the
-picture at all are the limits described for [attachments](ui.md#image-attachments);
+picture at all are the limits described for [attachments](ui.md#media-attachments);
 a batch that reads more pictures than one message holds gets a message each.
+
+Whether a kind of media may be attached at all is a matter of
+[configuration](configuration.md): images are on by default, and audio and
+video come with the full-modality models (MiMo and kin) and the `AI_MEDIA_*`
+switches. A kind that is off brings neither attachments nor its tool below.
+
+## `read_audio`
+
+Reads one audio file and attaches it to the conversation, so the model can
+listen to a recording a prompt did not name. It is `read_image`'s twin for
+sound: the same `path` argument, the same shape of result, the same user
+message of its own named by a `[audio: name]` placeholder — see
+[`read_image`](#read_image) for how the two work.
+
+| Argument | Required | Description |
+|----------|----------|-------------|
+| `path`   | yes | Path to the audio file, relative to the working directory or absolute |
+
+The formats read are WAV, MP3, FLAC, OGG and M4A, recognised by their magic
+bytes rather than by the extension. The tool is offered only when the audio
+capability is on — the full-modality backends (MiMo and kin) take audio parts,
+and the Messages API carries images only — and a call that names a file of
+another kind is refused with both kinds named.
+
+## `read_video`
+
+Reads one video file and attaches it to the conversation, so the model can
+watch a clip a prompt did not name. Again `read_image`'s twin: the same
+argument, the same result and the same follow-up message, named by a
+`[video: name]` placeholder.
+
+| Argument | Required | Description |
+|----------|----------|-------------|
+| `path`   | yes | Path to the video file, relative to the working directory or absolute |
+
+The formats read are MP4, MOV, WebM/Matroska and AVI, recognised by their
+magic bytes. The tool is offered only when the video capability is on, which
+is the same full-modality backends, and a file of another kind is refused with
+both kinds named.
 
 ## `write`
 

@@ -64,8 +64,8 @@ test "omitted names drop from the startup defaults and search selection still ap
         for (parsed.value.object.get("tools").?.array.items) |tool| {
             try names.put(tool.object.get("name").?.string, {});
         }
-        try std.testing.expectEqual(@as(usize, 17), names.count());
-        for ([_][]const u8{ "memory_search", "bash", "read", "read_image", "write", "edit", "apply_patch", "ls", "web_fetch", "web_search", "json_patch", "report", "ccr_retrieve", "load_skill", "read_skill_resource" }) |name| {
+        try std.testing.expectEqual(@as(usize, 19), names.count());
+        for ([_][]const u8{ "memory_search", "bash", "read", "read_image", "read_audio", "read_video", "write", "edit", "apply_patch", "ls", "web_fetch", "web_search", "json_patch", "report", "ccr_retrieve", "load_skill", "read_skill_resource" }) |name| {
             try std.testing.expect(names.contains(name));
         }
         for (omit) |name| try std.testing.expect(!names.contains(name));
@@ -1895,7 +1895,7 @@ fn messageContent(arena: std.mem.Allocator, message: Message) !std.json.Value {
     const images = message.images orelse return .{ .string = text };
     if (images.len == 0) return .{ .string = text };
     var parts: std.json.Array = .init(arena);
-    for (images) |image| try parts.append(try imagePart(arena, image));
+    for (images) |image| try parts.append(try mediaPart(arena, image));
     if (text.len > 0) {
         var object: std.json.ObjectMap = .{};
         try object.put(arena, "type", .{ .string = "input_text" });
@@ -1905,13 +1905,22 @@ fn messageContent(arena: std.mem.Allocator, message: Message) !std.json.Value {
     return .{ .array = parts };
 }
 
-/// One image as a Responses part: a data URL of the media type the magic
-/// bytes named and the base64 the message carries.
-fn imagePart(arena: std.mem.Allocator, image: parse_common.Image) !std.json.Value {
-    const url = try std.fmt.allocPrint(arena, "data:{s};base64,{s}", .{ image.media_type, image.data });
+/// One attachment as a Responses part. Images go as the `input_image` part
+/// the API defines around a data URL; audio and video go as the
+/// `input_audio` and `input_video` parts the full-modality backends (MiMo
+/// and kin) define, each around a data URL the same way. A plain OpenAI
+/// endpoint carries no video and spells its audio parts otherwise: this is
+/// the shape the openai-compatible backends that see audio and video take.
+fn mediaPart(arena: std.mem.Allocator, media: parse_common.Media) !std.json.Value {
+    const url = try std.fmt.allocPrint(arena, "data:{s};base64,{s}", .{ media.media_type, media.data });
+    const part_type: []const u8, const url_key: []const u8 = switch (media.kind()) {
+        .image => .{ "input_image", "image_url" },
+        .audio => .{ "input_audio", "audio_url" },
+        .video => .{ "input_video", "video_url" },
+    };
     var object: std.json.ObjectMap = .{};
-    try object.put(arena, "type", .{ .string = "input_image" });
-    try object.put(arena, "image_url", .{ .string = url });
+    try object.put(arena, "type", .{ .string = part_type });
+    try object.put(arena, url_key, .{ .string = url });
     return .{ .object = object };
 }
 
@@ -3414,7 +3423,7 @@ test "a request with no stop flag is judged on its silence alone" {
 
 test "a user message's images become input_image parts before the text" {
     const a = std.testing.allocator;
-    var images = [_]parse_common.Image{.{
+    var images = [_]parse_common.Media{.{
         .media_type = "image/png",
         .data = "aGVsbG8=",
         .name = "shot.png",
@@ -3435,6 +3444,29 @@ test "a user message's images become input_image parts before the text" {
     try std.testing.expectEqualStrings("data:image/png;base64,aGVsbG8=", parts[0].object.get("image_url").?.string);
     try std.testing.expectEqualStrings("input_text", parts[1].object.get("type").?.string);
     try std.testing.expectEqualStrings("look at [image: shot.png]", parts[1].object.get("text").?.string);
+}
+
+test "audio and video become input_audio and input_video parts around data URLs" {
+    const a = std.testing.allocator;
+    var images = [_]parse_common.Media{
+        .{ .media_type = "audio/mpeg", .data = "aWQz", .name = "clip.mp3", .bytes = 3 },
+        .{ .media_type = "video/mp4", .data = "ZnR5cA==", .name = "reel.mp4", .bytes = 4 },
+    };
+    const messages = [_]Message{
+        .{ .role = "user", .content = "hear [audio: clip.mp3] and watch [video: reel.mp4]", .reasoning_content = null, .tool_calls = null, .tool_call_id = null, .images = &images },
+    };
+    const encoded = try buildRequestWithToolSelection(a, "provider/model", &messages, 32, null, false, .{});
+    defer a.free(encoded);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, encoded, .{});
+    defer parsed.deinit();
+    const input = parsed.value.object.get("input").?.array.items;
+    const parts = input[0].object.get("content").?.array.items;
+    try std.testing.expectEqual(@as(usize, 3), parts.len);
+    try std.testing.expectEqualStrings("input_audio", parts[0].object.get("type").?.string);
+    try std.testing.expectEqualStrings("data:audio/mpeg;base64,aWQz", parts[0].object.get("audio_url").?.string);
+    try std.testing.expectEqualStrings("input_video", parts[1].object.get("type").?.string);
+    try std.testing.expectEqualStrings("data:video/mp4;base64,ZnR5cA==", parts[1].object.get("video_url").?.string);
+    try std.testing.expectEqualStrings("input_text", parts[2].object.get("type").?.string);
 }
 
 test "a text-only message still travels as a plain string" {

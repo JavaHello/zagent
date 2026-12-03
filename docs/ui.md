@@ -117,35 +117,52 @@ until you press Enter to send. A multiline entry is stored and recalled like
 any other: the history file keeps it on one line, with the line breaks inside
 it escaped.
 
-## Image attachments
+## Media attachments
 
-A prompt may name image files to send with it. `@path` attaches the file at
-that path, and a bare name ending in `.png`, `.jpg`, `.jpeg`, `.gif` or
-`.webp` is attached when a file of that name is there — a name only prose
-mentions is left alone. A path with spaces in it is quoted the way a shell
+A prompt may name image, audio and video files to send with it. `@path`
+attaches the file at that path, and a bare name ending in a media extension —
+`.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.wav`, `.mp3`, `.flac`, `.ogg`,
+`.m4a`, `.mp4`, `.mov`, `.webm`, `.mkv` or `.avi` — is attached when a file
+of that name is there, and a name only prose mentions is left alone. A path with spaces in it is quoted the way a shell
 quotes one, `@"my shot.png"` or `'my shot.png'`, with or without the `@`.
 Each file is recognised by its magic bytes rather than by its extension, and
-one that is not an image, is over 50MB or cannot be read leaves a note in the
-prompt saying so rather than going quietly — the terminal says so too, under
-the line that asked. The text the model receives carries a `[image: name]`
-placeholder for each attachment; the bytes travel as base64 image content in
-the request itself.
+one that is not a recognised image, audio or video format, is over its size
+ceiling or cannot be read leaves a note in the prompt saying so rather than
+going quietly — the terminal says so too, under the line that asked. The
+ceiling is 50MB for an image, 100MB for audio and 300MB for video, and the
+refusal quotes the number that decided it. The text the
+model receives carries a `[image: name]`, `[audio: name]` or `[video: name]`
+placeholder for each attachment; the bytes travel as base64 content in the
+request itself.
 
-What happens then is up to the provider: Anthropic's Messages API and the
-OpenAI Responses API both take PNG, JPEG, GIF and WebP, and many endpoints
-refuse an image over 5MB — zagent says so when it attaches one. Whether the
-model can see it is a separate question the provider answers quietly: on
-DeepSeek, `deepseek-flash` reads an attached picture while `deepseek-v4-pro`
-puts `[Unsupported Image]` in its place and the request still succeeds. Audio
-and video files are not attached this way.
+What happens then is up to the provider. Both protocols carry PNG, JPEG, GIF
+and WebP images, and many endpoints refuse an image over 5MB — zagent says so
+when it attaches one. Audio and video go as the `input_audio` and
+`input_video` parts the Responses API gets around a data URL, the shape the
+full-modality backends (MiMo and kin) take; the Messages API carries images
+only, and an audio or video attachment reaches it as a note naming what went
+unsent. Whether the model can see it is a separate question the provider
+answers quietly: on DeepSeek, `deepseek-flash` reads an attached picture while
+`deepseek-v4-pro` puts `[Unsupported Image]` in its place and the request
+still succeeds.
 
-A picture need not come from the prompt either: the model attaches one itself
-with [`read_image`](tools.md#read_image), and it arrives in the same shape — an
-image content part of a user message of its own, named by a `[image: name]`
-placeholder. What the tool result carries is that the picture is there, with its
-format and size, because a tool result is text: the bytes travel in the message
-that follows it, and the request after that batch holds them. Every later
-request holds them too, as it holds the rest of the conversation.
+A file need not come from the prompt either: the model attaches one itself
+with [`read_image`](tools.md#read_image), [`read_audio`](tools.md#read_audio)
+or [`read_video`](tools.md#read_video), and it arrives in the same shape — a
+content part of a user message of its own, named by its `[image: name]`,
+`[audio: name]` or `[video: name]` placeholder. What the tool result carries
+is that the file is there, with its format and size, because a tool result is
+text: the bytes travel in the message that follows it, and the request after
+that batch holds them. Every later request holds them too, as it holds the
+rest of the conversation.
+
+Which kinds may be attached at all is a switch each: images are on everywhere
+by default, audio and video come with the models that take them (MiMo and
+kin), and `AI_MEDIA_IMAGE`, `AI_MEDIA_AUDIO` and `AI_MEDIA_VIDEO` in the
+[configuration](configuration.md) turn any of them off or on against that
+default. A kind that is off is not attached — a name typed for one is left in
+the prompt with a note saying so — and its tool is neither offered to the
+model nor answers a call.
 
 ## Prompt history
 

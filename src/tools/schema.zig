@@ -73,6 +73,8 @@ pub const bash = hostDefinition(dispatch.specOf("bash"));
 pub const ccr_retrieve = hostDefinition(dispatch.specOf("ccr_retrieve"));
 pub const read = hostDefinition(dispatch.specOf("read"));
 pub const read_image = hostDefinition(dispatch.specOf("read_image"));
+pub const read_audio = hostDefinition(dispatch.specOf("read_audio"));
+pub const read_video = hostDefinition(dispatch.specOf("read_video"));
 pub const write = hostDefinition(dispatch.specOf("write"));
 pub const edit = hostDefinition(dispatch.specOf("edit"));
 pub const apply_patch = hostDefinition(dispatch.specOf("apply_patch"));
@@ -109,11 +111,12 @@ pub const read_skill_resource = hostDefinition(dispatch.specOf("read_skill_resou
 /// Ordered default set. Copy individual definitions into arrays or ArrayLists
 /// to compose a different set without changing the definitions themselves.
 pub const builtin = [_]ToolDefinition{
-    memory_search,    bash,        read,          read_image, write,
-    edit,             apply_patch, ls,            rg,         fd,
-    grep,             find,        web_fetch,     web_search, json_patch,
-    ask_user,         memory_save, announce_task, plan,       subagent,
-    compress_context, report,      ccr_retrieve,  load_skill, read_skill_resource,
+    memory_search, bash,                read,             read_image,  read_audio,
+    read_video,    write,               edit,             apply_patch, ls,
+    rg,            fd,                  grep,             find,        web_fetch,
+    web_search,    json_patch,          ask_user,         memory_save, announce_task,
+    plan,          subagent,            compress_context, report,      ccr_retrieve,
+    load_skill,    read_skill_resource,
 };
 
 test "write and edit have separate required arguments" {

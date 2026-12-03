@@ -97,7 +97,7 @@ pub const Agent = struct {
     /// appends them as a user message of their own once the batch of results
     /// is in the history. Emptied by `flushQueuedImages` and by `deinit`, so
     /// an interrupted turn frees what it read.
-    pending_images: std.ArrayList(parse_common.Image) = .empty,
+    pending_images: std.ArrayList(parse_common.Media) = .empty,
     /// The skills whose instructions the conversation already carries, named
     /// by the activation block both `$name` and `load_skill` write. Maintained
     /// as messages join the history, so the question "is this skill already in
@@ -303,6 +303,18 @@ pub const Agent = struct {
             .subagent => &subagent_omitted,
         });
         if (!skills.hasAny()) try omit.appendSlice(allocator, &agent_prompt.skills_omitted);
+        // A kind of media the configuration turned off has no tool either:
+        // one that read it would have nowhere to attach it, and a tool whose
+        // only answer would be a refusal is one the model should never spend
+        // a turn on. Images are on by default; audio and video follow the
+        // model and the `AI_MEDIA_*` switches.
+        inline for (.{
+            .{ "read_image", config.media.image },
+            .{ "read_audio", config.media.audio },
+            .{ "read_video", config.media.video },
+        }) |media_tool| {
+            if (!media_tool[1]) try omit.append(allocator, media_tool[0]);
+        }
         const omit_names = try omit.toOwnedSlice(allocator);
         errdefer allocator.free(omit_names);
         client.builtin_omit = omit_names;
@@ -326,8 +338,8 @@ pub const Agent = struct {
         var scratch = try scratch_mod.Scratch.init(io, allocator, env);
         errdefer scratch.deinit(allocator);
         const system_content = switch (options.role) {
-            .main => try buildSystemPrompt(allocator, mcp_registry, skills, memory.enabled, search, &host, workspace, scratch.path),
-            .subagent => try buildSubagentPrompt(allocator, mcp_registry, skills, memory.enabled, search, &host, workspace, scratch.path),
+            .main => try buildSystemPrompt(allocator, mcp_registry, skills, memory.enabled, search, config.media, &host, workspace, scratch.path),
+            .subagent => try buildSubagentPrompt(allocator, mcp_registry, skills, memory.enabled, search, config.media, &host, workspace, scratch.path),
         };
         errdefer allocator.free(system_content);
         try history.append(allocator, .{
@@ -483,12 +495,12 @@ pub const Agent = struct {
     /// warning past the size the provider may refuse. Both an image the prompt
     /// named and one a tool read are noted the same way, so the warning and
     /// its number live here alone.
-    fn noteAttachedImage(self: *Agent, image: parse_common.Image) void {
+    fn noteAttachedMedia(self: *Agent, image: parse_common.Media) void {
         self.emitBestEffort(std.Io.File.stderr(), DIM ++ "  ↳ attached {s} ({s}, {d} KiB)\n" ++ RESET, .{ image.name, image.media_type, image.bytes / 1024 });
         // Past this the provider decides: many reject an image of this size,
         // and a silent failure later is worse than a word here.
-        if (image.bytes > media.warn_image_bytes) {
-            self.emitBestEffort(std.Io.File.stderr(), DIM ++ "    over {d}MB: the provider may refuse it\n" ++ RESET, .{media.warn_image_bytes / (1024 * 1024)});
+        if (image.bytes > media.warn_media_bytes) {
+            self.emitBestEffort(std.Io.File.stderr(), DIM ++ "    over {d}MB: the provider may refuse it\n" ++ RESET, .{media.warn_media_bytes / (1024 * 1024)});
         }
     }
 
@@ -988,10 +1000,10 @@ pub const Agent = struct {
         // The image files the line names are read before the text goes
         // anywhere: the skill instructions a `$name` adds may mention file
         // names of their own, and those are prose.
-        var attachment = try media.extract(self.io, self.allocator, query);
+        var attachment = try media.extract(self.io, self.allocator, query, self.config.media);
         defer attachment.deinit(self.allocator);
         for (attachment.images) |image| {
-            self.noteAttachedImage(image);
+            self.noteAttachedMedia(image);
         }
         // A name the user typed to attach says why it is not attached here as
         // well as in the prompt: the answer may not repeat it, and a line that
@@ -1483,7 +1495,7 @@ pub const Agent = struct {
         self.checkpoint();
     }
 
-    fn processQueryInner(self: *Agent, query: []const u8, images: ?[]const parse_common.Image) !void {
+    fn processQueryInner(self: *Agent, query: []const u8, images: ?[]const parse_common.Media) !void {
         try self.appendUserMessageWithImages(query, images);
         if (self.trace) |trace| trace.query(self.traceCtx(), query);
         // A request boundary: whatever the last turn left pending is on disk
@@ -1946,10 +1958,10 @@ pub const Agent = struct {
     /// Append a user-role message with the images attached to it, taking a
     /// copy of the text and of every image's bytes: the caller's attachment
     /// is its own to free.
-    fn appendUserMessageWithImages(self: *Agent, message: []const u8, images: ?[]const parse_common.Image) !void {
+    fn appendUserMessageWithImages(self: *Agent, message: []const u8, images: ?[]const parse_common.Media) !void {
         const owned = try self.allocator.dupe(u8, message);
         errdefer self.allocator.free(owned);
-        var attached: std.ArrayList(parse_common.Image) = .empty;
+        var attached: std.ArrayList(parse_common.Media) = .empty;
         errdefer {
             for (attached.items) |image| image.deinit(self.allocator);
             attached.deinit(self.allocator);
@@ -1983,18 +1995,19 @@ pub const Agent = struct {
     /// hands over the bytes and the strings that name them: the queue owns
     /// them from here, and frees them if the turn never reaches the message
     /// that would have carried them.
-    pub fn queueImage(self: *Agent, image: parse_common.Image) !void {
+    pub fn queueImage(self: *Agent, image: parse_common.Media) !void {
         try self.pending_images.append(self.allocator, image);
     }
 
-    /// Attach the images tools read since the last batch of results: one user
-    /// message per page of `media.max_images_per_message`, each carrying the
-    /// `[image: name]` placeholders that name it in the text. A batch that
-    /// read none appends nothing, so ordinary tool calls are unchanged.
+    /// Attach the media tools read since the last batch of results: one user
+    /// message per page of `media.max_media_per_message`, each carrying the
+    /// `[image: name]`, `[audio: name]` and `[video: name]` placeholders that
+    /// name it in the text. A batch that read none appends nothing, so
+    /// ordinary tool calls are unchanged.
     ///
     /// The message comes after the results rather than beside them because the
     /// protocols have no other place for it: a tool result is a string, and a
-    /// user message is where an image belongs.
+    /// user message is where a file belongs.
     fn flushQueuedImages(self: *Agent) !void {
         const queued = self.pending_images.items;
         if (queued.len == 0) return;
@@ -2003,7 +2016,7 @@ pub const Agent = struct {
         self.pending_images.items.len = 0;
         var index: usize = 0;
         while (index < queued.len) {
-            const end = @min(index + media.max_images_per_message, queued.len);
+            const end = @min(index + media.max_media_per_message, queued.len);
             const page = queued[index..end];
             self.appendImagePage(page) catch |err| {
                 // Nothing of this page reached the history, so the page and
@@ -2012,7 +2025,7 @@ pub const Agent = struct {
                 return err;
             };
             for (page) |image| {
-                self.noteAttachedImage(image);
+                self.noteAttachedMedia(image);
             }
             index = end;
         }
@@ -2022,16 +2035,18 @@ pub const Agent = struct {
     /// The images stay the caller's on failure: this copies the slice the
     /// message holds and frees that copy, so only a message that joined the
     /// history frees the bytes themselves.
-    fn appendImagePage(self: *Agent, page: []const parse_common.Image) !void {
+    fn appendImagePage(self: *Agent, page: []const parse_common.Media) !void {
         var text: std.Io.Writer.Allocating = .init(self.allocator);
         defer text.deinit();
         for (page, 0..) |image, i| {
             if (i > 0) try text.writer.writeByte(' ');
-            try text.writer.print("[image: {s}]", .{image.name});
+            // The placeholder names the kind the file is, the same way a
+            // prompt's own attachment writes it.
+            try text.writer.print("[{s}: {s}]", .{ @tagName(image.kind()), image.name });
         }
         const content = try self.allocator.dupe(u8, text.written());
         errdefer self.allocator.free(content);
-        const images = try self.allocator.dupe(parse_common.Image, page);
+        const images = try self.allocator.dupe(parse_common.Media, page);
         errdefer self.allocator.free(images);
         try self.history.append(self.allocator, .{
             .role = "user",
@@ -3066,6 +3081,12 @@ const TestHarness = struct {
     agent: Agent,
 
     fn init(allocator: std.mem.Allocator, io: std.Io) !*TestHarness {
+        return initWith(allocator, io, "test-model");
+    }
+
+    /// A harness for one named model, since the model decides which media the
+    /// conversation may carry: a MiMo name opens audio and video.
+    fn initWith(allocator: std.mem.Allocator, io: std.Io, model: []const u8) !*TestHarness {
         const self = try allocator.create(TestHarness);
         errdefer allocator.destroy(self);
 
@@ -3078,7 +3099,7 @@ const TestHarness = struct {
         errdefer self.env.deinit();
         try self.env.put("TMPDIR", scratch_root);
         try self.env.put("AI_URL", "http://127.0.0.1:1/v1");
-        try self.env.put("AI_MODEL", "test-model");
+        try self.env.put("AI_MODEL", model);
         try self.env.put("AI_KEY", "test-key");
         // No home/state directory: tests never resolve the developer's memory.
         // Tests that need memory install their own storage explicitly.
@@ -3657,6 +3678,78 @@ test "a picture a tool read becomes a user message of its own, after the batch" 
     try std.testing.expect(!repeated.is_error);
     try harness.agent.flushQueuedImages();
     try std.testing.expectEqual(before + 2, harness.agent.history.items.len);
+}
+
+test "a media kind the configuration turned off is not offered and refuses the call" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    // A model with no MiMo in its name carries images alone, so the two tools
+    // of the kinds that are off are named in the omissions the request drops,
+    // and the image tool is not.
+    const harness = try TestHarness.init(allocator, io);
+    defer harness.deinit(allocator);
+    const omitted = harness.agent.omit_names;
+    var audio_omitted = false;
+    var video_omitted = false;
+    var image_omitted = false;
+    for (omitted) |name| {
+        if (std.mem.eql(u8, name, "read_audio")) audio_omitted = true;
+        if (std.mem.eql(u8, name, "read_video")) video_omitted = true;
+        if (std.mem.eql(u8, name, "read_image")) image_omitted = true;
+    }
+    try std.testing.expect(audio_omitted);
+    try std.testing.expect(video_omitted);
+    try std.testing.expect(!image_omitted);
+
+    // A call that arrives anyway — a stale request, a hand-written one — is
+    // refused with the switch named, before the file is read.
+    const ctx: tools.Context = .{
+        .io = io,
+        .allocator = allocator,
+        .agent = &harness.agent,
+    };
+    const refused = try tools.execute(ctx, "read_audio", "{\"path\":\"anything.mp3\"}");
+    defer refused.deinit(allocator);
+    try std.testing.expect(refused.is_error);
+    try std.testing.expectEqualStrings("Error: read_audio is turned off: the audio capability is disabled in the configuration.", refused.output);
+}
+
+test "a MiMo model is offered the audio and video tools by default" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const harness = try TestHarness.initWith(allocator, io, "mimo-vl-test");
+    defer harness.deinit(allocator);
+    for ([_][]const u8{ "read_image", "read_audio", "read_video" }) |name| {
+        for (harness.agent.omit_names) |omitted| {
+            try std.testing.expect(!std.mem.eql(u8, name, omitted));
+        }
+    }
+
+    // And the tool works end to end: the clip is attached to a message of its
+    // own once the batch is in the history.
+    try harness.tmp.dir.writeFile(io, .{ .sub_path = "clip.mp3", .data = "ID3\x04\x00tags" });
+    const directory = try harness.tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(directory);
+    const clip = try std.fs.path.join(allocator, &.{ directory, "clip.mp3" });
+    defer allocator.free(clip);
+    const arguments = try std.fmt.allocPrint(allocator, "{{\"path\":\"{s}\"}}", .{clip});
+    defer allocator.free(arguments);
+    const ctx: tools.Context = .{
+        .io = io,
+        .allocator = allocator,
+        .agent = &harness.agent,
+    };
+    const result = try tools.execute(ctx, "read_audio", arguments);
+    defer result.deinit(allocator);
+    try std.testing.expect(!result.is_error);
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "[audio: clip.mp3]") != null);
+
+    const before = harness.agent.history.items.len;
+    try harness.agent.flushQueuedImages();
+    try std.testing.expectEqual(before + 1, harness.agent.history.items.len);
+    const message = harness.agent.history.items[before];
+    try std.testing.expectEqualStrings("[audio: clip.mp3]", message.content.?);
+    try std.testing.expectEqual(parse_common.Kind.audio, message.images.?[0].kind());
 }
 
 test "the sub-agent's progress line names its task and keeps to one line" {

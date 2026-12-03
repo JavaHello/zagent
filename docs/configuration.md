@@ -41,6 +41,9 @@ and `mcp.example.json` shows every member an MCP entry takes.
 | `AI_MEMORY_FILE`    | Global workspace state: `memory.md` | Override where the notes are stored             |
 | `AI_SKILLS_DIRS`    | *(unset)*                           | Extra [skill](skills.md#where-skills-are-found) directories, colon-separated; a leading `~/` is expanded |
 | `AI_DEBUG`          | *(unset)*                           | Any value but `0`/`false`/`off`/`no` records a debug trace; see [Debug tracing](debug.md) |
+| `AI_MEDIA_IMAGE`    | `on`                                | Whether image attachments and **read_image** are offered; `0`/`false`/`off`/`no` turn the capability off |
+| `AI_MEDIA_AUDIO`    | `on` for MiMo models, otherwise `off` | The same switch for audio attachments and **read_audio** |
+| `AI_MEDIA_VIDEO`    | `on` for MiMo models, otherwise `off` | The same switch for video attachments and **read_video** |
 | `WEB_SEARCH_URL`    | *(unset — DuckDuckGo)*              | Endpoint `web_search` puts a query to, with `{query}` and `{limit}` filled in |
 | `WEB_SEARCH_KEY`    | *(unset)*                           | Sent to that endpoint as `Authorization: Bearer` |
 | `WEB_FETCH_URL`     | *(unset — the page itself)*         | Fetch service `web_fetch` asks for a page, with `{url}` filled in or the address appended |
@@ -59,6 +62,23 @@ to DuckDuckGo's own results page and a page is fetched and read as text here.
 Both take a key as a bearer token. See
 [Web search and fetching](web.md) for the placeholders and the shapes of answer
 each of them reads.
+
+## The media switches
+
+`AI_MEDIA_IMAGE`, `AI_MEDIA_AUDIO` and `AI_MEDIA_VIDEO` decide which kinds of
+media a conversation may carry — the attachments a prompt names, and the
+`read_image`, `read_audio` and `read_video` tools that load one. Each is on
+unless it is plainly off: `0`, `false`, `off` or `no` turn the capability off,
+any other value turns it on, and a blank value leaves the setting unset.
+
+Where the settings are silent, the model decides: images are carried by every
+model, while audio and video belong to the full-modality backends — a model
+whose name contains `mimo`, such as MiMo — and are off everywhere else. A
+switch wins against that default in either direction, and an environment
+variable wins over the config file. A kind that is off is not attached (a name
+typed for one is left in the prompt with a note saying so), its tool is not
+offered, and a call that reaches it anyway is refused. See
+[Media attachments](ui.md#media-attachments).
 
 ## Output budget and truncation
 

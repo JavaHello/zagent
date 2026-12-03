@@ -71,7 +71,7 @@ try:
         parts = user_parts(requests[0])
         assert parts == [], requests
         text = [item['content'] for item in requests[0]['input'] if item.get('role') == 'user'][-1]
-        assert text == 'look at [image missing shot.png not attached: no such file] please', text
+        assert text == 'look at [media missing shot.png not attached: no such file] please', text
 
         # Quotes in prose name no picture, and are left as they were written.
         result = run('the words "hello world" and \'notes.txt\' name no picture')

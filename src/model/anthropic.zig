@@ -215,12 +215,29 @@ fn blocksFor(arena: std.mem.Allocator, message: openai.Message, thinking: bool, 
     }
 
     // The images the message carries come before the text: an image the text
-    // then speaks about is what the endpoint reads first.
+    // then speaks about is what the endpoint reads first. Audio and video
+    // have no block the Messages API takes, so their bytes stay behind and a
+    // note after the text says which names went unsent — the placeholders the
+    // text carries would otherwise name something the model cannot see.
+    var unsent_names: std.Io.Writer.Allocating = .init(arena);
+    defer unsent_names.deinit();
     if (message.images) |images| {
-        for (images) |image| try blocks.append(arena, try imageBlock(arena, image));
+        for (images) |image| {
+            switch (image.kind()) {
+                .image => try blocks.append(arena, try imageBlock(arena, image)),
+                .audio, .video => {
+                    if (unsent_names.written().len > 0) try unsent_names.writer.writeAll(", ");
+                    try unsent_names.writer.writeAll(image.name);
+                },
+            }
+        }
     }
     if (message.content) |content| {
         if (content.len > 0) try blocks.append(arena, try textBlock(arena, content));
+    }
+    if (unsent_names.written().len > 0) {
+        const note = try std.fmt.allocPrint(arena, "[media not sent: {s} — this API carries images only]", .{unsent_names.written()});
+        try blocks.append(arena, try textBlock(arena, note));
     }
     if (message.tool_calls) |calls| for (calls) |call| {
         try blocks.append(arena, try toolUseBlock(arena, call.id, call.name, call.arguments));
@@ -270,7 +287,7 @@ fn textBlock(arena: std.mem.Allocator, text: []const u8) !std.json.Value {
 
 /// An image as the Messages API takes it: the bytes as base64, and the media
 /// type the magic bytes named.
-fn imageBlock(arena: std.mem.Allocator, image: parse_common.Image) !std.json.Value {
+fn imageBlock(arena: std.mem.Allocator, image: parse_common.Media) !std.json.Value {
     var source: std.json.ObjectMap = .{};
     try source.put(arena, "type", .{ .string = "base64" });
     try source.put(arena, "media_type", .{ .string = image.media_type });
@@ -1147,7 +1164,7 @@ test "the thinking budget leaves room for the answer and is never below the API 
 
 test "a user message's images become image blocks before the text" {
     const a = std.testing.allocator;
-    var images = [_]parse_common.Image{.{
+    var images = [_]parse_common.Media{.{
         .media_type = "image/png",
         .data = "aGVsbG8=",
         .name = "shot.png",
@@ -1177,4 +1194,31 @@ test "a user message's images become image blocks before the text" {
     try std.testing.expectEqualStrings("aGVsbG8=", source.get("data").?.string);
     try std.testing.expectEqualStrings("text", blocks[1].object.get("type").?.string);
     try std.testing.expectEqualStrings("look at [image: shot.png]", blocks[1].object.get("text").?.string);
+}
+
+test "audio and video the Messages API cannot carry arrive as a note instead" {
+    const a = std.testing.allocator;
+    var images = [_]parse_common.Media{
+        .{ .media_type = "audio/mpeg", .data = "aWQz", .name = "clip.mp3", .bytes = 3 },
+        .{ .media_type = "video/mp4", .data = "ZnR5cA==", .name = "reel.mp4", .bytes = 4 },
+    };
+    const messages = [_]openai.Message{
+        .{ .role = "user", .content = "hear [audio: clip.mp3] and watch [video: reel.mp4]", .reasoning_content = null, .tool_calls = null, .tool_call_id = null, .images = &images },
+    };
+    const body = try buildRequest(a, .{
+        .model = "claude-sonnet-4-5",
+        .max_tokens = 4096,
+        .messages = &messages,
+        .stream = true,
+    });
+    defer a.free(body);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+    defer parsed.deinit();
+    const out = parsed.value.object.get("messages").?.array.items;
+    const blocks = out[0].object.get("content").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), blocks.len);
+    try std.testing.expectEqualStrings("text", blocks[0].object.get("type").?.string);
+    try std.testing.expectEqualStrings("text", blocks[1].object.get("type").?.string);
+    try std.testing.expectEqualStrings("[media not sent: clip.mp3, reel.mp4 — this API carries images only]", blocks[1].object.get("text").?.string);
 }

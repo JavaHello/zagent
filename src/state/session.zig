@@ -700,7 +700,7 @@ fn readStoredMessage(source: *std.json.Reader, allocator: std.mem.Allocator, sca
 
 /// The images a message carries: null, or an array of the media type, the
 /// base64 data, the name and the byte count of each.
-fn readOptionalImages(source: *std.json.Reader, allocator: std.mem.Allocator, scan: std.mem.Allocator) !?[]parse_common.Image {
+fn readOptionalImages(source: *std.json.Reader, allocator: std.mem.Allocator, scan: std.mem.Allocator) !?[]parse_common.Media {
     switch (try source.peekNextTokenType()) {
         .null => {
             _ = try source.next();
@@ -710,7 +710,7 @@ fn readOptionalImages(source: *std.json.Reader, allocator: std.mem.Allocator, sc
         else => return error.UnexpectedToken,
     }
     _ = try source.next();
-    var images: std.ArrayList(parse_common.Image) = .empty;
+    var images: std.ArrayList(parse_common.Media) = .empty;
     errdefer {
         for (images.items) |image| image.deinit(allocator);
         images.deinit(allocator);
@@ -730,7 +730,7 @@ fn readOptionalImages(source: *std.json.Reader, allocator: std.mem.Allocator, sc
 
 /// One stored image: `media_type`, `data`, `name` and `bytes`, each exactly
 /// once. All strings are owned by the history's allocator.
-fn readImage(source: *std.json.Reader, allocator: std.mem.Allocator, scan: std.mem.Allocator) !parse_common.Image {
+fn readImage(source: *std.json.Reader, allocator: std.mem.Allocator, scan: std.mem.Allocator) !parse_common.Media {
     var media_type: ?[]const u8 = null;
     var data: ?[]const u8 = null;
     var name: ?[]const u8 = null;
@@ -1473,7 +1473,7 @@ test "a snapshot keeps attached images and a compression file drops them" {
     defer allocator.free(compress_path);
     var plan = plan_mod.Plan.init(allocator);
     defer plan.deinit();
-    var images = [_]parse_common.Image{.{
+    var images = [_]parse_common.Media{.{
         .media_type = "image/png",
         .data = "aGVsbG8=",
         .name = "shot.png",
