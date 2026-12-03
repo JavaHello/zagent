@@ -512,6 +512,9 @@ pub const Agent = struct {
         self.closeRuns();
         for (self.history.items[1..]) |msg| msg.deinit(self.allocator);
         self.history.shrinkRetainingCapacity(1);
+        // The recordings of the conversation that went are never replayed
+        // again; the parsed copies the client kept of them go too.
+        self.client.clearItemsCache();
         // The system prompt is all that is left, and it names no skill's
         // instructions, so nothing is remembered of the conversation that
         // went.
@@ -594,6 +597,10 @@ pub const Agent = struct {
         self.history.deinit(self.allocator);
         self.history = new_history;
         self.allocator.free(messages);
+        // The recordings of the replaced span are never replayed again; the
+        // parsed copies the client kept of them go too. What the turn still
+        // in flight replays is parsed again on the next request.
+        self.client.clearItemsCache();
 
         // The compressed conversation may no longer carry every skill tag it
         // once did; rebuild the lookup so the next request asks for exactly

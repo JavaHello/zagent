@@ -364,6 +364,11 @@ pub const ItemsCache = struct {
     /// Owns the copies and the trees read out of them.
     arena: std.heap.ArenaAllocator,
     entries: std.ArrayList(Entry) = .empty,
+    /// The first entry under each hash; entries with one hash chain through
+    /// their `next`. A lookup hashes its recording once and walks a chain of
+    /// one entry in all but the rare collision, instead of scanning every
+    /// recording the conversation has ever replayed.
+    index: std.AutoHashMapUnmanaged(u64, usize) = .empty,
 
     const Entry = struct {
         hash: u64,
@@ -371,6 +376,8 @@ pub const ItemsCache = struct {
         /// lookup, so a recording that changed is parsed again.
         source: []const u8,
         value: std.json.Value,
+        /// The next entry under the same hash, when there is one.
+        next: ?usize = null,
     };
 
     pub fn init(allocator: std.mem.Allocator) ItemsCache {
@@ -381,20 +388,46 @@ pub const ItemsCache = struct {
         self.arena.deinit();
     }
 
+    /// Forget every parsed recording.
+    ///
+    /// The conversation that produced them is gone or rebuilt, so no
+    /// recording of it will be looked up again; keeping them would hold a
+    /// second copy of a conversation that no longer exists. The trees borrow
+    /// from the cache's own arena and go with it.
+    pub fn clear(self: *ItemsCache) void {
+        const backing = self.arena.child_allocator;
+        self.arena.deinit();
+        self.arena = .init(backing);
+        self.entries = .empty;
+        self.index = .empty;
+    }
+
     /// The parsed items of one recording: the tree kept from an earlier
     /// request while the recording is unchanged, or a fresh parse kept for the
     /// requests to come. The tree borrows from this cache and outlives any one
     /// request.
     pub fn valueFor(self: *ItemsCache, items: []const u8) !std.json.Value {
         const hash = std.hash.Wyhash.hash(0, items);
-        for (self.entries.items) |entry| {
-            if (entry.hash == hash and std.mem.eql(u8, entry.source, items)) return entry.value;
+        if (self.index.get(hash)) |first| {
+            var at = first;
+            while (true) {
+                const entry = self.entries.items[at];
+                if (std.mem.eql(u8, entry.source, items)) return entry.value;
+                at = entry.next orelse break;
+            }
         }
         const arena = self.arena.allocator();
         const source = try arena.dupe(u8, items);
         errdefer arena.free(source);
         const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, source, .{});
+        const at = self.entries.items.len;
+        // An entry that could not be linked into the index is one no lookup
+        // finds: the next lookup parses the recording again rather than
+        // walking a half-linked chain.
         try self.entries.append(arena, .{ .hash = hash, .source = source, .value = value });
+        const gop = try self.index.getOrPut(arena, hash);
+        self.entries.items[at].next = if (gop.found_existing) gop.value_ptr.* else null;
+        gop.value_ptr.* = at;
         return value;
     }
 };
@@ -404,4 +437,30 @@ pub const ItemsCache = struct {
 pub fn itemsValue(arena: std.mem.Allocator, cache: ?*ItemsCache, items: []const u8) !std.json.Value {
     if (cache) |cached| return cached.valueFor(items);
     return std.json.parseFromSliceLeaky(std.json.Value, arena, items, .{});
+}
+
+test "a recording is parsed once and clear forgets the conversation" {
+    const a = std.testing.allocator;
+    var cache = ItemsCache.init(a);
+    defer cache.deinit();
+
+    const one = "[{\"a\":1}]";
+    const two = "[{\"b\":2}]";
+    const first = try cache.valueFor(one);
+    const second = try cache.valueFor(two);
+    try std.testing.expect(first.array.items.ptr != second.array.items.ptr);
+    // The same recording brings back the same tree, not a second parse.
+    try std.testing.expect(first.array.items.ptr == (try cache.valueFor(one)).array.items.ptr);
+    try std.testing.expect(second.array.items.ptr == (try cache.valueFor(two)).array.items.ptr);
+    // A changed recording is not the old tree under a new name.
+    const changed = "[{\"a\":3}]";
+    try std.testing.expect(first.array.items.ptr != (try cache.valueFor(changed)).array.items.ptr);
+
+    // The conversation these came from is cleared: nothing of it is kept,
+    // and the lookups after work as the ones before did.
+    cache.clear();
+    const parsed_again = try cache.valueFor(one);
+    try std.testing.expectEqual(@as(i64, 1), parsed_again.array.items[0].object.get("a").?.integer);
+    try std.testing.expect(parsed_again.array.items.ptr == (try cache.valueFor(one)).array.items.ptr);
+    try std.testing.expectEqual(@as(i64, 2), (try cache.valueFor(two)).array.items[0].object.get("b").?.integer);
 }

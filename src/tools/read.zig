@@ -317,13 +317,33 @@ fn deduplicateKeyed(
     return allocator.dupe(u8, content);
 }
 
+/// How much one page of a read may hold. A read with no limit is bounded
+/// after all: a path that turns out to be a machine-written log or a bundle
+/// minified to one line must not take the process down with it. The page
+/// stops where the cap reached and names the next line, the same as a page
+/// that ran out of its line limit.
+const max_page_bytes: usize = 32 * 1024 * 1024;
+
+/// How much of one line a read holds. The page budget bounds the whole page;
+/// this bounds the single line that could fill it on its own. What a line
+/// loses past it cannot be paged back either way: the offsets below name
+/// lines, and none reaches into one.
+const max_line_bytes: usize = 8 * 1024 * 1024;
+
 /// Read a page of a file, each line carrying the number it has in the file
 /// unless the page asks for the text alone.
 ///
 /// The page starts at `offset` and holds up to `limit` lines, or all remaining
-/// lines when no limit is supplied. It always ends on a line boundary, so the offset it reports
+/// lines when no limit is supplied, bounded by `max_page_bytes` and
+/// `max_line_bytes` above. It always ends on a line boundary, so the offset it reports
 /// as the next one is a line the model has not seen a part of.
 pub fn readFilePage(io: std.Io, allocator: std.mem.Allocator, path: []const u8, page: ReadPage) !ToolResult {
+    return readFilePageCapped(io, allocator, path, page, max_page_bytes, max_line_bytes);
+}
+
+/// The read itself, against explicit caps. The tool reads against its own,
+/// above; tests bring small ones so their files stay small.
+fn readFilePageCapped(io: std.Io, allocator: std.mem.Allocator, path: []const u8, page: ReadPage, page_bytes: usize, line_bytes: usize) !ToolResult {
     if (page.offset == 0 or (page.limit != null and page.limit.? == 0))
         return toolError(allocator, "Error: offset is a 1-based line number and limit a count of lines; both must be at least 1", .{});
     const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| {
@@ -356,8 +376,12 @@ pub fn readFilePage(io: std.Io, allocator: std.mem.Allocator, path: []const u8, 
     var shown: usize = 0;
     // The line the next page starts at, when this one stopped short.
     var resumes_at: ?usize = null;
+    // The line whose remainder the line cap swallowed, when one did.
+    var cut_at: ?usize = null;
     while (page.limit == null or shown < page.limit.?) {
-        const ending = readLine(reader, allocator, &current, std.math.maxInt(usize)) catch |err|
+        // The page is as full as it may be; what follows is the next page's.
+        if (body.items.len >= page_bytes) break;
+        const ending = readLine(reader, allocator, &current, line_bytes) catch |err|
             return toolError(allocator, "Error reading '{s}': {s}", .{ path, @errorName(err) });
         if (ending == .eof) break;
         if (page.numbered) {
@@ -367,10 +391,17 @@ pub fn readFilePage(io: std.Io, allocator: std.mem.Allocator, path: []const u8, 
         }
         shown += 1;
         line += 1;
+        if (ending == .too_long) {
+            // The rest of the line was consumed with its beginning and is
+            // gone. The page ends here: the loss is said on its own line
+            // rather than buried between the lines that follow it.
+            cut_at = line - 1;
+            break;
+        }
     }
-    // A page that stopped because it had shown `limit` lines only continues if
-    // another line is there; the file may have ended exactly on the limit.
-    if (resumes_at == null and page.limit != null and shown == page.limit.?) {
+    // A page that stopped with the file still going only continues if another
+    // line is there; the file may have ended exactly on the limit or the cap.
+    if (resumes_at == null and (cut_at != null or body.items.len >= page_bytes or (page.limit != null and shown == page.limit.?))) {
         if ((reader.peekByte() catch null) != null) resumes_at = line;
     }
 
@@ -379,6 +410,22 @@ pub fn readFilePage(io: std.Io, allocator: std.mem.Allocator, path: []const u8, 
     // is rewritten on the way out: a sanitiser here would drop escape
     // sequences and escape bytes that are not UTF-8, handing the model text
     // that is not in the file. The screen is guarded where it is written.
+    if (cut_at) |cut_line| {
+        // A line the cap cut is the one loss a page cannot cover: its
+        // remainder is not a line any offset names. Said in so many words,
+        // and the page after names the line that follows.
+        const trimmed = std.mem.trimEnd(u8, body.items, "\n");
+        if (resumes_at) |next| {
+            return .{
+                .output = try std.fmt.allocPrint(allocator, "{s}\n[Output truncated: line {d} is longer than {d} bytes and its remainder cannot be paged; continue with offset={d} (1-based line number).]", .{ trimmed, cut_line, line_bytes, next }),
+                .is_error = false,
+            };
+        }
+        return .{
+            .output = try std.fmt.allocPrint(allocator, "{s}\n[Output truncated: line {d} is longer than {d} bytes and its remainder cannot be paged.]", .{ trimmed, cut_line, line_bytes }),
+            .is_error = false,
+        };
+    }
     if (resumes_at) |next| {
         return .{
             .output = try std.fmt.allocPrint(allocator, "{s}\n[Output truncated; continue with offset={d} (1-based line number).]", .{ std.mem.trimEnd(u8, body.items, "\n"), next }),
@@ -655,4 +702,65 @@ test "read deduplication compares effective arguments and contents only in live 
         defer a.free(result);
         try std.testing.expectEqualStrings(content, result);
     }
+}
+
+test "a read over the page budget stops at it and names the next line" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "lines.txt", .data = "one\ntwo\nthree\n" });
+    const path = try tmp.dir.realPathFileAlloc(io, "lines.txt", a);
+    defer a.free(path);
+
+    // A page of ten bytes holds two six-byte numbered lines and stops before
+    // the third, which is what the page after it starts with.
+    const first = try readFilePageCapped(io, a, path, .{}, 10, 64);
+    defer first.deinit(a);
+    try std.testing.expect(!first.is_error);
+    try std.testing.expectEqualStrings(
+        "1:one\n2:two\n[Output truncated; continue with offset=3 (1-based line number).]",
+        first.output,
+    );
+
+    // The page that continues runs to the end of the file, and a page that
+    // reached the end says nothing about truncation.
+    const rest = try readFilePageCapped(io, a, path, .{ .offset = 3 }, 10, 64);
+    defer rest.deinit(a);
+    try std.testing.expectEqualStrings("3:three\n", rest.output);
+}
+
+test "a line over the line budget is cut and the loss is said" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "long.txt", .data = "123456\nnext\n" });
+    const path = try tmp.dir.realPathFileAlloc(io, "long.txt", a);
+    defer a.free(path);
+
+    // The line keeps its first four bytes; the rest is consumed with it, and
+    // no offset names it, so the page says so and ends there.
+    const first = try readFilePageCapped(io, a, path, .{}, 1000, 4);
+    defer first.deinit(a);
+    try std.testing.expect(!first.is_error);
+    try std.testing.expectEqualStrings(
+        "1:1234\n[Output truncated: line 1 is longer than 4 bytes and its remainder cannot be paged; continue with offset=2 (1-based line number).]",
+        first.output,
+    );
+
+    const rest = try readFilePageCapped(io, a, path, .{ .offset = 2 }, 1000, 4);
+    defer rest.deinit(a);
+    try std.testing.expectEqualStrings("2:next\n", rest.output);
+
+    // A cut line that is also the file's last has nothing to continue with.
+    try tmp.dir.writeFile(io, .{ .sub_path = "only.txt", .data = "123456" });
+    const only = try tmp.dir.realPathFileAlloc(io, "only.txt", a);
+    defer a.free(only);
+    const last = try readFilePageCapped(io, a, only, .{}, 1000, 4);
+    defer last.deinit(a);
+    try std.testing.expectEqualStrings(
+        "1:1234\n[Output truncated: line 1 is longer than 4 bytes and its remainder cannot be paged.]",
+        last.output,
+    );
 }

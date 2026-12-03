@@ -1074,6 +1074,14 @@ pub const Client = struct {
         self.http_client.deinit();
     }
 
+    /// Forget the parsed recordings of the conversation this client has been
+    /// sending. The history that named them is gone or rebuilt, so none of
+    /// them will be replayed again; kept, they would hold a second copy of a
+    /// conversation that no longer exists.
+    pub fn clearItemsCache(self: *Client) void {
+        if (self.items_cache) |*cache| cache.clear();
+    }
+
     /// Forget the failure recorded for the last request, without reporting it.
     /// Used when that request is sent again: what it said no longer describes
     /// the outcome the caller will see.
@@ -1791,12 +1799,49 @@ pub const Client = struct {
 const InputItem = union(enum) {
     replay: std.json.Value,
     output: struct { type: []const u8 = "function_call_output", call_id: []const u8, output: []const u8 },
-    message: struct { role: []const u8, content: std.json.Value },
+    message: struct { role: []const u8, content: MessageContent },
     call: struct { type: []const u8 = "function_call", call_id: []const u8, name: []const u8, arguments: []const u8 },
 
     pub fn jsonStringify(self: InputItem, json: *std.json.Stringify) std.json.Stringify.Error!void {
         switch (self) {
             inline else => |item| try json.write(item),
+        }
+    }
+};
+
+/// A message's content as the Responses API takes it: a plain string while
+/// the message is text alone, and the array of parts once a media attachment
+/// rides along. It writes itself rather than passing through an intermediate
+/// tree, so an attachment's bytes are never held twice on their way out.
+const MessageContent = union(enum) {
+    text: []const u8,
+    parts: []const ContentPart,
+
+    pub fn jsonStringify(self: MessageContent, json: *std.json.Stringify) std.json.Stringify.Error!void {
+        switch (self) {
+            .text => |text| try json.write(text),
+            .parts => |parts| try json.write(parts),
+        }
+    }
+};
+
+/// One part of a message's content array: the text part the API names
+/// `input_text`, and one attachment as the part its kind takes.
+const ContentPart = union(enum) {
+    text: []const u8,
+    media: parse_common.Media,
+
+    pub fn jsonStringify(self: ContentPart, json: *std.json.Stringify) std.json.Stringify.Error!void {
+        switch (self) {
+            .text => |text| {
+                try json.beginObject();
+                try json.objectField("type");
+                try json.write("input_text");
+                try json.objectField("text");
+                try json.write(text);
+                try json.endObject();
+            },
+            .media => |media| try writeMediaPart(json, media),
         }
     }
 };
@@ -1888,21 +1933,16 @@ fn appendTurn(
 }
 
 /// The message content as the Responses API takes it: a plain string while
-/// the message is text alone, and the array of parts once an image rides
-/// along — the images first, then the text.
-fn messageContent(arena: std.mem.Allocator, message: Message) !std.json.Value {
+/// the message is text alone, and the array of parts once a media attachment
+/// rides along — the media first, then the text.
+fn messageContent(arena: std.mem.Allocator, message: Message) !MessageContent {
     const text = message.content orelse "";
-    const images = message.images orelse return .{ .string = text };
-    if (images.len == 0) return .{ .string = text };
-    var parts: std.json.Array = .init(arena);
-    for (images) |image| try parts.append(try mediaPart(arena, image));
-    if (text.len > 0) {
-        var object: std.json.ObjectMap = .{};
-        try object.put(arena, "type", .{ .string = "input_text" });
-        try object.put(arena, "text", .{ .string = text });
-        try parts.append(.{ .object = object });
-    }
-    return .{ .array = parts };
+    const images = message.images orelse return .{ .text = text };
+    if (images.len == 0) return .{ .text = text };
+    var parts: std.ArrayList(ContentPart) = .empty;
+    for (images) |image| try parts.append(arena, .{ .media = image });
+    if (text.len > 0) try parts.append(arena, .{ .text = text });
+    return .{ .parts = try parts.toOwnedSlice(arena) };
 }
 
 /// One attachment as a Responses part. Images go as the `input_image` part
@@ -1911,17 +1951,33 @@ fn messageContent(arena: std.mem.Allocator, message: Message) !std.json.Value {
 /// and kin) define, each around a data URL the same way. A plain OpenAI
 /// endpoint carries no video and spells its audio parts otherwise: this is
 /// the shape the openai-compatible backends that see audio and video take.
-fn mediaPart(arena: std.mem.Allocator, media: parse_common.Media) !std.json.Value {
-    const url = try std.fmt.allocPrint(arena, "data:{s};base64,{s}", .{ media.media_type, media.data });
+///
+/// The data URL is written in three pieces straight into the body. Building
+/// it as one string first would hold a second copy of every attachment in
+/// memory for the length of every request that replays it: the base64 of a
+/// single photo runs to megabytes, and every request sends every one of them
+/// back.
+fn writeMediaPart(json: *std.json.Stringify, media: parse_common.Media) !void {
     const part_type: []const u8, const url_key: []const u8 = switch (media.kind()) {
         .image => .{ "input_image", "image_url" },
         .audio => .{ "input_audio", "audio_url" },
         .video => .{ "input_video", "video_url" },
     };
-    var object: std.json.ObjectMap = .{};
-    try object.put(arena, "type", .{ .string = part_type });
-    try object.put(arena, url_key, .{ .string = url });
-    return .{ .object = object };
+    try json.beginObject();
+    try json.objectField("type");
+    try json.write(part_type);
+    try json.objectField(url_key);
+    // The URL is one JSON string: the scheme and media type may need the
+    // escapes any string does, while the payload is the standard base64
+    // alphabet, which no JSON escape touches, and is written as it stands.
+    try json.beginWriteRaw();
+    try json.writer.writeAll("\"data:");
+    try std.json.Stringify.encodeJsonStringChars(media.media_type, json.options, json.writer);
+    try json.writer.writeAll(";base64,");
+    try json.writer.writeAll(media.data);
+    try json.writer.writeByte('"');
+    json.endWriteRaw();
+    try json.endObject();
 }
 
 /// Whether a role carries the request's standing instructions rather than the
