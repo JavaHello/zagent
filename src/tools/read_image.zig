@@ -52,11 +52,11 @@ pub fn execute(ctx: tool.Context, arguments: []const u8) !tool.ToolResult {
     // file which is not an image is refused whether or not there is anywhere
     // to attach one.
     const image = media.readImage(ctx.io, ctx.allocator, path) catch |err| return failure(ctx, path, err);
-    errdefer image.deinit(ctx.allocator);
-    const agent = ctx.agent orelse {
-        image.deinit(ctx.allocator);
-        return ctx.refuse("Error: this tool requires an agent context.");
-    };
+    // Freed here unless the queue takes it over below: every way out of this
+    // function but that hand-over comes through here, success or error alike.
+    var handed_over = false;
+    defer if (!handed_over) image.deinit(ctx.allocator);
+    const agent = ctx.agent orelse return ctx.refuse("Error: this tool requires an agent context.");
     var text: std.Io.Writer.Allocating = .init(ctx.allocator);
     defer text.deinit();
     try text.writer.print(
@@ -65,13 +65,14 @@ pub fn execute(ctx: tool.Context, arguments: []const u8) !tool.ToolResult {
     );
     // The same warning a prompt's own attachment gets: past this the provider
     // decides, and a refusal said quietly is worse than a word.
-    if (image.bytes > 5 * 1024 * 1024) {
-        try text.writer.writeAll(" It is over 5 MB, and the provider may refuse it.");
+    if (image.bytes > media.warn_image_bytes) {
+        try text.writer.print(" It is over {d} MB, and the provider may refuse it.", .{media.warn_image_bytes / (1024 * 1024)});
     }
     const output = try text.toOwnedSlice();
     errdefer ctx.allocator.free(output);
     // Past this the agent owns the bytes the message will carry.
     try agent.queueImage(image);
+    handed_over = true;
     return .{ .output = output, .is_error = false };
 }
 
@@ -80,10 +81,6 @@ pub fn execute(ctx: tool.Context, arguments: []const u8) !tool.ToolResult {
 /// than in the description the model is offered.
 fn failure(ctx: tool.Context, path: []const u8, err: anyerror) !tool.ToolResult {
     return switch (err) {
-        error.FileNotFound => ctx.refuseFmt("Error: {s}: no such file", .{path}),
-        error.NotDir => ctx.refuseFmt("Error: {s}: a directory on the way is not one", .{path}),
-        error.AccessDenied => ctx.refuseFmt("Error: {s}: permission denied", .{path}),
-        error.NotAFile => ctx.refuseFmt("Error: {s}: not a file", .{path}),
         error.TooBig, error.StreamTooLong => ctx.refuseFmt(
             "Error: {s}: larger than the {d} MB limit; it was not read",
             .{ path, media.max_image_bytes / (1024 * 1024) },
@@ -92,7 +89,9 @@ fn failure(ctx: tool.Context, path: []const u8, err: anyerror) !tool.ToolResult 
             "Error: {s}: not a recognised image format; PNG, JPEG, GIF and WebP are read",
             .{path},
         ),
-        else => ctx.refuseFmt("Error: {s}: {s}", .{ path, @errorName(err) }),
+        // The words a prompt's own attachment writes for the same failure, so
+        // a name refused either way is refused the same way.
+        else => ctx.refuseFmt("Error: {s}: {s}", .{ path, media.reasonText(err) }),
     };
 }
 

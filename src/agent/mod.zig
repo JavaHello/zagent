@@ -479,6 +479,19 @@ pub const Agent = struct {
         self.emit(file, fmt, args) catch {};
     }
 
+    /// The terminal note one attached image gets: what it is, and a word of
+    /// warning past the size the provider may refuse. Both an image the prompt
+    /// named and one a tool read are noted the same way, so the warning and
+    /// its number live here alone.
+    fn noteAttachedImage(self: *Agent, image: parse_common.Image) void {
+        self.emitBestEffort(std.Io.File.stderr(), DIM ++ "  ↳ attached {s} ({s}, {d} KiB)\n" ++ RESET, .{ image.name, image.media_type, image.bytes / 1024 });
+        // Past this the provider decides: many reject an image of this size,
+        // and a silent failure later is worse than a word here.
+        if (image.bytes > media.warn_image_bytes) {
+            self.emitBestEffort(std.Io.File.stderr(), DIM ++ "    over {d}MB: the provider may refuse it\n" ++ RESET, .{media.warn_image_bytes / (1024 * 1024)});
+        }
+    }
+
     /// Clear conversation history (keeps the system prompt).
     pub fn clearHistory(self: *Agent) void {
         // The ids of the runs this conversation started do not survive it. A
@@ -978,12 +991,7 @@ pub const Agent = struct {
         var attachment = try media.extract(self.io, self.allocator, query);
         defer attachment.deinit(self.allocator);
         for (attachment.images) |image| {
-            self.emitBestEffort(std.Io.File.stderr(), DIM ++ "  ↳ attached {s} ({s}, {d} KiB)\n" ++ RESET, .{ image.name, image.media_type, image.bytes / 1024 });
-            // Past this the provider decides: many reject an image of this
-            // size, and a silent failure later is worse than a word here.
-            if (image.bytes > 5 * 1024 * 1024) {
-                self.emitBestEffort(std.Io.File.stderr(), DIM ++ "    over 5MB: the provider may refuse it\n" ++ RESET, .{});
-            }
+            self.noteAttachedImage(image);
         }
         // A name the user typed to attach says why it is not attached here as
         // well as in the prompt: the answer may not repeat it, and a line that
@@ -2004,12 +2012,7 @@ pub const Agent = struct {
                 return err;
             };
             for (page) |image| {
-                self.emitBestEffort(std.Io.File.stderr(), DIM ++ "  ↳ attached {s} ({s}, {d} KiB)\n" ++ RESET, .{ image.name, image.media_type, image.bytes / 1024 });
-                // Past this the provider decides, the same as for an image the
-                // prompt named: many refuse a picture this size.
-                if (image.bytes > 5 * 1024 * 1024) {
-                    self.emitBestEffort(std.Io.File.stderr(), DIM ++ "    over 5MB: the provider may refuse it\n" ++ RESET, .{});
-                }
+                self.noteAttachedImage(image);
             }
             index = end;
         }

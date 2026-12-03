@@ -15,6 +15,11 @@ const parse_common = @import("parse_common.zig");
 /// its size named rather than read and carried.
 pub const max_image_bytes: usize = 50 * 1024 * 1024;
 
+/// Past this many bytes the provider may refuse a picture, though this reader
+/// still carries it. Named here with the ceiling above so every warning quotes
+/// one number: a prompt's attachment and a `read_image` call alike.
+pub const warn_image_bytes: usize = 5 * 1024 * 1024;
+
 /// How many images one message may carry. The naming beyond this stays text
 /// and says so.
 pub const max_images_per_message: usize = 16;
@@ -181,7 +186,10 @@ fn writeToken(
 
 /// The words a failure is named by, for the ones a user meets: an error name
 /// is what the program calls it, not what the file did.
-fn reasonText(err: anyerror) []const u8 {
+/// Why a file was not read, in the words the text and the tool's refusal both
+/// write. Shared so a prompt's attachment and a `read_image` call name the
+/// same failure the same way.
+pub fn reasonText(err: anyerror) []const u8 {
     return switch (err) {
         error.FileNotFound => "no such file",
         error.NotDir => "a directory on the way is not one",
@@ -262,10 +270,10 @@ fn readImageLimited(io: std.Io, allocator: std.mem.Allocator, path: []const u8, 
 /// the images this recognises. The strings are static: `load` copies what it
 /// keeps, and every `Image` owns its strings alike.
 pub fn sniff(bytes: []const u8) ?[]const u8 {
-    if (bytes.len >= 8 and std.mem.eql(u8, bytes[0..8], "\x89PNG\r\n\x1a\n")) return "image/png";
-    if (bytes.len >= 3 and bytes[0] == 0xFF and bytes[1] == 0xD8 and bytes[2] == 0xFF) return "image/jpeg";
-    if (bytes.len >= 6 and (std.mem.eql(u8, bytes[0..6], "GIF87a") or std.mem.eql(u8, bytes[0..6], "GIF89a"))) return "image/gif";
-    if (bytes.len >= 12 and std.mem.eql(u8, bytes[0..4], "RIFF") and std.mem.eql(u8, bytes[8..12], "WEBP")) return "image/webp";
+    if (std.mem.startsWith(u8, bytes, "\x89PNG\r\n\x1a\n")) return "image/png";
+    if (std.mem.startsWith(u8, bytes, "\xFF\xD8\xFF")) return "image/jpeg";
+    if (std.mem.startsWith(u8, bytes, "GIF87a") or std.mem.startsWith(u8, bytes, "GIF89a")) return "image/gif";
+    if (std.mem.startsWith(u8, bytes, "RIFF") and bytes.len >= 12 and std.mem.eql(u8, bytes[8..12], "WEBP")) return "image/webp";
     return null;
 }
 
