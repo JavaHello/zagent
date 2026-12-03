@@ -15,6 +15,11 @@ const Value = std.json.Value;
 const Array = Value.Array;
 const ObjectMap = Value.ObjectMap;
 
+/// The document is held as a `Value` tree while the patch applies, which costs
+/// several times the file's size in memory; a file beyond this is refused
+/// before it is read rather than taking the process down with it.
+const max_json_bytes: usize = 8 * 1024 * 1024;
+
 pub const spec: tool.Tool = .{
     .name = "json_patch",
     .description = "Apply an RFC 6902 JSON Patch to a JSON file in place. Give the file 'path' and either an inline 'patch' array or a 'patch_file' holding that array. Each operation is an object with 'op' (add, remove, replace, move, copy or test), a JSON Pointer 'path' (RFC 6901), and 'value' or 'from' where the operation calls for it. The file is read, patched, and written back atomically; the patch is rejected whole if any operation fails.",
@@ -43,8 +48,9 @@ fn run(ctx: tool.Context, arguments: []const u8) !tool.ToolResult {
         return ctx.refuse("Error: missing 'path' argument: the JSON file to edit.");
     if (path.len == 0) return ctx.refuse("Error: 'path' must name the JSON file to edit.");
 
-    const content = std.Io.Dir.cwd().readFileAlloc(ctx.io, path, a, .unlimited) catch |err| switch (err) {
+    const content = std.Io.Dir.cwd().readFileAlloc(ctx.io, path, a, .limited(max_json_bytes)) catch |err| switch (err) {
         error.FileNotFound => return ctx.refuseFmt("Error: no such file: {s}", .{path}),
+        error.StreamTooLong => return ctx.refuseFmt("Error: '{s}' is larger than the {d} MB this tool reads", .{ path, max_json_bytes / (1024 * 1024) }),
         else => return ctx.refuseFmt("Error reading '{s}': {s}", .{ path, @errorName(err) }),
     };
 
@@ -56,8 +62,10 @@ fn run(ctx: tool.Context, arguments: []const u8) !tool.ToolResult {
     const patch_value: Value = if (args.object.get("patch")) |inline_patch|
         inline_patch
     else if (argString(args.object.get("patch_file"))) |patch_file| blk: {
-        const patch_text = std.Io.Dir.cwd().readFileAlloc(ctx.io, patch_file, a, .unlimited) catch |err| {
-            return ctx.refuseFmt("Error reading patch file '{s}': {s}", .{ patch_file, @errorName(err) });
+        const patch_text = std.Io.Dir.cwd().readFileAlloc(ctx.io, patch_file, a, .limited(max_json_bytes)) catch |err| switch (err) {
+            error.FileNotFound => return ctx.refuseFmt("Error: no such patch file: {s}", .{patch_file}),
+            error.StreamTooLong => return ctx.refuseFmt("Error: patch file '{s}' is larger than the {d} MB this tool reads", .{ patch_file, max_json_bytes / (1024 * 1024) }),
+            else => return ctx.refuseFmt("Error reading patch file '{s}': {s}", .{ patch_file, @errorName(err) }),
         };
         const parsed_patch = std.json.parseFromSlice(std.json.Value, a, patch_text, .{}) catch |err| {
             return ctx.refuseFmt("Error parsing patch file '{s}' as JSON: {s}", .{ patch_file, @errorName(err) });
@@ -389,4 +397,37 @@ test "json pointer escapes and root operations" {
     defer parsed.deinit();
     try std.testing.expectEqual(@as(i64, 3), parsed.value.object.get("a/b").?.integer);
     try std.testing.expectEqual(@as(i64, 4), parsed.value.object.get("c~d").?.object.get("x").?.integer);
+}
+
+test "a document or patch file past the size limit is refused, not read" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const oversized = try a.alloc(u8, max_json_bytes + 1);
+    defer a.free(oversized);
+    @memset(oversized, ' ');
+    try tmp.dir.writeFile(io, .{ .sub_path = "doc.json", .data = oversized });
+    const path = try tmp.dir.realPathFileAlloc(io, "doc.json", a);
+    defer a.free(path);
+
+    const ctx: tool.Context = .{ .io = io, .allocator = a, .cache_dir = null };
+    const for_doc = try std.fmt.allocPrint(a, "{{\"path\":\"{s}\",\"patch\":[]}}", .{path});
+    defer a.free(for_doc);
+    var result = try run(ctx, for_doc);
+    defer result.deinit(a);
+    try std.testing.expect(result.is_error);
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "larger than") != null);
+
+    // The same refusal for the file the patch itself comes from.
+    try tmp.dir.writeFile(io, .{ .sub_path = "doc.json", .data = "{}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "patch.json", .data = oversized });
+    const patch_path = try tmp.dir.realPathFileAlloc(io, "patch.json", a);
+    defer a.free(patch_path);
+    const for_patch = try std.fmt.allocPrint(a, "{{\"path\":\"{s}\",\"patch_file\":\"{s}\"}}", .{ path, patch_path });
+    defer a.free(for_patch);
+    var patch_result = try run(ctx, for_patch);
+    defer patch_result.deinit(a);
+    try std.testing.expect(patch_result.is_error);
+    try std.testing.expect(std.mem.indexOf(u8, patch_result.output, "larger than") != null);
 }
