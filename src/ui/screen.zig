@@ -1168,11 +1168,23 @@ const Rows = struct {
     /// `sgr_lens[i]` is how much of `sgr` precedes `starts[i]`.
     sgr: std.ArrayList(u8) = .empty,
     sgr_lens: std.ArrayList(usize) = .empty,
+    /// Where the replay of each row may begin in `sgr`: just after the last
+    /// full reset (`ESC[0m` or `ESC[m`) before the row, which cancels
+    /// everything written before it. `restoreRendition` opens with a reset of
+    /// its own, so the sequences after that point are all it needs — in a
+    /// conversation without colours that is nothing at all.
+    reset_marks: std.ArrayList(usize) = .empty,
+    /// Where in `sgr` the most recent full reset landed, which is what a new
+    /// row's mark is taken from. It outlives a single scan: the scans resume
+    /// where the last one stopped, and a reset found in one is still the last
+    /// one a later row has seen.
+    sgr_reset: usize = 0,
 
     fn deinit(self: *Rows, a: std.mem.Allocator) void {
         self.starts.deinit(a);
         self.sgr.deinit(a);
         self.sgr_lens.deinit(a);
+        self.reset_marks.deinit(a);
     }
 
     /// The row starts of `bytes` laid out `cols` wide.
@@ -1184,21 +1196,24 @@ const Rows = struct {
             self.starts.clearRetainingCapacity();
             self.sgr.clearRetainingCapacity();
             self.sgr_lens.clearRetainingCapacity();
+            self.reset_marks.clearRetainingCapacity();
             try self.starts.append(a, 0);
             try self.sgr_lens.append(a, 0);
+            try self.reset_marks.append(a, 0);
             self.scanned = 0;
             self.column = 0;
             self.cols = cols;
+            self.sgr_reset = 0;
         }
         try self.scan(a, bytes, cols);
         return self.starts.items;
     }
 
-    /// The SGR sequences before row `row`, in the order the transcript wrote
-    /// them: replaying them restores the rendition a viewport starting on that
-    /// row lands in.
+    /// The SGR sequences before row `row` that the last full reset has not
+    /// cancelled, in the order the transcript wrote them: replaying them
+    /// restores the rendition a viewport starting on that row lands in.
     fn sgrBefore(self: *const Rows, row: usize) []const u8 {
-        return self.sgr.items[0..self.sgr_lens.items[row]];
+        return self.sgr.items[self.reset_marks.items[row]..self.sgr_lens.items[row]];
     }
 
     /// Forget the scan, so the next layout starts at the first byte.
@@ -1211,6 +1226,7 @@ const Rows = struct {
     fn scan(self: *Rows, a: std.mem.Allocator, bytes: []const u8, cols: usize) !void {
         const kept = self.starts.items.len;
         const kept_sgr = self.sgr.items.len;
+        const kept_reset = self.sgr_reset;
         var column = self.column;
         var i = self.scanned;
         errdefer {
@@ -1219,7 +1235,9 @@ const Rows = struct {
             // kept rows cover, so a later attempt resumes in the same place.
             self.starts.shrinkRetainingCapacity(kept);
             self.sgr_lens.shrinkRetainingCapacity(kept);
+            self.reset_marks.shrinkRetainingCapacity(kept);
             self.sgr.shrinkRetainingCapacity(kept_sgr);
+            self.sgr_reset = kept_reset;
         }
         const height = @max(cols, 1);
         while (i < bytes.len) {
@@ -1231,8 +1249,17 @@ const Rows = struct {
                 const next = escapes.sequenceEnd(bytes, i) orelse break;
                 // The rendition sequences are gathered as they go by, under
                 // the same rule `restoreRendition` replays them by.
-                if (next >= i + 3 and bytes[i + 1] == '[' and bytes[next - 1] == 'm')
+                if (next >= i + 3 and bytes[i + 1] == '[' and bytes[next - 1] == 'm') {
                     try self.sgr.appendSlice(a, bytes[i..next]);
+                    // A full reset cancels every sequence before it, so it is
+                    // where a later row's replay can start. Only `ESC[0m` and
+                    // `ESC[m` count: a partial reset like `ESC[39m` leaves
+                    // state that still needs the history before it, and
+                    // missing one only costs the replay a longer prefix.
+                    const params = bytes[i + 2 .. next - 1];
+                    if (params.len == 0 or std.mem.eql(u8, params, "0"))
+                        self.sgr_reset = self.sgr.items.len;
+                }
                 i = next;
                 continue;
             }
@@ -1241,6 +1268,7 @@ const Rows = struct {
                 column = 0;
                 try self.starts.append(a, i);
                 try self.sgr_lens.append(a, self.sgr.items.len);
+                try self.reset_marks.append(a, self.sgr_reset);
                 continue;
             }
             if (byte == '\r') {
@@ -1253,6 +1281,7 @@ const Rows = struct {
             if (width > 0 and column + width > height) {
                 try self.starts.append(a, i);
                 try self.sgr_lens.append(a, self.sgr.items.len);
+                try self.reset_marks.append(a, self.sgr_reset);
                 column = 0;
             }
             column += width;
@@ -1768,6 +1797,37 @@ test "viewport restores hidden SGR state without replaying terminal commands" {
     w.end = 0;
     try restoreRendition(&w, "plain history");
     try std.testing.expectEqualStrings(RESET, w.buffered());
+}
+
+test "a row's SGR prefix restarts at the last full reset" {
+    const a = std.testing.allocator;
+    {
+        // Row 1 opens under a bold its own bytes carry; what precedes the row
+        // is a red that a full reset has cancelled, so the replayed prefix is
+        // just the bold.
+        var layout: Rows = .{};
+        defer layout.deinit(a);
+        _ = try layout.of(a, "\x1b[31mred\x1b[0m\x1b[1m\nbold\n", 80);
+        try std.testing.expectEqualStrings("\x1b[1m", layout.sgrBefore(1));
+    }
+    {
+        // Without a reset nothing is cancelled and the whole history stands.
+        var layout: Rows = .{};
+        defer layout.deinit(a);
+        _ = try layout.of(a, "\x1b[31mred\x1b[1m\nbold\n", 80);
+        try std.testing.expectEqualStrings("\x1b[31m\x1b[1m", layout.sgrBefore(1));
+    }
+    {
+        // `ESC[m` is a full reset too, and the mark it sets carries into the
+        // rows a later scan adds.
+        var layout: Rows = .{};
+        defer layout.deinit(a);
+        _ = try layout.of(a, "\x1b[31mred\x1b[0m\n", 80);
+        _ = try layout.of(a, "\x1b[31mred\x1b[0m\nbold\x1b[m\n\x1b[2mitalic\n", 80);
+        try std.testing.expectEqualStrings("", layout.sgrBefore(1));
+        try std.testing.expectEqualStrings("", layout.sgrBefore(2));
+        try std.testing.expectEqualStrings("\x1b[2m", layout.sgrBefore(3));
+    }
 }
 
 test "replay restores color when viewport begins inside a wrapped span" {
