@@ -179,8 +179,7 @@ const Wrap = struct {
         // Indent before the bar: a fenced block nested in a list should have
         // its bar to the right of the list's indentation, not the other way
         // round. Width is a sum, so the order here does not affect it.
-        var n: usize = 0;
-        while (n < p.indent) : (n += 1) try self.w.writeByte(' ');
+        try writeSpacesTo(self.w, p.indent);
         if (p.code_bar) {
             try self.setStyle(self.theme.code_bar);
             try self.w.writeAll(self.theme.code_bar_glyph);
@@ -213,8 +212,7 @@ const Wrap = struct {
         const n = self.pending_spaces;
         self.pending_spaces = 0;
         if (n == 0 or !self.started) return;
-        var i: usize = 0;
-        while (i < n) : (i += 1) try self.w.writeByte(' ');
+        try writeSpacesTo(self.w, n);
         self.col += n;
     }
 
@@ -230,8 +228,7 @@ const Wrap = struct {
         try self.flushSpaces();
         var n = next - self.col;
         if (n == 0) n = term.tab_width;
-        var i: usize = 0;
-        while (i < n) : (i += 1) try self.w.writeByte(' ');
+        try writeSpacesTo(self.w, n);
         self.col += n;
     }
 
@@ -286,15 +283,35 @@ const Wrap = struct {
 
     fn plainWord(self: *Wrap, s: Style, bytes: []const u8) !void {
         if (bytes.len == 0) return;
-        const wpx = term.width(bytes);
-        const gap: usize = if (self.started and self.pending_spaces > 0) 1 else 0;
 
-        if (self.allow_wrap and self.started and self.col + gap + wpx > self.width) {
+        if (!self.allow_wrap) {
+            // Wrapping is off (an empty prefix): write the word as-is even if
+            // it overflows. `term.width` is the only measurement needed.
+            const wpx = term.width(bytes);
+            try self.ensureLine();
+            try self.flushSpaces();
+            try self.setStyle(s);
+            try self.w.writeAll(bytes);
+            self.col += wpx;
+            return;
+        }
+
+        const gap: usize = if (self.started and self.pending_spaces > 0) 1 else 0;
+        // Measure once. `takeFitMeasured` walks codepoints up to the first
+        // non-fit and stops; when the whole word fits on a full line its
+        // `width` is the word's display width with no second walk. When the
+        // word is wider than a line the chunking loop below measures each
+        // chunk anyway, so a full-width `term.width` here would be pure
+        // waste — that case is what this shape avoids.
+        const full = term.takeFitMeasured(bytes, self.width);
+        const fits_full_line = full.bytes == bytes.len;
+
+        if (fits_full_line and self.started and self.col + gap + full.width > self.width) {
             try self.breakLine();
         }
         try self.ensureLine();
 
-        if (!self.allow_wrap or wpx <= self.width -| self.col) {
+        if (fits_full_line and full.width <= self.width -| self.col) {
             // Spaces are flushed before the style switch so that the leading
             // space of a span stays unstyled. Dim, bold and italic are
             // invisible on a space either way, but underline is not: a styled
@@ -302,7 +319,7 @@ const Wrap = struct {
             try self.flushSpaces();
             try self.setStyle(s);
             try self.w.writeAll(bytes);
-            self.col += wpx;
+            self.col += full.width;
             return;
         }
 
@@ -356,11 +373,20 @@ const Wrap = struct {
     }
 
     fn writeSpaces(self: *Wrap, count: usize) !void {
-        var i: usize = 0;
-        while (i < count) : (i += 1) try self.w.writeByte(' ');
+        try writeSpacesTo(self.w, count);
         self.col += count;
     }
 };
+
+/// Write `count` spaces to `w` in a single splat, rather than one `writeByte`
+/// per cell. A rendered line is easily a hundred cells wide, and a table row
+/// pads every column, so the per-call overhead of `writeByte` adds up on the
+/// render path.
+fn writeSpacesTo(w: *std.Io.Writer, count: usize) !void {
+    if (count == 0) return;
+    var splat: [1][]const u8 = .{" "};
+    try w.writeSplatAll(&splat, count);
+}
 
 /// A candidate emphasis or code span found by the inline scanner.
 const Span = struct {

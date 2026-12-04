@@ -63,21 +63,67 @@ pub const Error = error{
 };
 
 /// Build a JSON-RPC request. `params_json` is already-rendered JSON: this layer
-/// does not know what any method means.
+/// does not know what any method means. The params are validated as a JSON
+/// object and then spliced into the envelope as-is, so the payload is not
+/// parsed and re-encoded on the way to the wire.
+///
+/// Inter-token whitespace in the params is normalised to a single space so the
+/// envelope stays on one line — the stdio binding is one message per line. In
+/// valid JSON, `\n`, `\r` and `\t` may appear only as whitespace between
+/// tokens; string contents must escape them, so replacing those raw bytes is
+/// safe. For callers that already hold structured params, `buildRequestWith`
+/// renders the envelope in one pass without reading the payload at all.
 pub fn buildRequest(
     allocator: std.mem.Allocator,
     id: i64,
     method: []const u8,
     params_json: ?[]const u8,
 ) ![]u8 {
-    const params = try readParams(allocator, params_json);
-    defer if (params) |parsed| parsed.deinit();
-    return std.json.Stringify.valueAlloc(allocator, .{
-        .jsonrpc = "2.0",
-        .id = id,
-        .method = method,
-        .params = if (params) |parsed| parsed.value else null,
-    }, .{ .emit_null_optional_fields = false });
+    if (params_json) |text| try validateObject(allocator, text);
+
+    var aw = std.Io.Writer.Allocating.init(allocator);
+    defer aw.deinit();
+    const w = &aw.writer;
+    try w.writeAll("{\"jsonrpc\":\"2.0\",\"id\":");
+    try w.print("{d}", .{id});
+    try w.writeAll(",\"method\":");
+    try std.json.Stringify.value(method, .{}, w);
+    if (params_json) |text| {
+        try w.writeAll(",\"params\":");
+        try writeLineSafe(w, text);
+    }
+    try w.writeByte('}');
+    return aw.toOwnedSlice();
+}
+
+/// Write `text` with any raw whitespace control bytes replaced by a single
+/// space, so a value that carries JSON across lines still lands on one.
+/// Runs of ordinary bytes are copied whole, so this is a scan, not a
+/// byte-at-a-time rewrite.
+fn writeLineSafe(w: *std.Io.Writer, text: []const u8) !void {
+    var start: usize = 0;
+    for (text, 0..) |byte, i| {
+        switch (byte) {
+            '\n', '\r', '\t' => {
+                if (i > start) try w.writeAll(text[start..i]);
+                try w.writeByte(' ');
+                start = i + 1;
+            },
+            else => {},
+        }
+    }
+    if (start < text.len) try w.writeAll(text[start..]);
+}
+
+/// Reject anything that is not a JSON object: a malformed splice must never
+/// become part of the envelope. Only the shape is checked here — the bytes
+/// that go out are the ones the caller handed over.
+fn validateObject(allocator: std.mem.Allocator, text: []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena_state.allocator(), text, .{}) catch
+        return error.McpInvalidArguments;
+    if (parsed != .object) return error.McpInvalidArguments;
 }
 
 /// Build a JSON-RPC request around params that are being rendered anyway.
@@ -108,19 +154,6 @@ pub fn buildNotification(allocator: std.mem.Allocator, method: []const u8) ![]u8
         .jsonrpc = "2.0",
         .method = method,
     }, .{});
-}
-
-/// Parse the already-rendered params this layer carries. They must be an
-/// object, so a malformed splice can never become part of the envelope.
-fn readParams(allocator: std.mem.Allocator, params_json: ?[]const u8) !?std.json.Parsed(std.json.Value) {
-    const text = params_json orelse return null;
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, text, .{}) catch
-        return error.McpInvalidArguments;
-    if (parsed.value != .object) {
-        parsed.deinit();
-        return error.McpInvalidArguments;
-    }
-    return parsed;
 }
 
 /// Build an error response, which is how a request *from* a server is refused.

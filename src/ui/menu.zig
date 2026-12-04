@@ -816,7 +816,10 @@ fn writeRowMarked(
             try w.writeAll(RESET ++ sgr.ERASE_LINE_END ++ "\r\n");
             lines += 1;
             col = continuation;
-            for (0..continuation) |_| try w.writeByte(' ');
+            if (continuation > 0) {
+                var splat: [1][]const u8 = .{" "};
+                try w.writeSplatAll(&splat, continuation);
+            }
             if (style.len > 0) try w.writeAll(style);
             // The space the line was broken at does not start the next one.
             while (rest.len > 0 and rest[0] == ' ') rest = rest[1..];
