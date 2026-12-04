@@ -400,6 +400,18 @@ When the turn ends, the status row keeps how long the whole thing took
 replaces it. The transcript carries the full account — time, tokens, calls —
 in its `Worked for …` line; the status row carries the glance.
 
+## Turn notification
+
+When a turn of the main agent ends — an answer, a failure, or Esc — the
+terminal is told, so a user who switched away while the work ran learns it is
+over. Two OSC forms are written to stderr: OSC 9 (`]9;…`), which iTerm2 shows
+as a notification, and OSC 777 (`]777;notify;…`), urxvt's notify form. The
+message names the announced task when the turn has one and always how long the
+turn took (`Turn took 12.3s`); escape sequences and controls are filtered from
+it as they are from the title. A terminal that understands neither form ignores
+both, and nothing is written when stderr is not a terminal. A
+[sub-agent](subagents.md) turn is work inside its caller's and notifies nobody.
+
 ## Task announcement
 
 The main model calls `announce_task` with a `title` and a `description` of the

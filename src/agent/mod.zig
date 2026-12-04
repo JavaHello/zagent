@@ -1029,6 +1029,9 @@ pub const Agent = struct {
         // — an answer, a failure, or Esc. Registered after the clock is
         // released above, so it runs first and still sees the start.
         defer self.noteTurnDuration();
+        // And the terminal is notified of the same boundary, for a user who
+        // switched away while the work ran.
+        defer self.noteTurnDone();
         self.client.resetTokenCounters();
         if (self.screen) |screen| screen.clearSummaries();
         // Raw user input is never a terminal title, and the task last
@@ -1569,6 +1572,28 @@ pub const Agent = struct {
         var buf: [64]u8 = undefined;
         const line = turnLine(elapsed_ms, &buf) orelse return;
         screen.setTurnSummary(line);
+    }
+
+    /// The turn is over: tell the terminal, so a user who switched away while
+    /// the work ran learns it is done. An answer, a failure and Esc are all a
+    /// wait that ended, so all three notify. Best-effort like every status
+    /// line, and only for the agent on the terminal: a sub-agent's turn is
+    /// work inside its caller's, not a task that finished on its own.
+    fn noteTurnDone(self: *Agent) void {
+        if (self.role != .main) return;
+        const started = self.query_started orelse return;
+        const elapsed_ms = started.untilNow(self.io, .awake).toMilliseconds();
+        var buf: [64]u8 = undefined;
+        const line = turnLine(elapsed_ms, &buf) orelse return;
+        const duration = if (std.mem.startsWith(u8, line, "✻ ")) line["✻ ".len..] else line;
+        var text: [256]u8 = undefined;
+        // The task the turn belongs to is named first when there is one: the
+        // notification says what is over, not only that something is.
+        const message = if (self.current_task.len > 0)
+            std.fmt.bufPrint(&text, "{s} · {s}", .{ self.current_task, duration }) catch duration
+        else
+            duration;
+        term.notify(self.io, message);
     }
 
     /// Run the tool-call loop until the model answers. Nothing counts the

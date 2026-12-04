@@ -46,6 +46,34 @@ pub const Title = struct {
     }
 };
 
+/// A notification for the terminal to surface when a turn is over, for a user
+/// who switched away while the work ran. No one OSC form is agreed on, so both
+/// are written: OSC 9, which iTerm2 shows as a notification, and OSC 777,
+/// urxvt's `notify` form, whose own title field names the app. A terminal that
+/// understands neither ignores both. Like the title this goes to stderr, so
+/// stdout stays clean for pipes, and nothing is written when stderr is not a
+/// terminal.
+pub fn notify(io: std.Io, message: []const u8) void {
+    if (!(std.Io.File.stderr().isTty(io) catch false)) return;
+    var buf: [1024]u8 = undefined;
+    const sequence = formatNotification(&buf, message) catch return;
+    std.Io.File.stderr().writeStreamingAll(io, sequence) catch {};
+}
+
+fn formatNotification(buf: []u8, message: []const u8) ![]const u8 {
+    var w = std.Io.Writer.fixed(buf);
+    // OSC 9 carries the message alone and the terminal names the app itself,
+    // so "zagent · " is part of the message here.
+    try w.writeAll(ansi.NOTIFY_PREFIX ++ "zagent · ");
+    try writeTitleText(&w, message, 120);
+    try w.writeAll(ansi.OSC_END);
+    // OSC 777 names the app in its own title field instead.
+    try w.writeAll(ansi.NOTIFY_777_PREFIX ++ "notify;zagent;");
+    try writeTitleText(&w, message, 120);
+    try w.writeAll(ansi.OSC_END);
+    return w.buffered();
+}
+
 fn formatTitle(buf: []u8, activity: []const u8, task: []const u8) ![]const u8 {
     var w = std.Io.Writer.fixed(buf);
     try w.writeAll(ansi.TITLE_PREFIX);
@@ -299,6 +327,38 @@ test "title bounds both long activities and tasks together" {
     try expect(std.unicode.utf8ValidateSlice(visible));
     const idle = try formatTitle(&buf, long, "");
     try expect((try std.unicode.utf8CountCodepoints(idle[4 .. idle.len - 1])) < 80);
+}
+
+test "notification carries the message in both OSC forms" {
+    var buf: [1024]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "\x1b]9;zagent · Turn took 1.2s\x07\x1b]777;notify;zagent;Turn took 1.2s\x07",
+        try formatNotification(&buf, "Turn took 1.2s"),
+    );
+}
+
+test "notification removes escapes and controls like the title does" {
+    var buf: [1024]u8 = undefined;
+    // The whole injected OSC goes with its BEL; the newline flattens and the
+    // bare BEL is dropped. Nothing of it survives into either form.
+    try std.testing.expectEqualStrings(
+        "\x1b]9;zagent · done now\x07\x1b]777;notify;zagent;done now\x07",
+        try formatNotification(&buf, "\x1b]777;notify;pwned;bad\x07done\nnow\x07\x1b]9;injected\x07"),
+    );
+}
+
+test "notification bounds long messages at Unicode boundaries" {
+    var buf: [1024]u8 = undefined;
+    var message: [600]u8 = undefined;
+    for (0..200) |i| @memcpy(message[i * 3 ..][0..3], "你");
+    const sequence = try formatNotification(&buf, &message);
+    const prefix = "\x1b]9;zagent · ";
+    try expect(std.mem.startsWith(u8, sequence, prefix));
+    // 120 kept codepoints, then the ellipsis and the BEL closing the first
+    // form; the second form closes the sequence as a whole.
+    try std.testing.expectEqualStrings("…\x07", sequence[prefix.len + 360 ..][0..4]);
+    try expect(std.mem.endsWith(u8, sequence, "…\x07"));
+    try expect(std.unicode.utf8ValidateSlice(sequence));
 }
 
 test "width counts cells, not bytes" {

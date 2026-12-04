@@ -74,6 +74,8 @@ pub const KEYS_OFF = "\x1b[<u";
 pub const SAVE_TITLE = "\x1b[22;2t";
 pub const RESTORE_TITLE = "\x1b[23;2t";
 pub const TITLE_PREFIX = "\x1b]2;";
+pub const NOTIFY_PREFIX = "\x1b]9;";
+pub const NOTIFY_777_PREFIX = "\x1b]777;";
 pub const CLIPBOARD_PREFIX = "\x1b]52;c;";
 pub const OSC_END = "\x07";
 
