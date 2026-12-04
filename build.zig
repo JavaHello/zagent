@@ -86,6 +86,7 @@ pub fn build(b: *std.Build) void {
         "tests/clipboard_integration.py",
         "tests/interrupt_integration.py",
         "tests/session_integration.py",
+        "tests/clear_screen_integration.py",
         "tests/scratch_integration.py",
         "tests/debug_integration.py",
     }) |script| {

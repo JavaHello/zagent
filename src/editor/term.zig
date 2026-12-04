@@ -216,8 +216,22 @@ pub fn getRows(file: File) usize {
     return 24;
 }
 
-pub fn clearScreen(io: Io) !void {
-    try File.stderr().writeStreamingAll(io, ansi.HOME ++ ansi.CLEAR_SCREEN);
+/// Clear the visible screen without erasing what is on it.
+///
+/// The rows are pushed off the top instead, where they land in the terminal's
+/// own scrollback. Ctrl+L tidies the screen; scrolling up still shows what it
+/// tidied away.
+pub fn clearScreen(io: Io, out: File) !void {
+    const rows = getRows(out);
+    var buf: [32]u8 = undefined;
+    const last_row = try std.fmt.bufPrint(&buf, ansi.CURSOR_POSITION, .{ rows, 1 });
+    try out.writeStreamingAll(io, last_row);
+    // On the last row a line feed scrolls the screen up one row, so as many of
+    // them as the screen is tall push everything that was on it over the top.
+    var left = rows;
+    while (left > 0) : (left -= 1) try out.writeStreamingAll(io, "\n");
+    // The prompt is drawn from the home row again, above what scrolled away.
+    try out.writeStreamingAll(io, ansi.HOME);
 }
 
 pub fn beep(io: Io) !void {
@@ -271,6 +285,24 @@ fn readPosix(io: Io, file: File, buffer: []u8) !usize {
 }
 
 pub const read = if (is_windows) readWin32Console else readPosix;
+
+test "clearing the screen scrolls it out of view instead of erasing it" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "out", .{});
+    defer file.close(io);
+    try clearScreen(io, file);
+    const output = try tmp.dir.readFileAlloc(io, "out", a, .limited(1 << 20));
+    defer a.free(output);
+    // A file is not a terminal, so the height falls back to 24 rows. Each line
+    // feed on the last row scrolls one row of the screen over the top, and
+    // nothing is erased: what left the screen is in the scrollback.
+    try std.testing.expect(std.mem.startsWith(u8, output, "\x1b[24;1H"));
+    try std.testing.expectEqual(@as(usize, 24), std.mem.count(u8, output, "\n"));
+    try std.testing.expect(std.mem.endsWith(u8, output, "\x1b[H"));
+}
 
 /// A bare Escape dismisses a popup without waiting for another keystroke.
 pub fn readEscape(io: Io, file: File, buffer: []u8) !usize {

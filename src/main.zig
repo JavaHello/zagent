@@ -508,6 +508,7 @@ fn runRepl(
         ln.mouse_callback = mouseRuntime;
         ln.interrupt_callback = interruptRuntime;
         ln.handoff_callback = questionRuntime;
+        ln.clear_callback = clearRuntime;
     }
 
     ln.multiline_mode = true;
@@ -525,6 +526,7 @@ fn runRepl(
         ln.mouse_callback = null;
         ln.interrupt_callback = null;
         ln.handoff_callback = null;
+        ln.clear_callback = null;
         agent.form_callback = null;
         agent.form_context = null;
     }
@@ -936,6 +938,14 @@ fn tickRuntime(context: ?*anyopaque) anyerror!bool {
 fn interruptRuntime(context: ?*anyopaque) anyerror!void {
     const runtime: *@import("cli/runtime.zig").Runtime = @ptrCast(@alignCast(context));
     try runtime.interrupt();
+}
+
+/// Ctrl+L in the full-screen layout: the screen scrolls its conversation out
+/// of view, where scrolling up brings it back, instead of the editor clearing
+/// the terminal behind its back.
+fn clearRuntime(context: ?*anyopaque) anyerror!void {
+    const runtime: *@import("cli/runtime.zig").Runtime = @ptrCast(@alignCast(context));
+    runtime.screen.clearView();
 }
 
 fn questionRuntime(context: ?*anyopaque) anyerror!bool {

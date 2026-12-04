@@ -269,11 +269,14 @@ fn linenoiseEdit(ln: *Linenoise, in: File, out: File, prompt: []const u8) !?[]co
             key_ctrl_k => try state.editKillLineForward(),
             key_ctrl_l => {
                 if (ln.bottom_anchor) {
-                    // The host owns the screen; ask it to draw the log again
-                    // instead of clearing the terminal behind its back.
+                    // The host owns the screen: ask it to clear it — scrolling
+                    // the log out of view rather than deleting it — and draw
+                    // the prompt again, instead of clearing the terminal
+                    // behind its back.
+                    if (ln.clear_callback) |clear| try clear(ln.layout_context);
                     state.force_repaint = true;
                 } else {
-                    try term.clearScreen(ln.io);
+                    try term.clearScreen(ln.io, state.stdout);
                     state.cursor_row = 0;
                     state.max_rows = 0;
                     state.popup_rows = 0;
@@ -689,6 +692,10 @@ pub const Linenoise = struct {
     /// lets the caller draw. It comes back with the next `linenoise` call.
     handoff_callback: ?*const fn (?*anyopaque) anyerror!bool = null,
     interrupt_callback: ?*const fn (?*anyopaque) anyerror!void = null,
+    /// Told when Ctrl+L clears the screen: the host owns it and scrolls its
+    /// conversation out of view, instead of the editor clearing the terminal
+    /// behind its back.
+    clear_callback: ?*const fn (?*anyopaque) anyerror!void = null,
 
     /// Direction (up) and whether to scroll a page rather than wheel lines.
     scroll_callback: ?*const fn (?*anyopaque, bool, bool) anyerror!void = null,

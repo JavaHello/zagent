@@ -1083,8 +1083,10 @@ fn runForm(allocator: std.mem.Allocator, io: std.Io, slots: []Slot, allow_custom
             try aw.writer.writeAll(sgr.SYNC_BEGIN ++ sgr.HIDE_CURSOR);
             try drawDocked(allocator, &aw.writer, &state, view);
             // The screen's own cursor is restored first, so the caret the form
-            // reports is what is left showing.
-            try aw.writer.writeAll(sgr.RESTORE_CURSOR);
+            // reports is what is left showing. The restore re-saves the log
+            // position: a terminal that pops what it restores must find it
+            // saved again for the next write that returns there.
+            try aw.writer.writeAll(sgr.RESTORE_CURSOR ++ sgr.SAVE_CURSOR);
             if (caret_cell) |cell| {
                 if (cell.line < view.height) {
                     try aw.writer.print(sgr.CURSOR_POSITION ++ sgr.SHOW_CURSOR, .{ view.top + cell.line, cell.column + 1 });

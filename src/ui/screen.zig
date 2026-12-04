@@ -26,6 +26,15 @@ const HIDE_CURSOR = ansi.HIDE_CURSOR;
 const SHOW_CURSOR = ansi.SHOW_CURSOR;
 const SAVE_CURSOR = ansi.SAVE_CURSOR;
 const RESTORE_CURSOR = ansi.RESTORE_CURSOR;
+/// Back to the log's end with that position kept saved.
+///
+/// A restore hands back what a save recorded, but not every terminal keeps
+/// the record afterwards: some hold saves as a stack and pop them, so a
+/// second restore with no save in between comes back at the home position
+/// and the bytes meant for the log land over the top of it. Every restore
+/// that returns to the log end saves it again — on the single-slot terminals
+/// this normally runs on, the pair is just the restore.
+const RETURN_TO_LOG = RESTORE_CURSOR ++ SAVE_CURSOR;
 const SYNC_BEGIN = ansi.SYNC_BEGIN;
 const SYNC_END = ansi.SYNC_END;
 const ALT_ON = ansi.ALT_ON;
@@ -105,6 +114,10 @@ pub const Screen = struct {
     /// DEC synchronized updates are a boolean mode, not a nesting counter.
     editor_frame: bool = false,
     scroll_rows: usize = 0,
+    /// Transcript bytes above the point Ctrl+L scrolled the view to. Clearing
+    /// the screen hides the conversation; it does not delete it, and scrolling
+    /// up into the history draws the rows above this point again.
+    cleared_bytes: usize = 0,
     buffered: bool = false,
     queued: std.ArrayList(u8) = .empty,
     queue_mutex: std.Io.Mutex = .init,
@@ -171,9 +184,9 @@ pub const Screen = struct {
         if (m.button != 0 and m.button != 32) return;
         if (m.y > self.logBottom() and !self.dragging) return;
         const rows = try self.logRows();
-        const end_row = rows.len - @min(self.scroll_rows, rows.len -| self.logBottom());
+        const end_row = self.followEnd(rows) -| @min(self.scroll_rows, self.scrollLimit(rows));
         const first = end_row -| self.logBottom();
-        const row = @min(first + @min(m.y, self.logBottom()) - 1, end_row - 1);
+        const row = @min(first + @min(m.y, self.logBottom()) - 1, @min(end_row, rows.len) -| 1);
         const begin = rows[row];
         const end = if (row + 1 < rows.len) rows[row + 1] else self.transcript.items.len;
         const line = self.transcript.items[begin..end];
@@ -388,6 +401,37 @@ pub const Screen = struct {
         return self.row_starts.starts.items;
     }
 
+    /// The bottom edge of the followed view, in transcript rows.
+    ///
+    /// Ctrl+L scrolls the rows on the screen out of view the way a terminal's
+    /// own clear hands its screen to the scrollback: they stay above the
+    /// screen instead of being deleted, and what arrives after the clear lands
+    /// on the blank page below them. The followed view ends at the bottom of
+    /// that page — one screenful below the clear point — so a page up lands on
+    /// the screen that was just cleared and further scrolling walks up the
+    /// history. A clear point that holds no row back (the conversation has
+    /// grown past it) leaves the view ending with the conversation as usual.
+    fn followEnd(self: *const Screen, offsets: []const usize) usize {
+        const cut = cutRow(offsets, self.cleared_bytes);
+        return if (cut > offsets.len -| self.logBottom()) cut + self.logBottom() else offsets.len;
+    }
+
+    /// How far the view may scroll up: its bottom edge stops at the top of the
+    /// conversation and never above it.
+    fn scrollLimit(self: *const Screen, offsets: []const usize) usize {
+        return self.followEnd(offsets) -| @min(self.logBottom(), offsets.len);
+    }
+
+    /// The first row that starts at or after the clear point. The rows above
+    /// it were on the screen when it was cleared.
+    fn cutRow(offsets: []const usize, cleared_bytes: usize) usize {
+        return std.sort.lowerBound(usize, offsets, cleared_bytes, struct {
+            fn order(context: usize, item: usize) std.math.Order {
+                return std.math.order(context, item);
+            }
+        }.order);
+    }
+
     /// Drop the oldest text once the transcript outgrows its bound, at a line
     /// boundary when the tail leaves one. Everything that points into the
     /// transcript moves with it; a selection or drag whose text was dropped
@@ -410,6 +454,7 @@ pub const Screen = struct {
         std.mem.copyForwards(u8, self.transcript.items[0..rest], self.transcript.items[dropped..]);
         self.transcript.shrinkRetainingCapacity(rest);
         self.rendered_len = self.rendered_len -| dropped;
+        self.cleared_bytes = self.cleared_bytes -| dropped;
         self.selection_start = self.selection_start -| dropped;
         self.selection_end = self.selection_end -| dropped;
         if (self.anchor) |anchor| self.anchor = anchor -| dropped;
@@ -477,13 +522,16 @@ pub const Screen = struct {
         }
         if (old_bottom != self.logBottom()) self.dirty = true;
         if (self.queued.items.len == 0) return changed;
-        const old_rows = if (self.scroll_rows > 0) (try self.logRows()).len else 0;
+        const old_follow = if (self.scroll_rows > 0) self.followEnd(try self.logRows()) else 0;
         try self.transcript.appendSlice(self.allocator, self.queued.items);
-        if (old_rows > 0) {
+        if (self.scroll_rows > 0) {
             // Only the bytes just appended are scanned here: the rows above
-            // them were laid out when they arrived.
-            const rows = try self.logRows();
-            self.scroll_rows += rows.len -| old_rows;
+            // them were laid out when they arrived. The viewport keeps the
+            // bottom edge it was scrolled to: rows appended below the followed
+            // view make the page under it longer, while rows that push the
+            // followed edge up take the view with them.
+            const follow = self.followEnd(try self.logRows());
+            self.scroll_rows += follow -| old_follow;
         }
         self.queued.clearRetainingCapacity();
         self.trimTranscript();
@@ -502,7 +550,7 @@ pub const Screen = struct {
         _ = try self.drain();
         const step = if (page) @max(@as(usize, 1), self.logBottom() -| 1) else 3;
         const total = try self.logRows();
-        const limit = total.len -| self.logBottom();
+        const limit = self.scrollLimit(total);
         self.scroll_rows = if (up) @min(limit, self.scroll_rows +| step) else self.scroll_rows -| step;
         self.dirty = true;
     }
@@ -656,7 +704,7 @@ pub const Screen = struct {
         var buf: [64]u8 = undefined;
         var w = std.Io.Writer.fixed(&buf);
         try w.print(ansi.ROW_START ++ ansi.CLEAR_SCREEN_END, .{self.inputTop()});
-        try w.writeAll(RESTORE_CURSOR);
+        try w.writeAll(RETURN_TO_LOG);
         try self.out.writeStreamingAll(self.io, w.buffered());
 
         // A multi-line question no longer needs its rows once it is sent: the
@@ -708,6 +756,7 @@ pub const Screen = struct {
         self.queue_mutex.unlock(self.io);
         self.transcript.clearRetainingCapacity();
         self.rendered_len = 0;
+        self.cleared_bytes = 0;
         self.scroll_rows = 0;
         self.anchor = null;
         self.anchor_end = 0;
@@ -734,6 +783,24 @@ pub const Screen = struct {
         self.dirty = true;
     }
 
+    /// Scroll the conversation out of view without deleting it, for Ctrl+L.
+    ///
+    /// The rows written so far are not drawn again while the view follows the
+    /// newest output: what arrives after this lands on a blank screen, the way
+    /// output after a terminal's clear does. The transcript keeps everything,
+    /// so scrolling up into the history shows the conversation again.
+    pub fn clearView(self: *Screen) void {
+        if (!self.active) return;
+        self.cleared_bytes = self.transcript.items.len;
+        self.scroll_rows = 0;
+        self.anchor = null;
+        self.anchor_end = 0;
+        self.selection_start = 0;
+        self.selection_end = 0;
+        self.dragging = false;
+        self.dirty = true;
+    }
+
     /// Only called by the foreground layout, before the editor redraws its
     /// input. Do not save the editor cursor over the saved log position.
     fn repaintStatus(self: *Screen) !void {
@@ -745,7 +812,7 @@ pub const Screen = struct {
         try self.writeStatus(&w);
         // The editor owns the visible cursor. Keep it hidden at the log
         // position until refreshBottom has redrawn and positioned the input.
-        try w.writeAll(RESTORE_CURSOR);
+        try w.writeAll(RETURN_TO_LOG);
         if (!self.editor_frame) try w.writeAll(SYNC_END);
         try self.out.writeStreamingAll(self.io, w.buffered());
         self.painted = true;
@@ -847,7 +914,7 @@ pub const Screen = struct {
         try w.writeAll(HIDE_CURSOR);
         try self.writeThinking(w);
         // The cursor belongs at the log's end until the editor draws the input.
-        try w.writeAll(RESTORE_CURSOR);
+        try w.writeAll(RETURN_TO_LOG);
         try w.flush();
         self.painted = true;
         self.thinking_dirty = false;
@@ -862,7 +929,7 @@ pub const Screen = struct {
         var buf: [8192]u8 = undefined;
         var fw = self.out.writerStreaming(self.io, &buf);
         const w = &fw.interface;
-        try w.writeAll(HIDE_CURSOR ++ RESTORE_CURSOR);
+        try w.writeAll(HIDE_CURSOR ++ RETURN_TO_LOG);
         const bytes = self.transcript.items[self.rendered_len..];
         try writeCrlf(w, bytes);
         try w.writeAll(SAVE_CURSOR);
@@ -910,16 +977,18 @@ pub const Screen = struct {
         // leave the column where it was. Writing CRLF keeps the replay correct
         // both while a line is being edited and between turns.
         const offsets = try self.logRows();
-        self.scroll_rows = @min(self.scroll_rows, offsets.len -| bottom);
-        const end_row = offsets.len - self.scroll_rows;
+        self.scroll_rows = @min(self.scroll_rows, self.scrollLimit(offsets));
+        const end_row = self.followEnd(offsets) -| self.scroll_rows;
         const first_row = end_row -| bottom;
-        const view_start = offsets[first_row];
+        // A clear point past the last row leaves nothing to draw, and no row
+        // start to walk the rendition of the hidden history from.
+        const view_start = if (first_row < offsets.len) offsets[first_row] else self.transcript.items.len;
         const view_end = if (end_row < offsets.len) offsets[end_row] else self.transcript.items.len;
         const end = if (end_row < offsets.len and view_end > view_start and self.transcript.items[view_end - 1] == '\n') view_end - 1 else view_end;
         const view = self.transcript.items[view_start..end];
         // The rendition the viewport starts in is the one the layout recorded
         // at its first row, not another walk over everything above it.
-        try restoreRendition(w, self.row_starts.sgrBefore(first_row));
+        try restoreRendition(w, if (first_row < offsets.len) self.row_starts.sgrBefore(first_row) else "");
         // Runs of text are written whole; the cursor-state changes cut them —
         // an escape, a newline, or the edge of the selection. One write per
         // run rather than per codepoint is what keeps a long replay cheap.
@@ -961,7 +1030,7 @@ pub const Screen = struct {
         try w.print(ansi.ROW_START ++ ansi.CLEAR_SCREEN_END, .{top});
         try self.writeStatus(w);
         try self.writeThinking(w);
-        try w.writeAll(RESTORE_CURSOR);
+        try w.writeAll(RETURN_TO_LOG);
         try w.flush();
 
         self.dirty = false;
@@ -1699,9 +1768,10 @@ test "animation frames repaint only status and keep the saved log cursor" {
     try std.testing.expect(std.mem.indexOf(u8, frame, "\x1b[2K") != null);
     try std.testing.expect(std.mem.indexOf(u8, frame, "\x1b[0J") == null);
     try std.testing.expect(std.mem.indexOf(u8, frame, "conversation") == null);
-    try std.testing.expect(std.mem.indexOf(u8, frame, SAVE_CURSOR) == null);
     try std.testing.expect(std.mem.indexOf(u8, after, SHOW_CURSOR) == null);
-    try std.testing.expect(std.mem.endsWith(u8, frame, RESTORE_CURSOR ++ SYNC_END));
+    // The restore back to the log end re-saves it: a terminal that pops what
+    // it restores must still find the position saved for the next return.
+    try std.testing.expect(std.mem.endsWith(u8, frame, RETURN_TO_LOG ++ SYNC_END));
 
     // Clearing status keeps the layout stable and only repaints the row.
     s.setProgress("");
@@ -1961,6 +2031,109 @@ fn readOutput(dir: std.Io.Dir, allocator: std.mem.Allocator) ![]u8 {
     return dir.readFileAlloc(std.testing.io, "out", allocator, .limited(1 << 20));
 }
 
+test "Ctrl+L scrolls the conversation out of view and scrolling up brings it back" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(std.testing.io, "out", .{});
+    defer file.close(std.testing.io);
+    var s = Screen.init(a, std.testing.io, true);
+    defer s.row_starts.deinit(a);
+    defer s.transcript.deinit(a);
+    defer s.queued.deinit(a);
+    s.out = file;
+
+    // More conversation than the log region has rows.
+    var buf: [32]u8 = undefined;
+    for (1..41) |n| try s.writeLog(try std.fmt.bufPrint(&buf, "old line {d}\n", .{n}));
+    try s.reserveInput(1, false);
+    const painted = try readOutput(tmp.dir, a);
+    defer a.free(painted);
+    try std.testing.expect(std.mem.indexOf(u8, painted, "old line 40") != null);
+
+    // Ctrl+L hides the conversation on a blank screen, and deletes nothing.
+    s.clearView();
+    try s.reserveInput(1, true);
+    const cleared = try readOutput(tmp.dir, a);
+    defer a.free(cleared);
+    const frame = cleared[painted.len..];
+    try std.testing.expect(std.mem.indexOf(u8, frame, "old line") == null);
+    try std.testing.expectEqual(s.transcript.items.len, s.cleared_bytes);
+
+    // What arrives after the clear lands on the blank screen, and the rows
+    // above the clear point stay out of view while the view follows it.
+    try s.writeLog("fresh line\n");
+    try s.reserveInput(1, true);
+    const after = try readOutput(tmp.dir, a);
+    defer a.free(after);
+    const fresh = after[cleared.len..];
+    try std.testing.expect(std.mem.indexOf(u8, fresh, "fresh line") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fresh, "old line") == null);
+
+    // Scrolling up brings the scrolled-away conversation back: one page up is
+    // the screen that was just cleared.
+    try s.scroll(true, true);
+    try s.reserveInput(1, true);
+    const back = try readOutput(tmp.dir, a);
+    defer a.free(back);
+    const history = back[after.len..];
+    try std.testing.expect(std.mem.indexOf(u8, history, "old line 40\r\n") != null);
+
+    // The page above it holds the oldest history, where nothing that arrived
+    // after the clear is drawn.
+    try s.scroll(true, true);
+    try s.reserveInput(1, true);
+    const older = try readOutput(tmp.dir, a);
+    defer a.free(older);
+    const page = older[back.len..];
+    try std.testing.expect(std.mem.indexOf(u8, page, "old line 1\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "fresh line") == null);
+}
+
+test "a cleared screen scrolls back even when the conversation fits the region" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(std.testing.io, "out", .{});
+    defer file.close(std.testing.io);
+    var s = Screen.init(a, std.testing.io, true);
+    defer s.row_starts.deinit(a);
+    defer s.transcript.deinit(a);
+    defer s.queued.deinit(a);
+    s.out = file;
+
+    // Far fewer rows than the log region has: the whole conversation was on
+    // the screen, and Ctrl+L must not lose it.
+    try s.writeLog("old line 1\nold line 2\n");
+    try s.reserveInput(1, false);
+    const painted = try readOutput(tmp.dir, a);
+    defer a.free(painted);
+    try std.testing.expect(std.mem.indexOf(u8, painted, "old line 1") != null);
+
+    // Ctrl+L hides it on a blank screen.
+    s.clearView();
+    try s.reserveInput(1, true);
+    const cleared = try readOutput(tmp.dir, a);
+    defer a.free(cleared);
+    try std.testing.expect(std.mem.indexOf(u8, cleared[painted.len..], "old line") == null);
+
+    // Scrolling up brings the whole of it back; it fits in one window.
+    try s.scroll(true, true);
+    try s.reserveInput(1, true);
+    const back = try readOutput(tmp.dir, a);
+    defer a.free(back);
+    const history = back[cleared.len..];
+    try std.testing.expect(std.mem.indexOf(u8, history, "old line 1\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, history, "old line 2\r\n") != null);
+
+    // Scrolling down returns to the blank screen.
+    try s.scroll(false, true);
+    try s.reserveInput(1, true);
+    const down = try readOutput(tmp.dir, a);
+    defer a.free(down);
+    try std.testing.expect(std.mem.indexOf(u8, down[back.len..], "old line") == null);
+}
+
 test "clearing the log for a new session empties the screen and the queue" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -2055,18 +2228,19 @@ test "the conversation is drawn in a region above the reserved input row" {
     const after = try readOutput(tmp.dir, allocator);
     defer allocator.free(after);
     const cleared = after[mark..];
-    // The rows of the input block are handed back, and the only cursor save is
-    // the one `prepareInput` wrote: saving here would strand the next write in
-    // the prompt rows, where the following draw erases it.
-    try expect(std.mem.indexOf(u8, cleared, SAVE_CURSOR) == null);
-    try expect(std.mem.endsWith(u8, cleared, "\x1b[24;1H\x1b[0J\x1b8"));
+    // The rows of the input block are handed back. The save after the restore
+    // records the log position just returned to — saving before the restore
+    // would strand the next write in the prompt rows, where the following
+    // draw erases it — and keeps it saved for terminals that pop what they
+    // restore.
+    try expect(std.mem.endsWith(u8, cleared, "\x1b[24;1H\x1b[0J\x1b8\x1b7"));
 
     // The question is written straight after the restore, so it appears in the
     // conversation immediately instead of waiting for a full repaint.
     try s.writeLog("hello\n");
     const echoed = try readOutput(tmp.dir, allocator);
     defer allocator.free(echoed);
-    try expect(std.mem.endsWith(u8, echoed, "\x1b[24;1H\x1b[0J\x1b8hello\r\n"));
+    try expect(std.mem.endsWith(u8, echoed, "\x1b[24;1H\x1b[0J\x1b8\x1b7hello\r\n"));
 }
 
 test "a multi-row input is handed back and the next write repaints the log" {
@@ -2089,7 +2263,7 @@ test "a multi-row input is handed back and the next write repaints the log" {
     const cleared = try readOutput(tmp.dir, allocator);
     defer allocator.free(cleared);
     // The rows of the three-row input block are cleared.
-    try expect(std.mem.endsWith(u8, cleared, "\x1b[22;1H\x1b[0J\x1b8"));
+    try expect(std.mem.endsWith(u8, cleared, "\x1b[22;1H\x1b[0J\x1b8\x1b7"));
     try expect(s.dirty);
 
     // The next write gives the rows back with a one-row prompt at the bottom.
@@ -2137,8 +2311,10 @@ test "a transcript past its bound drops the oldest whole lines and moves its off
     const before = s.transcript.items.len;
 
     // A selection that starts in the part about to go and ends in the part
-    // that stays, with a drag anchored near the front.
+    // that stays, with a drag anchored near the front, and a screen cleared at
+    // the very end, which must stay cleared at the very end afterwards.
     s.rendered_len = before;
+    s.cleared_bytes = before;
     s.selection_start = line.len;
     s.selection_end = before - line.len;
     s.anchor = line.len;
@@ -2156,6 +2332,7 @@ test "a transcript past its bound drops the oldest whole lines and moves its off
     // Offsets into the transcript move with it, and the dropped selection
     // collapses instead of pointing at bytes that are gone.
     try std.testing.expectEqual(after, s.rendered_len);
+    try std.testing.expectEqual(after, s.cleared_bytes);
     try std.testing.expectEqual(@as(usize, 0), s.selection_start);
     try std.testing.expectEqual(before - line.len - dropped, s.selection_end);
     try std.testing.expectEqual(@as(usize, 0), s.anchor.?);

@@ -76,6 +76,11 @@ the terminal is handed back to the shell first, and `fg` resumes zagent, redraws
 the whole conversation and restores the line you were typing. The same works
 while an answer is streaming.
 
+`Ctrl+L` clears the screen without deleting the conversation. The rows scroll
+out of view and scrolling up brings them back, the way a terminal's own clear
+leaves what it tidied away in the scrollback; what the model says next lands on
+the blank screen.
+
 `/new` starts another session and puts the screen back the way it looked at
 startup: the whole screen is cleared and the wordmark, model and new session ID
 are drawn again above an empty conversation. Nothing of the conversation just
@@ -105,6 +110,7 @@ raw markdown, no margin, nothing for another program to trip over.
 | `/debug`      | Record every step and write an HTML report; see [Debug tracing](debug.md) |
 | `/quit`       | Exit                             |
 | `Tab` / `Enter` | Insert the selected candidate   |
+| `Ctrl+L`      | Clear the screen; the conversation scrolls out of view |
 | `Ctrl+Z`      | Suspend; resume with `fg`        |
 | `Ctrl+D`      | Exit                             |
 

@@ -59,7 +59,7 @@ pub const LinenoiseState = struct {
     popup_closed: ?u64 = null,
     /// Recalled commands must not divert subsequent arrows into completion.
     history_navigation: bool = false,
-    /// Ctrl-L asked the host to draw its log again.
+    /// Ctrl-L asked the host to clear its screen and draw the log again.
     force_repaint: bool = false,
 
     const Self = @This();

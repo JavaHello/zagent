@@ -166,7 +166,8 @@ summaries distinguish missing cache reports from a reported zero.
 | `/quit`       | Exit                             |
 
 Enter submits, Shift+Enter inserts a newline (Ctrl+J where the terminal does not
-report it), `Ctrl+Z` suspends, `Ctrl+D` exits, Esc interrupts a running task,
+report it), `Ctrl+L` clears the screen without deleting the conversation, `Ctrl+Z`
+suspends, `Ctrl+D` exits, Esc interrupts a running task,
 and `/`, `@` or `$` open the completion popups (`$name` activates an installed skill).
 The keyboard in full: [Interface](docs/ui.md).
 
