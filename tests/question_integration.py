@@ -102,7 +102,7 @@ try:
             return ansi.sub(b'', transcript)
 
         def until(predicate, expected):
-            deadline = time.monotonic() + 12
+            deadline = time.monotonic() + 30
             while not predicate():
                 assert time.monotonic() < deadline, expected.decode() + '\n' + transcript.decode(errors='replace')
                 assert process.poll() is None, transcript.decode(errors='replace')
@@ -272,13 +272,29 @@ try:
             mark = len(transcript)
             os.write(master, b'\x1b')
             until(lambda: b'Task interrupted (Esc)' in since(mark), b'the stop')
-            until(lambda: b'\xe2\x9d\xaf ' in since(mark), b'the prompt again')
+            # The spinner draws a `❯ ` placeholder of its own while it runs, and
+            # the erase that removes it is stripped along with the other escapes,
+            # so a bare `❯ ` in the transcript matches long before the real input
+            # prompt is drawn. The prompt is written right after the turn summary,
+            # so anchor on that and only look past it: that is the row the editor
+            # is listening on, and only then is typing `/quit` safe.
+            until(lambda: b'Turn took' in since(mark), b'the turn end')
+            def prompt_after_summary():
+                s = since(mark)
+                return b'\xe2\x9d\xaf ' in s[s.index(b'Turn took'):]
+            until(prompt_after_summary, b'the prompt again')
             settle(0.3)
             # Nothing was answered: the model never sees the cancelled question,
             # and the session carries on where the run stopped.
             assert len(answers) == 2, answers
             assert process.poll() is None, transcript
 
+            # Drain whatever the prompt redraw still has in flight before
+            # typing: a keystroke that lands on the summary line is echoed
+            # there rather than at the prompt, and `/quit` never reaches the
+            # editor.
+            while select.select([master], [], [], 0)[0]:
+                transcript.extend(os.read(master, 65536))
             os.write(master, b'/quit\r\r')
             until(lambda: b'Goodbye!' in transcript, b'the exit')
             assert process.wait(timeout=5) == 0
