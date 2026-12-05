@@ -86,6 +86,12 @@ try:
             ('memory_save', {'action': 'replace', 'old_text': 'use old compiler', 'text': 'use Zig 0.17.1'}),
             ('memory_save', {'action': 'delete', 'text': 'use Zig 0.17.1'}),
             ('memory_save', {'action': 'delete', 'text': 'use old compiler'}),
+            # The number and a part of a note work where retyping it whole is
+            # what the caller cannot do.
+            ('memory_save', {'text': 'use old compiler'}),
+            ('memory_save', {'action': 'replace', 'index': 1, 'text': 'build with Zig 0.17.1'}),
+            ('memory_save', {'action': 'delete', 'old_text': 'Zig 0.17.1'}),
+            ('memory_save', {'action': 'delete', 'index': 1}),
         ])
         env = {'PATH': '/usr/bin:/bin', 'HOME': directory, 'XDG_CONFIG_HOME': directory,
                'AI_URL': base + '/v1', 'AI_MODEL': 'mock',
@@ -97,7 +103,7 @@ try:
         assert len(observed) == len(calls), (observed, result.stderr)
         for index, output in enumerate(observed):
             status = json.loads(output)
-            assert status['is_error'] == (index in (0, 5, 6, 10)), (index, output)
+            assert status['is_error'] == (index in (0, 5, 6, 10, 14)), (index, output)
 
         missing = json.loads(observed[0])['output']
         assert '404 Not Found' in missing, missing
@@ -115,9 +121,12 @@ try:
 
         assert 'Memory replace: use Zig 0.17.1' in observed[8]
         assert 'Memory delete: use Zig 0.17.1' in observed[9]
-        assert 'MemoryNotFound' in observed[10]
+        assert 'no note matches' in observed[10], observed[10]
+        assert 'Memory replace: build with Zig 0.17.1' in observed[12], observed[12]
+        assert 'Memory delete' in observed[13], observed[13]
+        assert 'no note 1' in observed[14], observed[14]
 finally:
     server.shutdown()
     server.server_close()
 
-print('PASS: web_fetch statuses, compressed and cut bodies, page text, and exact memory edits')
+print('PASS: web_fetch statuses, compressed and cut bodies, page text, and memory edits by name, number and part')

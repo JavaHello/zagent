@@ -12,6 +12,7 @@ from mock_api import send_response, trust_workspace
 binary = Path(__file__).resolve().parents[1] / 'zig-out/bin/zagent'
 requests = []
 extractions = []
+updated = '中文 tmux clipboard workaround, refreshed'
 calls = [
     ('memory_search', {'query': '中文 tmux', 'limit': 1}),
     ('memory_search', {'query': 'nonexistent'}),
@@ -21,6 +22,11 @@ calls = [
     ('memory_save', {'text': 'tmux new durable note'}),
     ('memory_search', {'query': 'tmux new', 'limit': 1}),
     ('memory_search', {'query': 'x' * 513}),
+    # A note is corrected by its number and dropped by a part of it, so a note
+    # the model only saw cut short is never retyped exactly to be edited.
+    ('memory_save', {'action': 'replace', 'index': 1, 'text': updated}),
+    ('memory_save', {'action': 'delete', 'old_text': 'durable note'}),
+    ('memory_save', {'action': 'replace', 'index': 99, 'text': 'nowhere'}),
 ]
 
 
@@ -73,16 +79,20 @@ try:
             assert relevant not in instructions
         results = [i['output'] for i in requests[-1]['input']
                    if i.get('type') == 'function_call_output']
-        assert relevant in results[0]
+        # A lookup numbers its notes, and the numbers are the ones an edit takes.
+        assert '1. ' + relevant in results[0], results[0]
         assert 'No matching memories' in results[1]
         for index, output in enumerate(results):
             status = json.loads(output)
-            assert status['is_error'] == (index in (2, 3, 4, 7)), (index, output)
+            assert status['is_error'] == (index in (2, 3, 4, 7, 10)), (index, output)
         assert 'tmux new durable note' in results[6] and relevant not in results[6]
+        assert updated in results[8], results[8]
+        assert 'Memory delete' in results[9] and 'no note 99' in results[10], results[10]
         assert not extractions, (extractions, result.stderr)
         saved = (state / 'memory.md').read_text()
-        assert 'tmux new durable note' in saved
-        assert relevant in saved and unrelated in saved
+        assert 'tmux new durable note' not in saved
+        assert updated in saved and unrelated in saved
+        assert '- ' + relevant + '\n' not in saved, saved
 finally:
     server.shutdown()
     server.server_close()

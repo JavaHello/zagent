@@ -2,16 +2,33 @@
 //!
 //! Memory is a plain markdown list in global directory-scoped state by
 //! default, so the user can read, edit, or delete it with any editor. One
-//! entry per `- ` line; comments and blank lines are ignored. A failed read
-//! or write never takes the agent down: memory is an aid, not a dependency.
+//! entry per `- ` line, and an indented line continues the note above it, so a
+//! long note can be wrapped by hand. Comments and blank lines are ignored. A
+//! failed read or write never takes the agent down: memory is an aid, not a
+//! dependency.
 const std = @import("std");
 const parse_common = @import("../model/parse_common.zig");
 
 pub const max_entries: usize = 200;
 pub const max_entry_bytes: usize = 500;
+/// The most notes one lookup returns, and the tool's own `limit` ceiling.
+pub const max_results: usize = 10;
+/// How much of a note an edit that matched nothing quotes back: enough to
+/// recognise the note it meant, not enough to fill a tool result with
+/// near-misses.
+const suggestion_bytes: usize = 100;
 /// Maximum bytes returned by a memory lookup: the same limit one tool result is
 /// held to, so a lookup the model asked for is not cut down after it is built.
 pub const search_budget: usize = parse_common.max_output_bytes;
+
+/// Which note an edit points at: none (`add`), a note's text — whole, or a part
+/// only one note contains — or its 1-based number, as `/memory` and
+/// `memory_search` list it.
+pub const Target = union(enum) {
+    none,
+    text: []const u8,
+    index: usize,
+};
 
 fn containsFolded(text: []const u8, term: []const u8) bool {
     if (term.len > text.len) return false;
@@ -117,30 +134,65 @@ pub const Memory = struct {
         return true;
     }
 
-    /// Add a note, or replace/delete an exact existing note.
-    pub fn edit(self: *Memory, action: []const u8, text: []const u8, old_text: ?[]const u8) !bool {
+    /// Add a note, or replace or delete one. `add` names no note; `replace`
+    /// takes the new text plus the note it replaces, and `delete` takes the
+    /// note it drops — named by `target`, or by `text` when the target is
+    /// `none`, which is how the tool has always addressed one.
+    pub fn edit(self: *Memory, action: []const u8, text: []const u8, target: Target) !bool {
         if (!self.enabled) return error.MemoryDisabled;
         if (std.mem.eql(u8, action, "add")) {
-            if (old_text != null) return error.InvalidMemoryAction;
+            if (target != .none) return error.InvalidMemoryAction;
             return self.add(text);
         }
         const replacing = std.mem.eql(u8, action, "replace");
         if (!replacing and !std.mem.eql(u8, action, "delete")) return error.InvalidMemoryAction;
-        if (!replacing and old_text != null) return error.InvalidMemoryAction;
-        const target = if (replacing) old_text orelse return error.MissingOldText else text;
-        for (self.entries.items, 0..) |entry, index| {
-            if (!std.mem.eql(u8, entry, target)) continue;
-            if (!replacing) return self.remove(index);
-            const note = try normalize(self.allocator, text);
-            if (note.len == 0) {
-                self.allocator.free(note);
-                return error.EmptyMemory;
-            }
-            self.entries.items[index] = note;
-            self.allocator.free(entry);
-            return true;
+        const index = switch (target) {
+            .none => if (replacing) return error.MissingOldText else try self.findNote(text),
+            .index => |number| if (number == 0 or number > self.entries.items.len)
+                return error.MemoryNotFound
+            else
+                number - 1,
+            .text => |needle| try self.findNote(if (needle.len > 0) needle else text),
+        };
+        if (!replacing) return self.remove(index);
+        const note = try normalize(self.allocator, text);
+        if (note.len == 0) {
+            self.allocator.free(note);
+            return error.EmptyMemory;
         }
-        return error.MemoryNotFound;
+        const entry = self.entries.items[index];
+        self.entries.items[index] = note;
+        self.allocator.free(entry);
+        return true;
+    }
+
+    /// The index of the one note a caller means. A whole note — what `/memory`
+    /// prints — is matched first, then a part of one note: a long note read
+    /// back out of a tool result can arrive changed, and retyping it exactly is
+    /// not what deleting or correcting it should cost. A part that fits several
+    /// notes is refused rather than guessed at.
+    fn findNote(self: *const Memory, target: []const u8) !usize {
+        const raw = std.mem.trim(u8, target, " \t\r\n");
+        if (raw.len == 0) return error.MemoryNotFound;
+        if (self.exactIndex(raw)) |index| return index;
+        const needle = try normalize(self.allocator, raw);
+        defer self.allocator.free(needle);
+        if (needle.len == 0) return error.MemoryNotFound;
+        if (self.exactIndex(needle)) |index| return index;
+        var found: ?usize = null;
+        for (self.entries.items, 0..) |entry, i| {
+            if (!containsFolded(entry, needle)) continue;
+            if (found != null) return error.AmbiguousMemoryMatch;
+            found = i;
+        }
+        return found orelse error.MemoryNotFound;
+    }
+
+    fn exactIndex(self: *const Memory, text: []const u8) ?usize {
+        for (self.entries.items, 0..) |entry, i| {
+            if (std.mem.eql(u8, entry, text)) return i;
+        }
+        return null;
     }
 
     /// Remove the note at a zero-based index. Returns whether it existed.
@@ -183,9 +235,38 @@ pub const Memory = struct {
     }
 
     /// Local lexical retrieval, ranked by relevance then recency. Never dumps
-    /// unrelated notes; callers can retry with different keywords.
+    /// unrelated notes; callers can retry with different keywords. Each line is
+    /// `{number}. {note}`, the number being the note's place in `/memory` and
+    /// what an edit addresses it by.
     pub fn search(self: *const Memory, allocator: std.mem.Allocator, query: []const u8, limit: usize, _: usize) ![]u8 {
         if (!self.enabled) return allocator.dupe(u8, "Memory is disabled.");
+        var picked: [max_results]usize = undefined;
+        const found = self.rank(query, picked[0..@min(limit, picked.len)]);
+        if (found == 0) return allocator.dupe(u8, "No matching memories. Try different or shorter keywords.");
+        var aw: std.Io.Writer.Allocating = .init(allocator);
+        defer aw.deinit();
+        for (picked[0..found]) |index| try aw.writer.print("{d}. {s}\n", .{ index + 1, self.entries.items[index] });
+        return aw.toOwnedSlice();
+    }
+
+    /// The notes nearest a query that found none, numbered as `/memory` numbers
+    /// them: the candidates an edit offers instead of a refusal it cannot act
+    /// on. Returns how many were written, so the caller can say when there were
+    /// none at all.
+    pub fn writeSuggestions(self: *const Memory, w: *std.Io.Writer, query: []const u8, limit: usize) !usize {
+        var picked: [max_results]usize = undefined;
+        const found = self.rank(query, picked[0..@min(limit, picked.len)]);
+        for (picked[0..found], 0..) |index, i| {
+            if (i > 0) try w.writeAll("; ");
+            try w.print("{d}. ", .{index + 1});
+            try writeExcerpt(w, self.entries.items[index]);
+        }
+        return found;
+    }
+
+    /// Fill `out` with the indices of the best-scoring notes for `query`, best
+    /// first and ties to the newer note. Returns how many were filled.
+    fn rank(self: *const Memory, query: []const u8, out: []usize) usize {
         var scores: [max_entries]usize = @splat(0);
         var tokens = std.mem.tokenizeAny(u8, query, " \t\r\n,.;:!?，。；：！？/\\\"'()[]{}");
         var count_tokens: usize = 0;
@@ -194,20 +275,17 @@ pub const Memory = struct {
             count_tokens += 1;
             for (self.entries.items, 0..) |entry, i| scores[i] += matchScore(entry, token);
         }
-        var aw: std.Io.Writer.Allocating = .init(allocator);
-        defer aw.deinit();
-        for (0..@min(limit, 10)) |_| {
+        var filled: usize = 0;
+        while (filled < out.len) : (filled += 1) {
             var best: ?usize = null;
             for (self.entries.items, 0..) |_, i| {
                 if (scores[i] > 0 and (best == null or scores[i] >= scores[best.?])) best = i;
             }
-            const index = best orelse break;
+            const index = best orelse return filled;
             scores[index] = 0;
-            const entry = self.entries.items[index];
-            try aw.writer.print("- {s}\n", .{entry});
+            out[filled] = index;
         }
-        if (aw.written().len == 0) return allocator.dupe(u8, "No matching memories. Try different or shorter keywords.");
-        return aw.toOwnedSlice();
+        return filled;
     }
 
     /// Numbered list for `/memory`, or a short line when it is empty.
@@ -259,35 +337,58 @@ fn load(allocator: std.mem.Allocator, io: std.Io, path: []const u8, entries: *st
     };
     defer allocator.free(data);
 
+    // A note is the line it starts on plus every indented line under it, so the
+    // user may wrap a long note by hand without splitting it in two.
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+    var pending = false;
     var lines = std.mem.splitScalar(u8, data, '\n');
     while (lines.next()) |raw_line| {
         const line = std.mem.trim(u8, raw_line, " \t\r");
-        if (line.len == 0 or line[0] == '#') continue;
-        const text = if (std.mem.startsWith(u8, line, "- ")) line[2..] else line;
-        const note = normalize(allocator, text) catch continue;
-        if (note.len == 0) {
-            allocator.free(note);
-            continue;
-        }
-        var duplicate = false;
-        for (entries.items) |entry| {
-            if (std.mem.eql(u8, entry, note)) {
-                duplicate = true;
-                break;
+        if (line.len == 0 or line[0] == '#') {
+            if (line.len == 0 and pending) {
+                try appendNote(allocator, entries, aw.written());
+                aw.clearRetainingCapacity();
+                pending = false;
             }
-        }
-        if (duplicate) {
-            allocator.free(note);
             continue;
         }
-        entries.append(allocator, note) catch {
-            allocator.free(note);
-            return error.OutOfMemory;
-        };
-        while (entries.items.len > max_entries) {
-            const oldest = entries.orderedRemove(0);
-            allocator.free(oldest);
+        if (pending and (raw_line[0] == ' ' or raw_line[0] == '\t')) {
+            try aw.writer.writeByte(' ');
+            try aw.writer.writeAll(line);
+            continue;
         }
+        if (pending) {
+            try appendNote(allocator, entries, aw.written());
+            aw.clearRetainingCapacity();
+        }
+        try aw.writer.writeAll(if (std.mem.startsWith(u8, line, "- ")) line[2..] else line);
+        pending = true;
+    }
+    if (pending) try appendNote(allocator, entries, aw.written());
+}
+
+/// Take the text a note's lines built, and keep it unless it is empty or
+/// already known.
+fn appendNote(allocator: std.mem.Allocator, entries: *std.ArrayList([]u8), text: []const u8) !void {
+    const note = normalize(allocator, text) catch return;
+    if (note.len == 0) {
+        allocator.free(note);
+        return;
+    }
+    for (entries.items) |entry| {
+        if (std.mem.eql(u8, entry, note)) {
+            allocator.free(note);
+            return;
+        }
+    }
+    entries.append(allocator, note) catch {
+        allocator.free(note);
+        return error.OutOfMemory;
+    };
+    while (entries.items.len > max_entries) {
+        const oldest = entries.orderedRemove(0);
+        allocator.free(oldest);
     }
 }
 
@@ -330,19 +431,61 @@ fn charBoundary(text: []const u8, bytes: usize) usize {
     return end;
 }
 
+/// A note cut to `suggestion_bytes` so a near-miss stays recognisable without
+/// filling a tool result, on a character boundary and marked with an ellipsis
+/// when something was left out.
+fn writeExcerpt(w: *std.Io.Writer, text: []const u8) !void {
+    if (text.len <= suggestion_bytes) return w.writeAll(text);
+    try w.writeAll(text[0..charBoundary(text, suggestion_bytes)]);
+    try w.writeAll("…");
+}
+
 test "memory edits replace and delete exact notes without losing failed edits" {
     var memory = try Memory.initWithPath(std.testing.allocator, std.testing.io, null);
     memory.enabled = true;
     defer memory.deinit();
-    _ = try memory.edit("add", "old convention", null);
-    try std.testing.expectError(error.MemoryNotFound, memory.edit("replace", "new", "old"));
-    try std.testing.expectError(error.EmptyMemory, memory.edit("replace", "  ", "old convention"));
+    _ = try memory.edit("add", "old convention", .none);
+    try std.testing.expectError(error.MemoryNotFound, memory.edit("replace", "new", .{ .text = "absent" }));
+    try std.testing.expectError(error.EmptyMemory, memory.edit("replace", "  ", .{ .text = "old convention" }));
     try std.testing.expectEqualStrings("old convention", memory.entries.items[0]);
-    try std.testing.expect(try memory.edit("replace", "new convention", "old convention"));
+    try std.testing.expect(try memory.edit("replace", "new convention", .{ .text = "old convention" }));
     try std.testing.expectEqualStrings("new convention", memory.entries.items[0]);
-    try std.testing.expectError(error.InvalidMemoryAction, memory.edit("delete", "new convention", "unexpected"));
-    try std.testing.expect(try memory.edit("delete", "new convention", null));
+    try std.testing.expectError(error.InvalidMemoryAction, memory.edit("add", "another", .{ .index = 1 }));
+    try std.testing.expectError(error.MemoryNotFound, memory.edit("delete", "", .{ .text = "unexpected" }));
+    try std.testing.expect(try memory.edit("delete", "new convention", .none));
     try std.testing.expectEqual(@as(usize, 0), memory.count());
+}
+
+test "a note is addressed by its number or by a part of it that only one note has" {
+    const allocator = std.testing.allocator;
+    var memory = try Memory.initWithPath(allocator, std.testing.io, null);
+    memory.enabled = true;
+    defer memory.deinit();
+    _ = try memory.add("use Zig 0.17.1 for the build");
+    _ = try memory.add("the CLI lives in src/main.zig");
+    _ = try memory.add("tmux copies through the clipboard workaround");
+
+    // The whole note, as `/memory` prints it: still the exact path.
+    try std.testing.expect(try memory.edit("replace", "prefer 0.17.1", .{ .text = "use Zig 0.17.1 for the build" }));
+
+    // A part of it, typed from what a tool result showed: matched whole-note
+    // first is impossible here, so the one note containing it is meant.
+    try std.testing.expect(try memory.edit("replace", "build with Zig 0.17", .{ .text = "prefer 0.17.1" }));
+
+    // Case and word spacing the user typed differently do not defeat it.
+    try std.testing.expect(try memory.edit("delete", "", .{ .text = "  BUILD   with   zig 0.17 " }));
+    try std.testing.expectEqual(@as(usize, 2), memory.count());
+
+    // A part that fits more than one note is refused, not guessed.
+    try std.testing.expectError(error.AmbiguousMemoryMatch, memory.edit("delete", "", .{ .text = "the" }));
+
+    // The number `/memory` and `memory_search` show.
+    try std.testing.expect(try memory.edit("replace", "the CLI lives in src/cli.zig", .{ .index = 1 }));
+    try std.testing.expectEqualStrings("the CLI lives in src/cli.zig", memory.entries.items[0]);
+    try std.testing.expect(try memory.edit("delete", "", .{ .index = 2 }));
+    try std.testing.expectEqual(@as(usize, 1), memory.count());
+    try std.testing.expectError(error.MemoryNotFound, memory.edit("delete", "", .{ .index = 2 }));
+    try std.testing.expectError(error.MemoryNotFound, memory.edit("replace", "x", .{ .index = 0 }));
 }
 
 test "notes are normalised, deduplicated and bounded" {
@@ -375,7 +518,7 @@ test "a note longer than the limit is cut to it, not refused" {
     @memset(&replacement, 'y');
     var stored: [max_entry_bytes]u8 = undefined;
     @memset(&stored, 'x');
-    try std.testing.expect(try memory.edit("replace", &replacement, &stored));
+    try std.testing.expect(try memory.edit("replace", &replacement, .{ .text = &stored }));
     try std.testing.expectEqual(@as(u8, 'y'), memory.entries.items[0][0]);
     try std.testing.expectEqual(max_entry_bytes, memory.entries.items[0].len);
 
@@ -430,6 +573,41 @@ test "memory is saved, loaded back, and can be removed" {
     try std.testing.expectEqualStrings("the CLI lives in src/main.zig", again.entries.items[0]);
 }
 
+test "a hand-wrapped note loads as one note, and a failed edit offers candidates" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "memory.md", .data =
+        "# zagent memory\n" ++
+        "# a comment line belongs to no note\n" ++
+        "- first note about tmux\n" ++
+        "  wrapped onto a second line\n" ++
+        "\tand a third\n" ++
+        "\n" ++
+        "second note about zig build, wrapped\n" ++
+        "    again\n" ++
+        "\n" ++
+        "- first note about tmux wrapped onto a second line and a third\n" });
+    const path = try tmp.dir.realPathFileAlloc(io, "memory.md", allocator);
+    defer allocator.free(path);
+
+    var memory = try Memory.initWithPath(allocator, io, path);
+    defer memory.deinit();
+    // The wrapped lines are one note each, and the repeat at the end — the same
+    // note written out whole — is the duplicate it already knows.
+    try std.testing.expectEqual(@as(usize, 2), memory.count());
+    try std.testing.expectEqualStrings("first note about tmux wrapped onto a second line and a third", memory.entries.items[0]);
+    try std.testing.expectEqualStrings("second note about zig build, wrapped again", memory.entries.items[1]);
+
+    // What an edit that matched nothing gets back: the nearest notes, by the
+    // number `/memory` and `memory_search` would show.
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+    try std.testing.expectEqual(@as(usize, 2), try memory.writeSuggestions(&aw.writer, "zig build wrapped", 3));
+    try std.testing.expect(std.mem.startsWith(u8, aw.written(), "2. second note about zig build"));
+}
+
 test "memory search ranks relevant notes, folds ASCII and breaks recency ties" {
     const allocator = std.testing.allocator;
     var memory = try Memory.initWithPath(allocator, std.testing.io, "unused");
@@ -439,10 +617,10 @@ test "memory search ranks relevant notes, folds ASCII and breaks recency ties" {
     _ = try memory.add("unrelated build command");
     const result = try memory.search(allocator, "tmux clipboard", 5, search_budget);
     defer allocator.free(result);
-    try std.testing.expectEqualStrings("- new TMUX clipboard workaround\n- old tmux workaround\n", result);
+    try std.testing.expectEqualStrings("2. new TMUX clipboard workaround\n1. old tmux workaround\n", result);
     const tied = try memory.search(allocator, "tmux", 1, search_budget);
     defer allocator.free(tied);
-    try std.testing.expectEqualStrings("- new TMUX clipboard workaround\n", tied);
+    try std.testing.expectEqualStrings("2. new TMUX clipboard workaround\n", tied);
 }
 
 test "memory search supports unspaced Chinese and bounds results" {
@@ -453,7 +631,7 @@ test "memory search supports unspaced Chinese and bounds results" {
     _ = try memory.add("剪贴板通过 tmux 复制");
     const result = try memory.search(allocator, "请查询中文偏好", 5, search_budget);
     defer allocator.free(result);
-    try std.testing.expectEqualStrings("- 用户偏好中文回答\n", result);
+    try std.testing.expectEqualStrings("1. 用户偏好中文回答\n", result);
     const bounded = try memory.search(allocator, "中文", 5, 4);
     defer allocator.free(bounded);
     try std.testing.expect(std.mem.indexOf(u8, bounded, "中文") != null);
