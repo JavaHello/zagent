@@ -39,6 +39,19 @@ const SYNC_BEGIN = ansi.SYNC_BEGIN;
 const SYNC_END = ansi.SYNC_END;
 const ALT_ON = ansi.ALT_ON;
 const ALT_OFF = ansi.ALT_OFF;
+/// Everything this program put on the terminal, taken back in one write: the
+/// frame state, the cursor, the bracketed-paste and keyboard-protocol modes
+/// the editor turns on while it reads a line — its `defer`s never run on the
+/// `_exit` a signal handler ends in — and the alternate screen with its mouse
+/// modes. Without the two modes in here a shell that inherits the terminal
+/// wraps whatever is pasted into it in `ESC[200~`. The title is restored
+/// alongside it, one pop per push, see `term.takeTitleRestore`.
+const HAND_BACK = SYNC_END ++ RESET ++ ansi.RESET_SCROLL_REGION ++ SHOW_CURSOR ++
+    ansi.PASTE_OFF ++ ansi.KEYS_OFF ++ ALT_OFF;
+/// Re-pushing the title after a suspend popped it: the shell's title goes on
+/// the stack so the pop owed at the end matches it, and the name stands in for
+/// the activity until the next update writes the full title again.
+const RETAKE_TITLE = ansi.SAVE_TITLE ++ ansi.TITLE_PREFIX ++ "zagent" ++ ansi.OSC_END;
 const selection = @import("selection.zig");
 
 /// How much conversation history the screen keeps for redrawing. A terminal
@@ -608,7 +621,10 @@ pub const Screen = struct {
     pub fn leave(self: *Screen) void {
         if (!self.active) return;
         uninstallSignals();
-        self.out.writeStreamingAll(self.io, SYNC_END ++ RESET ++ ansi.RESET_SCROLL_REGION ++ SHOW_CURSOR ++ ALT_OFF) catch {};
+        self.out.writeStreamingAll(self.io, HAND_BACK) catch {};
+        // The title pop belongs to whoever gets it first: `Title.deinit` runs
+        // after this on a normal exit and must not pop a second time.
+        if (term.takeTitleRestore()) self.out.writeStreamingAll(self.io, ansi.RESTORE_TITLE) catch {};
         self.active = false;
     }
 
@@ -804,17 +820,21 @@ pub const Screen = struct {
     /// Only called by the foreground layout, before the editor redraws its
     /// input. Do not save the editor cursor over the saved log position.
     fn repaintStatus(self: *Screen) !void {
-        var buf: [512]u8 = undefined;
-        var w = std.Io.Writer.fixed(&buf);
-        if (!self.editor_frame) try w.writeAll(SYNC_BEGIN);
+        if (!self.editor_frame) try self.out.writeStreamingAll(self.io, SYNC_BEGIN);
+        defer if (!self.editor_frame) self.out.writeStreamingAll(self.io, SYNC_END) catch {};
+        // Streamed rather than built in one small buffer: a wide terminal can
+        // show a full progress line and a notice at the same time, and a frame
+        // that does not fit must never take the session down with it.
+        var buf: [1024]u8 = undefined;
+        var fw = self.out.writerStreaming(self.io, &buf);
+        const w = &fw.interface;
         try w.writeAll(HIDE_CURSOR);
         try w.print(ansi.ROW_START ++ ansi.CLEAR_LINE, .{self.statusRow()});
-        try self.writeStatus(&w);
+        try self.writeStatus(w);
         // The editor owns the visible cursor. Keep it hidden at the log
         // position until refreshBottom has redrawn and positioned the input.
         try w.writeAll(RETURN_TO_LOG);
-        if (!self.editor_frame) try w.writeAll(SYNC_END);
-        try self.out.writeStreamingAll(self.io, w.buffered());
+        try w.flush();
         self.painted = true;
         self.status_dirty = false;
     }
@@ -1059,6 +1079,8 @@ pub const Screen = struct {
         raiseStop();
         self.active = true;
         try self.out.writeStreamingAll(self.io, ALT_ON ++ HIDE_CURSOR);
+        // What `leave` handed back is taken again, title included.
+        if (term.takeTitleSave()) self.out.writeStreamingAll(self.io, RETAKE_TITLE) catch {};
         self.dirty = true;
         self.syncSignals();
         installSignals();
@@ -1474,8 +1496,24 @@ fn setDisposition(sig: std.posix.SIG, handler: ?std.posix.Sigaction.handler_fn) 
     std.posix.sigaction(sig, &action, null);
 }
 
+/// The terminal handed back from a signal handler: only writes and the one
+/// flag that says whether the title is ours to pop, nothing that allocates or
+/// locks. The editor's own `defer`s never run here — the handler ends in
+/// `_exit` — so the modes they turn off are part of this write.
+fn handbackRaw() void {
+    writeRaw(HAND_BACK);
+    if (term.takeTitleRestore()) writeRaw(ansi.RESTORE_TITLE);
+}
+
+/// The other half of `handbackRaw`, for the resume side: the shell's title is
+/// pushed again so the pop owed at the end of the session matches it, and the
+/// application name goes up until the next activity update refines it.
+fn retakeTitleRaw() void {
+    if (term.takeTitleSave()) writeRaw(RETAKE_TITLE);
+}
+
 fn onExitSignal(sig: std.posix.SIG) callconv(.c) void {
-    writeRaw(SYNC_END ++ RESET ++ ansi.RESET_SCROLL_REGION ++ SHOW_CURSOR ++ ALT_OFF);
+    handbackRaw();
     if (handler_termios) |attributes| {
         std.posix.tcsetattr(handler_fd, .NOW, attributes) catch {};
     }
@@ -1498,7 +1536,7 @@ fn onTstp(_: std.posix.SIG) callconv(.c) void {
     if (handler_termios) |original| {
         std.posix.tcsetattr(handler_fd, .NOW, original) catch {};
     }
-    writeRaw(SYNC_END ++ RESET ++ ansi.RESET_SCROLL_REGION ++ SHOW_CURSOR ++ ALT_OFF);
+    handbackRaw();
 
     // Stop with the default action: the handler must not run again, or the
     // process would never stop. NODEFER makes the re-raise effective.
@@ -1507,6 +1545,7 @@ fn onTstp(_: std.posix.SIG) callconv(.c) void {
     setDisposition(.TSTP, onTstp);
 
     writeRaw(ALT_ON);
+    retakeTitleRaw();
     if (active_mode) |attributes| {
         std.posix.tcsetattr(handler_fd, .NOW, attributes) catch {};
     }
@@ -2029,6 +2068,42 @@ test "the log region keeps at least one row above the input" {
 /// Read what a screen wrote to its temporary output file.
 fn readOutput(dir: std.Io.Dir, allocator: std.mem.Allocator) ![]u8 {
     return dir.readFileAlloc(std.testing.io, "out", allocator, .limited(1 << 20));
+}
+
+test "the status line repaints at its longest without failing" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(std.testing.io, "out", .{});
+    defer file.close(std.testing.io);
+    var s = Screen.init(a, std.testing.io, true);
+    s.out = file;
+    defer {
+        s.active = false;
+        s.deinit();
+    }
+    // A wide terminal with the longest progress line, the longest summaries
+    // and the longest notice on it at once: the frame is longer than a small
+    // buffer holds, and a repaint that cannot fit must not take the session
+    // down with it.
+    s.rows = 40;
+    s.cols = 800;
+    @memset(&s.progress, 'p');
+    s.progress_len = s.progress.len;
+    @memset(&s.thinking_summary, 't');
+    s.thinking_summary_len = s.thinking_summary.len;
+    @memset(&s.turn_summary, 'u');
+    s.turn_summary_len = s.turn_summary.len;
+    @memset(&s.notice, 'n');
+    s.notice_len = s.notice.len;
+    s.status_dirty = true;
+    try s.repaintStatus();
+    const output = try readOutput(tmp.dir, a);
+    defer a.free(output);
+    // The frame really is longer than the buffer the fixed-size writer had.
+    try std.testing.expect(output.len > 512);
+    try std.testing.expect(std.mem.indexOf(u8, output, "pppp") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "nnnn") != null);
 }
 
 test "Ctrl+L scrolls the conversation out of view and scrolling up brings it back" {

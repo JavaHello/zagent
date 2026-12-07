@@ -18,6 +18,25 @@ pub const min_columns: usize = 24;
 /// Tab stops, for callers that expand tabs into spaces.
 pub const tab_width: usize = 4;
 
+/// Whether the terminal's title stack holds a push of ours, so a restore is
+/// owed. The exit and suspend code in `screen.zig` gives the terminal back on
+/// paths no destructor runs on — a signal handler ends in `_exit` — and cannot
+/// ask what `Title` did, so both sides share this one flag and the pop happens
+/// exactly once, whether the session ends normally or on a signal.
+var title_pushed = std.atomic.Value(bool).init(false);
+
+/// Take on writing a push of the title: the first caller since the last pop.
+/// A second push over the same title is never written, so a pop is always
+/// waiting for every push no matter how the two owners interleave.
+pub fn takeTitleSave() bool {
+    return !title_pushed.swap(true, .acq_rel);
+}
+
+/// Take on writing the pop that matches a push, once.
+pub fn takeTitleRestore() bool {
+    return title_pushed.swap(false, .acq_rel);
+}
+
 /// Title updates use stderr so stdout remains suitable for pipes and files.
 /// Save/restore uses the xterm title stack without reading terminal input.
 pub const Title = struct {
@@ -29,13 +48,13 @@ pub const Title = struct {
             .io = io,
             .enabled = supported and (std.Io.File.stderr().isTty(io) catch false),
         };
-        if (self.enabled) std.Io.File.stderr().writeStreamingAll(io, ansi.SAVE_TITLE) catch {};
+        if (self.enabled and takeTitleSave()) std.Io.File.stderr().writeStreamingAll(io, ansi.SAVE_TITLE) catch {};
         self.update("ready", "");
         return self;
     }
 
     pub fn deinit(self: Title) void {
-        if (self.enabled) std.Io.File.stderr().writeStreamingAll(self.io, ansi.RESTORE_TITLE) catch {};
+        if (self.enabled and takeTitleRestore()) std.Io.File.stderr().writeStreamingAll(self.io, ansi.RESTORE_TITLE) catch {};
     }
 
     pub fn update(self: Title, activity: []const u8, task: []const u8) void {
