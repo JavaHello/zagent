@@ -55,6 +55,13 @@ pub const preview_room_bytes: usize = 4 * 1024;
 /// What one page of a result may take. It stays under `max_output_bytes`, so
 /// reading a cached entry back never caches the page it was read into.
 pub const page_room_bytes: usize = max_output_bytes - 512;
+/// The page and line budgets of a page without a query, which reads through
+/// `read`'s paging: that one appends a line whole even past its page budget,
+/// because a page ends on a line boundary. The two budgets therefore split
+/// `page_room_bytes` — the body they can build between them is one page's
+/// worth, and the markers that follow fit what is left of the output budget.
+const line_page_bytes: usize = page_room_bytes / 2;
+const line_page_line_bytes: usize = page_room_bytes / 2;
 
 /// A line longer than this is not matched against a query and not shown: the
 /// tool is for reading command output, and a single line that big is one the
@@ -371,7 +378,10 @@ pub fn retrieve(io: std.Io, allocator: std.mem.Allocator, dir: []const u8, argum
         // The entry is the text a tool produced, so it is paged as it stands:
         // numbering it again would put a second number in front of lines that
         // already carry one, or a number in front of output that never had one.
-        try read.readFilePage(io, allocator, path, .{ .offset = args.offset, .limit = args.limit, .numbered = false });
+        // A page of it is held to the output budget like a page of matches:
+        // this path hands the page over as it stands and the cache never sees
+        // it again, so the budgets of the paging are what bound it.
+        try read.readFilePageCapped(io, allocator, path, .{ .offset = args.offset, .limit = args.limit, .numbered = false }, line_page_bytes, line_page_line_bytes);
     // The page came out of this entry, not out of a tool: naming it keeps the
     // page from being cached as though it were fresh output.
     if (page.ccr_id == null and args.id.len == result_mod.ccr_id_len)
@@ -533,8 +543,9 @@ test "a page read out of an entry is never cached again" {
     const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(dir);
 
-    // An entry far past the threshold, read back in one page: the page itself
-    // is larger than a result may carry, which is what the cache used to grab.
+    // An entry far past the threshold: a page of it is still one page's
+    // worth, because the page goes to the model as it stands and the cache
+    // never sees it again to cut it down.
     var text: std.Io.Writer.Allocating = .init(a);
     defer text.deinit();
     for (0..12_000) |index| try text.writer.print("payload line {d}\n", .{index});
@@ -543,17 +554,27 @@ test "a page read out of an entry is never cached again" {
     defer a.free(arguments);
 
     const page = try retrieve(io, a, dir, arguments);
-    try std.testing.expect(page.output.len > max_output_bytes);
+    defer page.deinit(a);
+    try std.testing.expect(page.output.len <= max_output_bytes);
     try std.testing.expectEqual(saved.id, page.ccr_id.?);
     const page_text = try a.dupe(u8, page.output);
     defer a.free(page_text);
 
-    // The page is handed to the hook as the call's result. It names its entry,
-    // so it is passed on whole rather than kept as a second entry.
+    // The page is handed to the hook as the call's result. It names its
+    // entry, so it is passed on whole rather than kept as a second entry —
+    // even one grown past the threshold, which is the size the cache would
+    // otherwise grab.
+    var grown: std.Io.Writer.Allocating = .init(a);
+    defer grown.deinit();
+    while (grown.written().len <= max_output_bytes) try grown.writer.writeAll(page_text);
+    const oversized: ToolResult = .{ .output = try grown.toOwnedSlice(), .is_error = false, .ccr_id = page.ccr_id };
+    const grown_text = try a.dupe(u8, oversized.output);
+    defer a.free(grown_text);
+
     const ctx: tool.Context = .{ .io = io, .allocator = a, .cache_dir = dir };
-    const result = try cacheOversizedOutput(ctx, "ccr_retrieve", arguments, page);
+    const result = try cacheOversizedOutput(ctx, "ccr_retrieve", arguments, oversized);
     defer result.deinit(a);
-    try std.testing.expectEqualStrings(page_text, result.output);
+    try std.testing.expectEqualStrings(grown_text, result.output);
     try std.testing.expectEqual(saved.id, result.ccr_id.?);
 
     var entries = try std.Io.Dir.openDirAbsolute(io, dir, .{ .iterate = true });
@@ -562,6 +583,46 @@ test "a page read out of an entry is never cached again" {
     var files: usize = 0;
     while (try iterator.next(io)) |_| files += 1;
     try std.testing.expectEqual(@as(usize, 1), files);
+}
+
+test "a page without a query is held to the output budget and says where it stopped" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+
+    var text: std.Io.Writer.Allocating = .init(a);
+    defer text.deinit();
+    for (0..2_000) |index| try text.writer.print("payload line {d}\n", .{index});
+    const saved = try save(io, a, dir, text.written());
+    const arguments = try std.fmt.allocPrint(a, "{{\"id\":\"{s}\"}}", .{saved.id});
+    defer a.free(arguments);
+
+    // Without a query the entry is paged as it stands, and a page of it is
+    // held to the output budget like a page of matches is. The page stops on
+    // a line boundary and names the line the next one starts at.
+    const page = try retrieve(io, a, dir, arguments);
+    defer page.deinit(a);
+    try std.testing.expect(!page.is_error);
+    try std.testing.expect(page.output.len <= max_output_bytes);
+    const marker = std.mem.indexOf(u8, page.output, "continue with offset=") orelse return error.MissingResume;
+    const after = page.output[marker + "continue with offset=".len ..];
+    const gap = std.mem.indexOfScalar(u8, after, ' ') orelse return error.MissingResume;
+    const next = try std.fmt.parseInt(usize, after[0..gap], 10);
+
+    // The page after it starts at the line the first one named, and is held
+    // to the same budget.
+    const more_arguments = try std.fmt.allocPrint(a, "{{\"id\":\"{s}\",\"offset\":{d}}}", .{ saved.id, next });
+    defer a.free(more_arguments);
+    const more = try retrieve(io, a, dir, more_arguments);
+    defer more.deinit(a);
+    try std.testing.expect(!more.is_error);
+    try std.testing.expect(more.output.len <= max_output_bytes);
+    const first_line = try std.fmt.allocPrint(a, "payload line {d}\n", .{next - 1});
+    defer a.free(first_line);
+    try std.testing.expect(std.mem.startsWith(u8, more.output, first_line));
 }
 
 test "cacheOversizedOutput caches materialized output, preserves status and retrieves the tail" {

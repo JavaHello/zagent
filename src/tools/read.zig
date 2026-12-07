@@ -342,8 +342,9 @@ pub fn readFilePage(io: std.Io, allocator: std.mem.Allocator, path: []const u8, 
 }
 
 /// The read itself, against explicit caps. The tool reads against its own,
-/// above; tests bring small ones so their files stay small.
-fn readFilePageCapped(io: std.Io, allocator: std.mem.Allocator, path: []const u8, page: ReadPage, page_bytes: usize, line_bytes: usize) !ToolResult {
+/// above; `ccr_retrieve` pages a cached entry against the output budget, and
+/// tests bring small caps so their files stay small.
+pub fn readFilePageCapped(io: std.Io, allocator: std.mem.Allocator, path: []const u8, page: ReadPage, page_bytes: usize, line_bytes: usize) !ToolResult {
     if (page.offset == 0 or (page.limit != null and page.limit.? == 0))
         return toolError(allocator, "Error: offset is a 1-based line number and limit a count of lines; both must be at least 1", .{});
     const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| {
