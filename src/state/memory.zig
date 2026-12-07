@@ -9,6 +9,7 @@
 const std = @import("std");
 const atomic_file = @import("../util/atomic_file.zig");
 const parse_common = @import("../model/parse_common.zig");
+const truncateUtf8 = @import("../util/text.zig").truncateUtf8;
 
 pub const max_entries: usize = 200;
 pub const max_entry_bytes: usize = 500;
@@ -415,7 +416,7 @@ fn normalize(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
         }
         const room = max_entry_bytes - aw.written().len;
         if (word.len > room) {
-            try aw.writer.writeAll(word[0..charBoundary(word, room)]);
+            try aw.writer.writeAll(truncateUtf8(word, room));
             break;
         }
         try aw.writer.writeAll(word);
@@ -423,24 +424,12 @@ fn normalize(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
     return aw.toOwnedSlice();
 }
 
-/// The longest prefix of `text` at most `bytes` long that ends on a character
-/// boundary: a multi-byte character the cut lands inside is left out whole
-/// rather than half written.
-fn charBoundary(text: []const u8, bytes: usize) usize {
-    if (bytes >= text.len) return text.len;
-    var end = bytes;
-    if (end > 0 and (text[end] & 0xC0) == 0x80) {
-        while (end > 0 and (text[end] & 0xC0) == 0x80) end -= 1;
-    }
-    return end;
-}
-
 /// A note cut to `suggestion_bytes` so a near-miss stays recognisable without
 /// filling a tool result, on a character boundary and marked with an ellipsis
 /// when something was left out.
-fn writeExcerpt(w: *std.Io.Writer, text: []const u8) !void {
-    if (text.len <= suggestion_bytes) return w.writeAll(text);
-    try w.writeAll(text[0..charBoundary(text, suggestion_bytes)]);
+fn writeExcerpt(w: *std.Io.Writer, raw: []const u8) !void {
+    if (raw.len <= suggestion_bytes) return w.writeAll(raw);
+    try w.writeAll(truncateUtf8(raw, suggestion_bytes));
     try w.writeAll("…");
 }
 

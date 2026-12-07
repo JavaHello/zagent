@@ -5,25 +5,6 @@ const parse_common = @import("../model/parse_common.zig");
 const plan_mod = @import("plan.zig");
 const signals = @import("../util/signals.zig");
 const Message = parse_common.Message;
-// Persist the current structure only; historical layouts are not supported.
-const StoredMessage = struct {
-    role: []const u8,
-    content: ?[]const u8,
-    reasoning_content: ?[]const u8,
-    tool_calls: ?[]parse_common.ToolCallData,
-    tool_call_id: ?[]const u8,
-    response_items: ?[]const u8,
-    tool_result: ?parse_common.ToolResult,
-};
-/// The plan travels with the conversation: it is state of the session, not a
-/// file of its own, so the snapshot carries it next to the messages.
-const Snapshot = struct {
-    version: u32,
-    workspace: []const u8,
-    messages: []StoredMessage,
-    plan: []plan_mod.Stored,
-    child: ?Child = null,
-};
 
 /// Child identity is scoped to the parent snapshot's path.
 pub const Child = struct {
@@ -1525,23 +1506,43 @@ test "a snapshot and a compression file both drop attached images" {
 }
 
 test "snapshots reject removed fields and require the current schema" {
-    const a = std.testing.allocator;
+    // Read as the token stream the loader reads, so what is refused here is
+    // what a session file would be refused for. The reader keeps the error
+    // names the typed parse gave this file: these cases name them.
+    const rejects = struct {
+        fn snapshot(json: []const u8) !void {
+            const a = std.testing.allocator;
+            var reader = std.Io.Reader.fixed(json);
+            var source = std.json.Reader.init(a, &reader);
+            defer source.deinit();
+            var loaded = try loadSource(std.testing.io, a, &source);
+            loaded.deinit(a);
+        }
+    }.snapshot;
     // A status no longer carries `truncated`: an old one is refused rather
     // than read as a status that never said where the rest of its result went.
-    try std.testing.expectError(error.UnknownField, std.json.parseFromSlice(
-        parse_common.ToolResult,
-        a,
-        "{\"is_error\":false,\"exit_code\":null,\"timed_out\":false,\"truncated\":true}",
-        .{},
+    try std.testing.expectError(error.UnknownField, rejects(
+        "{\"version\":4,\"workspace\":\"\",\"messages\":[{\"role\":\"tool\",\"content\":null,\"reasoning_content\":null,\"tool_calls\":null,\"tool_call_id\":\"1\",\"response_items\":null,\"tool_result\":{\"is_error\":false,\"exit_code\":null,\"timed_out\":false,\"truncated\":true}}],\"plan\":[]}",
     ));
-    try std.testing.expectError(error.MissingField, std.json.parseFromSlice(StoredMessage, a, "{\"role\":\"tool\",\"content\":\"old\",\"reasoning_content\":null,\"tool_calls\":null,\"tool_call_id\":\"1\"}", .{}));
-    try std.testing.expectError(error.UnknownField, std.json.parseFromSlice(Snapshot, a, "{\"version\":3,\"workspace\":\"\",\"messages\":[],\"plan\":[],\"scratch_dirs\":[]}", .{}));
+    // Every field of the schema exactly once, and none it does not name.
+    try std.testing.expectError(error.MissingField, rejects(
+        "{\"version\":4,\"workspace\":\"\",\"messages\":[{\"role\":\"tool\",\"content\":\"old\",\"reasoning_content\":null,\"tool_calls\":null,\"tool_call_id\":\"1\"}],\"plan\":[]}",
+    ));
+    try std.testing.expectError(error.UnknownField, rejects(
+        "{\"version\":3,\"workspace\":\"\",\"messages\":[],\"plan\":[],\"scratch_dirs\":[]}",
+    ));
     // Replaced plan enum values are not migrated or silently discarded.
     inline for (.{ "active", "done" }) |status| {
-        try std.testing.expectError(error.InvalidEnumTag, std.json.parseFromSlice(Snapshot, a, "{\"version\":3,\"workspace\":\"\",\"messages\":[],\"plan\":[{\"title\":\"old step\",\"status\":\"" ++ status ++ "\"}]}", .{}));
+        try std.testing.expectError(error.InvalidEnumTag, rejects(
+            "{\"version\":3,\"workspace\":\"\",\"messages\":[],\"plan\":[{\"title\":\"old step\",\"status\":\"" ++ status ++ "\"}]}",
+        ));
     }
-    try std.testing.expectError(error.MissingField, std.json.parseFromSlice(Snapshot, a, "{\"workspace\":\"\",\"messages\":[],\"plan\":[]}", .{}));
-    try std.testing.expectError(error.MissingField, std.json.parseFromSlice(Snapshot, a, "{\"version\":3,\"workspace\":\"\",\"messages\":[]}", .{}));
+    try std.testing.expectError(error.MissingField, rejects(
+        "{\"workspace\":\"\",\"messages\":[],\"plan\":[]}",
+    ));
+    try std.testing.expectError(error.MissingField, rejects(
+        "{\"version\":3,\"workspace\":\"\",\"messages\":[]}",
+    ));
 }
 
 test "a missing session starts empty but malformed JSON is rejected" {

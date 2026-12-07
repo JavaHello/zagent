@@ -41,10 +41,7 @@ fn run(ctx: tool.Context, arguments: []const u8) !ToolResult {
         // Answered from the call's own parse: `offset` belongs to `read`, and
         // finding it out does not cost the arguments a second reading.
         error.UnsupportedOffset => return ctx.refuseOffset("rg"),
-        else => return ctx.refuseFmt(
-        "Error: rg arguments are unusable ({s}); expected a non-empty pattern, optional path/glob strings, ignore_case boolean, context_lines integer >= 0, and max_matches integer >= 1",
-            .{@errorName(err)},
-        ),
+        else => return ctx.refuseUnusable("rg", "expected a non-empty pattern, optional path/glob strings, ignore_case boolean, context_lines integer >= 0, and max_matches integer >= 1", err),
     };
     defer args.deinit(ctx.allocator);
     return rg(ctx.io, ctx.allocator, args);

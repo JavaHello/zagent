@@ -21,7 +21,7 @@ fn writeSummary(ctx: tool.Context, w: *std.Io.Writer, arguments: []const u8) !bo
 }
 
 fn run(ctx: tool.Context, args: []const u8) !tool.ToolResult {
-    const agent = ctx.agent orelse return ctx.refuse("Error: this tool requires an agent context.");
+    const agent = ctx.agent orelse return ctx.refuseNoAgent();
     return execute(agent.mcp_registry, ctx.allocator, args);
 }
 

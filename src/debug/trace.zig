@@ -16,6 +16,7 @@ const std = @import("std");
 const build_options = @import("build_options");
 const workspace = @import("../state/workspace.zig");
 const report = @import("report.zig");
+const truncateUtf8 = @import("../util/text.zig").truncateUtf8;
 
 /// Whether this build records anything at all. Chosen when zagent is built
 /// rather than when it runs: a build without tracing has no recorder, no
@@ -430,7 +431,7 @@ pub const Trace = struct {
     /// One payload, held to `max_payload_bytes` and made valid UTF-8 for the
     /// JSON line it goes into.
     fn piece(self: *Trace, text: []const u8) Piece {
-        const cut = cutOnBoundary(text);
+        const cut = truncateUtf8(text, max_payload_bytes);
         const truncated = cut.len < text.len;
         const fixed = repaired(self.allocator, cut) catch {
             self.broken.store(true, .monotonic);
@@ -452,7 +453,7 @@ pub const Trace = struct {
 
     /// An owned copy of a payload, cut on a character boundary.
     fn copyPiece(self: *Trace, text: []const u8) ?[]u8 {
-        const cut = cutOnBoundary(text);
+        const cut = truncateUtf8(text, max_payload_bytes);
         return repaired(self.allocator, cut) catch null orelse self.allocator.dupe(u8, cut) catch null;
     }
 };
@@ -564,15 +565,6 @@ const Noop = struct {
 /// shape that does nothing when it does not.
 pub const Recorder = if (enabled) Trace else Noop;
 
-/// The opening of a payload, cut where a character ends so the line stays
-/// readable. The whole payload is too long to keep: see `max_payload_bytes`.
-fn cutOnBoundary(text: []const u8) []const u8 {
-    if (text.len <= max_payload_bytes) return text;
-    var end = max_payload_bytes;
-    while (end > 0 and (text[end] & 0xc0) == 0x80) end -= 1;
-    return text[0..end];
-}
-
 /// A copy with every invalid UTF-8 byte replaced, or null when the text is
 /// already valid. Tool output is arbitrary bytes — a file read or a command can
 /// return anything — and one bad byte must not make the trace invalid JSON.
@@ -617,7 +609,7 @@ test "a payload is cut on a character boundary" {
     text[max_payload_bytes - 2] = 0xe4;
     text[max_payload_bytes - 1] = 0xb8;
     text[max_payload_bytes] = 0xad;
-    const cut = cutOnBoundary(text);
+    const cut = truncateUtf8(text, max_payload_bytes);
     try std.testing.expectEqual(max_payload_bytes - 2, cut.len);
     try std.testing.expect(std.unicode.utf8ValidateSlice(cut));
 }

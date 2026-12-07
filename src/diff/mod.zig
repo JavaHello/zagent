@@ -39,6 +39,7 @@
 const std = @import("std");
 const sgr = @import("../util/style.zig");
 const sanitize = @import("../util/terminal/sanitize.zig");
+const truncateUtf8 = @import("../util/text.zig").truncateUtf8;
 
 /// Longest file this will patch. The whole file is read into memory and rebuilt
 /// there, so this cap is what keeps a mistyped path from taking the process out.
@@ -1804,17 +1805,10 @@ fn drawLine(w: *std.Io.Writer, marker: ?u8, line: []const u8, style: []const u8)
     if (marker) |mark| try w.writeByte(mark);
 
     // Cut on a codepoint boundary: half of a UTF-8 sequence would be
-    // printed as an escape, which is noise rather than a shorter line. Only
-    // the tail of one sequence can straddle the cut, so stepping back over the
-    // at most three continuation bytes it can end in finds the boundary —
-    // revalidating the whole prefix per step would cost the square of the cut.
-    var cut = @min(line.len, render_max_line_bytes);
-    if (cut < line.len) {
-        var back: usize = 0;
-        while (back < 3 and cut > 0 and (line[cut] & 0xc0) == 0x80) : (back += 1) cut -= 1;
-    }
-    try sanitize.writeSanitized(w, line[0..cut]);
-    if (cut < line.len) try w.writeAll("…");
+    // printed as an escape, which is noise rather than a shorter line.
+    const cut = truncateUtf8(line, render_max_line_bytes);
+    try sanitize.writeSanitized(w, cut);
+    if (cut.len < line.len) try w.writeAll("…");
 
     if (style.len != 0) try w.writeAll(sgr.RESET);
     try w.writeByte('\n');

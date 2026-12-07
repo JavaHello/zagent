@@ -119,7 +119,7 @@ pub fn execute(ctx: tool.Context, arguments: []const u8, kind: parse_common.Kind
             .{ path, name, kindName(kind), @tagName(file.kind()) },
         );
     }
-    const agent = ctx.agent orelse return ctx.refuse("Error: this tool requires an agent context.");
+    const agent = ctx.agent orelse return ctx.refuseNoAgent();
     var text: std.Io.Writer.Allocating = .init(ctx.allocator);
     defer text.deinit();
     try text.writer.print(

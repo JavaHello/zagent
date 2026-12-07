@@ -40,7 +40,7 @@ fn writeProgress(ctx: tool.Context, buf: *std.Io.Writer.Allocating, arguments: [
 }
 
 fn run(ctx: tool.Context, arguments: []const u8) !tool.ToolResult {
-    const agent = ctx.agent orelse return ctx.refuse("Error: this tool requires an agent context.");
+    const agent = ctx.agent orelse return ctx.refuseNoAgent();
     return execute(agent, arguments);
 }
 

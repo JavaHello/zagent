@@ -586,9 +586,6 @@ fn isTransientStatus(status: std.http.Status) bool {
 /// read from whichever shape a protocol's failure arrives in.
 const isTransientErrorCode = transient_mod.isTransientErrorCode;
 const isTransientErrorText = transient_mod.isTransientErrorText;
-const isTransientErrorBody = transient_mod.isTransientErrorBody;
-const containsIgnoreCase = transient_mod.containsIgnoreCase;
-const looksLikeHtml = transient_mod.looksLikeHtml;
 
 /// The delay a `Retry-After` header asks for, in milliseconds.
 ///
@@ -1795,29 +1792,12 @@ pub const Client = struct {
     ///
     /// The status alone is not enough to answer that: the ChatGPT backend sheds
     /// a request it has already accepted, so the answer is a 200 and the
-    /// refusal is in the body. The body is parsed once here: its words are
-    /// scanned first, and its code and message come out of that one parse.
-    fn recordHttpError(self: *Client, status: std.http.Status, body: []const u8) void {
-        var parsed: ?std.json.Parsed(std.json.Value) = std.json.parseFromSlice(std.json.Value, self.allocator, body, .{}) catch null;
-        defer if (parsed) |*value| value.deinit();
-        self.recordHttpErrorRoot(status, body, if (parsed) |value| value.value else .{ .null = {} });
-    }
-
-    /// The same decision for a body the caller has already parsed: `body` is
-    /// its text when there is text to scan, and `root` is the one parse of it
-    /// the code and the message are read from.
+    /// refusal is in the body. `body` is that text when there is one to scan,
+    /// and `root` is the one parse of it the code and the message are read
+    /// from — the words are scanned first and the code comes out of that same
+    /// parse.
     fn recordHttpErrorRoot(self: *Client, status: std.http.Status, body: ?[]const u8, root: std.json.Value) void {
-        const transient = isTransientStatus(status) or blk: {
-            // A refusal is a short answer at the front of the body, and the
-            // words of a web page are not the backend's: a proxy's challenge
-            // says "try again later" about itself, and retrying a turn against
-            // it fixes nothing.
-            const text = body orelse break :blk transient_mod.isTransientErrorRoot(root);
-            const head = text[0..@min(text.len, transient_mod.max_scanned_error_bytes)];
-            if (looksLikeHtml(head)) break :blk false;
-            if (isTransientErrorText(head)) break :blk true;
-            break :blk transient_mod.isTransientErrorRoot(root);
-        };
+        const transient = isTransientStatus(status) or transient_mod.isTransientFailure(body, root);
         self.recordHttpFailure(status, apiErrorMessage(self.allocator, root), transient);
     }
 
@@ -2614,20 +2594,9 @@ test "a failed request is sent again only when that can work" {
     try std.testing.expect(!isTransientNetworkError(error.UnknownHostName));
     try std.testing.expect(!isTransientStatus(.bad_request));
     try std.testing.expect(!isTransientStatus(.unauthorized));
-    // A body that names a full queue or an overloaded model is worth another
-    // attempt whatever number it arrived under: the ChatGPT backend sheds a
-    // request it has already accepted, so that answer is a 200.
-    try std.testing.expect(isTransientErrorBody(std.testing.allocator, "{\"error\":{\"code\":\"server_overloaded\",\"message\":\"Our servers are currently overloaded. Please try again later.\"}}"));
-    try std.testing.expect(isTransientErrorBody(std.testing.allocator, "{\"status\":\"failed\",\"error\":{\"code\":\"queue_full\"}}"));
-    // The server's own words, when it sends no code at all.
-    try std.testing.expect(isTransientErrorBody(std.testing.allocator, "Selected model is at capacity. Please try a different model."));
-    // A model that does not exist, and a request that was wrong, fail the same
-    // way however often they are sent.
-    try std.testing.expect(!isTransientErrorBody(std.testing.allocator, "{\"error\":{\"code\":\"model_not_found\",\"message\":\"The 'gpt-5.4' model is not supported when using Codex with a ChatGPT account.\"}}"));
-    try std.testing.expect(!isTransientErrorBody(std.testing.allocator, "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"bad request\"}}"));
-    // A proxy's challenge page says "try again later" about itself; the model
-    // was never asked.
-    try std.testing.expect(!isTransientErrorBody(std.testing.allocator, "<html><head><title>403</title></head><body>Please try again later.</body></html>"));
+    // What a failure's body says — a busy server named by code or by words, a
+    // proxy's challenge page that is not the backend at all — is judged in
+    // `transient.zig`, where that is tested.
 
     try std.testing.expect(shouldRetry(0, false, true));
     try std.testing.expect(shouldRetry(1, false, true));
@@ -2681,6 +2650,16 @@ test "a request whose name lookup reached no nameserver is sent again" {
     try std.testing.expectEqual(@as(usize, 2), transport.attempts);
 }
 
+/// Record a failed answer the way the call sites do: the body's one parse is
+/// handed over beside its text, and the client keeps what the server said.
+fn recordFailure(client: *Client, status: std.http.Status, body: []const u8) void {
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const root = std.json.parseFromSliceLeaky(std.json.Value, arena_state.allocator(), body, .{}) catch std.json.Value{ .null = {} };
+    client.recordHttpErrorRoot(status, body, root);
+}
+
 test "an http failure is kept until the caller asks for it" {
     const allocator = std.testing.allocator;
 
@@ -2694,10 +2673,10 @@ test "an http failure is kept until the caller asks for it" {
 
     try std.testing.expectEqual(@as(?[]u8, null), client.takeHttpError());
 
-    client.recordHttpError(.too_many_requests, "{\"error\":{\"message\":\"rate limit reached\"}}");
+    recordFailure(&client, .too_many_requests, "{\"error\":{\"message\":\"rate limit reached\"}}");
     // Recording a second failure drops the one before it rather than stacking:
     // only the newest request's outcome is worth reporting.
-    client.recordHttpError(.internal_server_error, "{}");
+    recordFailure(&client, .internal_server_error, "{}");
     const reported = client.takeHttpError() orelse return error.TestUnexpectedResult;
     defer allocator.free(reported);
     try std.testing.expectEqualStrings("HTTP error: 500", reported);
@@ -2705,7 +2684,7 @@ test "an http failure is kept until the caller asks for it" {
     try std.testing.expectEqual(@as(?[]u8, null), client.takeHttpError());
 
     // The server's own words are what makes a failure actionable.
-    client.recordHttpError(.too_many_requests, "{\"error\":{\"message\":\"rate limit reached\"}}");
+    recordFailure(&client, .too_many_requests, "{\"error\":{\"message\":\"rate limit reached\"}}");
     const message = client.takeHttpError() orelse return error.TestUnexpectedResult;
     defer allocator.free(message);
     try std.testing.expectEqualStrings("API error (HTTP 429): rate limit reached", message);
@@ -2713,7 +2692,8 @@ test "an http failure is kept until the caller asks for it" {
     // A failure the backend delivers inside a successful answer: the status
     // says nothing, and the body says the model is busy. It is worth another
     // attempt, and the wait it asked for is kept with it.
-    client.recordHttpError(
+    recordFailure(
+        &client,
         .ok,
         "{\"error\":{\"code\":\"server_overloaded\",\"message\":\"Our servers are currently overloaded. Please try again later.\"}}",
     );
@@ -2723,7 +2703,7 @@ test "an http failure is kept until the caller asks for it" {
     try std.testing.expect(client.retryable_status);
     // The same status with a request the backend refused is the end of the
     // turn, not a wait.
-    client.recordHttpError(.ok, "{\"error\":{\"code\":\"invalid_request\",\"message\":\"bad input\"}}");
+    recordFailure(&client, .ok, "{\"error\":{\"code\":\"invalid_request\",\"message\":\"bad input\"}}");
     try std.testing.expect(!client.retryable_status);
 }
 

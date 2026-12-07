@@ -8,6 +8,7 @@
 //! which machine it is working on instead of spending a tool call on `uname`.
 const std = @import("std");
 const builtin = @import("builtin");
+const truncateUtf8 = @import("../util/text.zig").truncateUtf8;
 
 const is_windows = builtin.os.tag == .windows;
 
@@ -145,7 +146,7 @@ fn readOsReleaseName(allocator: std.mem.Allocator, io: std.Io) !?[]u8 {
     for ([_][]const u8{ "/etc/os-release", "/usr/lib/os-release" }) |path| {
         const data = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(64 * 1024)) catch continue;
         defer allocator.free(data);
-        if (osReleaseName(data)) |name| return try allocator.dupe(u8, clampName(name));
+        if (osReleaseName(data)) |name| return try allocator.dupe(u8, truncateUtf8(name, max_name_bytes));
     }
     return null;
 }
@@ -169,15 +170,6 @@ fn osReleaseName(text: []const u8) ?[]const u8 {
     return name;
 }
 
-/// A name cut to the room the prompt has for it, on a character boundary so a
-/// cut name is still valid UTF-8.
-fn clampName(name: []const u8) []const u8 {
-    if (name.len <= max_name_bytes) return name;
-    var end = max_name_bytes;
-    while (end > 0 and (name[end] & 0xc0) == 0x80) end -= 1;
-    return name[0..end];
-}
-
 fn unquote(value: []const u8) []const u8 {
     if (value.len >= 2) {
         const quote = value[0];
@@ -196,7 +188,7 @@ fn readMacOsProductVersion(allocator: std.mem.Allocator, io: std.Io) !?[]u8 {
     const data = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(64 * 1024)) catch return null;
     defer allocator.free(data);
     const version = plistProductVersion(data) orelse return null;
-    return try allocator.dupe(u8, clampName(version));
+    return try allocator.dupe(u8, truncateUtf8(version, max_name_bytes));
 }
 
 fn plistProductVersion(text: []const u8) ?[]const u8 {
@@ -269,14 +261,14 @@ test "a name too long for the prompt is cut between characters" {
     @memcpy(exact[max_name_bytes..], "\u{4f60}");
     // The cut lands on a boundary here: the ASCII name is kept whole and the
     // character that would not fit is dropped whole.
-    try std.testing.expectEqual(@as(usize, max_name_bytes), clampName(&exact).len);
+    try std.testing.expectEqual(@as(usize, max_name_bytes), truncateUtf8(&exact, max_name_bytes).len);
 
     var split: [max_name_bytes + 2]u8 = undefined;
     @memset(split[0 .. max_name_bytes - 1], 'a');
     @memcpy(split[max_name_bytes - 1 ..][0..3], "\u{4f60}");
     // Here the cut would fall inside the character, so the character goes with
     // it rather than leaving half of it in the prompt.
-    try std.testing.expectEqual(@as(usize, max_name_bytes - 1), clampName(&split).len);
+    try std.testing.expectEqual(@as(usize, max_name_bytes - 1), truncateUtf8(&split, max_name_bytes).len);
 }
 
 test "macOS product version is read from the system version plist" {

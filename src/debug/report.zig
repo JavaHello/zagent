@@ -10,6 +10,7 @@
 //! sent, the raw stream that came back, the arguments of a tool call and the
 //! result it produced.
 const std = @import("std");
+const boundaryAt = @import("../util/text.zig").boundaryAt;
 
 /// How many characters of a payload a node shows before its details are opened.
 const preview_chars: usize = 200;
@@ -430,8 +431,7 @@ fn preview(text: []const u8) []const u8 {
         if (trimmed[end] == '\n' or trimmed[end] == '\r') break;
     }
     // A preview must not end in the middle of a character.
-    while (end > 0 and end < trimmed.len and (trimmed[end] & 0xc0) == 0x80) end -= 1;
-    return trimmed[0..end];
+    return trimmed[0..boundaryAt(trimmed, end)];
 }
 
 fn sizeText(buffer: []u8, bytes: i64) []const u8 {

@@ -4,6 +4,7 @@
 const std = @import("std");
 const Agent = @import("../agent/mod.zig").Agent;
 const prompt = @import("../agent/prompt.zig");
+const text = @import("../util/text.zig");
 const tool = @import("tool.zig");
 
 pub const spec: tool.Tool = .{
@@ -27,7 +28,7 @@ fn writeSummary(ctx: tool.Context, w: *std.Io.Writer, arguments: []const u8) !bo
 }
 
 fn run(ctx: tool.Context, args: []const u8) !tool.ToolResult {
-    const agent = ctx.agent orelse return ctx.refuse("Error: this tool requires an agent context.");
+    const agent = ctx.agent orelse return ctx.refuseNoAgent();
     return execute(agent, args);
 }
 
@@ -49,7 +50,7 @@ pub fn execute(self: *Agent, arguments: []const u8) !tool.ToolResult {
         .is_error = true,
     };
     const report = if (summary.len > prompt.max_subagent_report_bytes)
-        try std.fmt.allocPrint(self.allocator, "{s}…", .{cutUtf8(summary, prompt.max_subagent_report_bytes)})
+        try std.fmt.allocPrint(self.allocator, "{s}…", .{text.truncateUtf8(summary, prompt.max_subagent_report_bytes)})
     else
         try self.allocator.dupe(u8, summary);
     // Handed over rather than answered: the caller shows it on the terminal
@@ -59,12 +60,4 @@ pub fn execute(self: *Agent, arguments: []const u8) !tool.ToolResult {
         .output = try self.allocator.dupe(u8, prompt.self_check_ack),
         .is_error = false,
     };
-}
-
-/// Clip model text without splitting its final Unicode character.
-pub fn cutUtf8(bytes: []const u8, max: usize) []const u8 {
-    if (bytes.len <= max) return bytes;
-    var end = max;
-    while (end > 0 and (bytes[end] & 0xc0) == 0x80) end -= 1;
-    return bytes[0..end];
 }

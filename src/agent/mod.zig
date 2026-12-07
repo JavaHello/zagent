@@ -1190,7 +1190,7 @@ pub const Agent = struct {
         const id = if (restore_id) |value| try self.allocator.dupe(u8, value) else try std.fmt.allocPrint(self.allocator, "s{d}", .{self.run_counter});
         errdefer self.allocator.free(id);
         const owned_title = try self.allocator.dupe(u8, title);
-        errdefer self.allocator.free(run.title);
+        errdefer self.allocator.free(owned_title);
         run.* = .{
             .id = id,
             .title = owned_title,

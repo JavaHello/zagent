@@ -18,6 +18,7 @@ const config = @import("../model/config.zig");
 // `text` is the name of half the values in this module, so the sanitiser is
 // imported under what it is used for here.
 const sanitize = @import("../util/terminal/sanitize.zig");
+const truncateUtf8 = @import("../util/text.zig").truncateUtf8;
 const style = @import("../util/style.zig");
 
 /// The stateless revision. No session, no handshake: everything a request
@@ -1769,11 +1770,10 @@ pub const Registry = struct {
             if (server.failure != null or server.tool_count == 0) continue;
             const note = server.config.description orelse connection.instructions orelse "No description provided.";
             // Keep the startup directory small even when a server returns a manual.
-            var end = @min(note.len, 320);
-            while (end > 0 and end < note.len and (note[end] & 0xc0) == 0x80) : (end -= 1) {}
+            const cut = truncateUtf8(note, 320);
             try aw.writer.print(
                 "\n- MCP server \"{s}\": {s}{s}",
-                .{ server.config.name, note[0..end], if (end < note.len) "…" else "" },
+                .{ server.config.name, cut, if (cut.len < note.len) "…" else "" },
             );
         }
 

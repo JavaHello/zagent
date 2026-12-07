@@ -2,14 +2,6 @@
 
 const std = @import("std");
 
-/// Shorten `source` to at most `max` bytes without splitting a UTF-8 character.
-pub fn truncateUtf8(source: []const u8, max: usize) []const u8 {
-    if (source.len <= max) return source;
-    var end = max;
-    while (end > 0 and source[end] & 0xc0 == 0x80) : (end -= 1) {}
-    return source[0..end];
-}
-
 pub fn lessString(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.lessThan(u8, a, b);
 }

@@ -62,70 +62,6 @@ pub const Error = error{
     McpRefused,
 };
 
-/// Build a JSON-RPC request. `params_json` is already-rendered JSON: this layer
-/// does not know what any method means. The params are validated as a JSON
-/// object and then spliced into the envelope as-is, so the payload is not
-/// parsed and re-encoded on the way to the wire.
-///
-/// Inter-token whitespace in the params is normalised to a single space so the
-/// envelope stays on one line — the stdio binding is one message per line. In
-/// valid JSON, `\n`, `\r` and `\t` may appear only as whitespace between
-/// tokens; string contents must escape them, so replacing those raw bytes is
-/// safe. For callers that already hold structured params, `buildRequestWith`
-/// renders the envelope in one pass without reading the payload at all.
-pub fn buildRequest(
-    allocator: std.mem.Allocator,
-    id: i64,
-    method: []const u8,
-    params_json: ?[]const u8,
-) ![]u8 {
-    if (params_json) |text| try validateObject(allocator, text);
-
-    var aw = std.Io.Writer.Allocating.init(allocator);
-    defer aw.deinit();
-    const w = &aw.writer;
-    try w.writeAll("{\"jsonrpc\":\"2.0\",\"id\":");
-    try w.print("{d}", .{id});
-    try w.writeAll(",\"method\":");
-    try std.json.Stringify.value(method, .{}, w);
-    if (params_json) |text| {
-        try w.writeAll(",\"params\":");
-        try writeLineSafe(w, text);
-    }
-    try w.writeByte('}');
-    return aw.toOwnedSlice();
-}
-
-/// Write `text` with any raw whitespace control bytes replaced by a single
-/// space, so a value that carries JSON across lines still lands on one.
-/// Runs of ordinary bytes are copied whole, so this is a scan, not a
-/// byte-at-a-time rewrite.
-fn writeLineSafe(w: *std.Io.Writer, text: []const u8) !void {
-    var start: usize = 0;
-    for (text, 0..) |byte, i| {
-        switch (byte) {
-            '\n', '\r', '\t' => {
-                if (i > start) try w.writeAll(text[start..i]);
-                try w.writeByte(' ');
-                start = i + 1;
-            },
-            else => {},
-        }
-    }
-    if (start < text.len) try w.writeAll(text[start..]);
-}
-
-/// Reject anything that is not a JSON object: a malformed splice must never
-/// become part of the envelope. Only the shape is checked here — the bytes
-/// that go out are the ones the caller handed over.
-fn validateObject(allocator: std.mem.Allocator, text: []const u8) !void {
-    var arena_state = std.heap.ArenaAllocator.init(allocator);
-    defer arena_state.deinit();
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena_state.allocator(), text, .{}) catch
-        return error.McpInvalidArguments;
-    if (parsed != .object) return error.McpInvalidArguments;
-}
-
 /// Build a JSON-RPC request around params that are being rendered anyway.
 ///
 /// The envelope and the params are written together, in one pass: a `tools/call`
@@ -1620,44 +1556,6 @@ test "SSE rejects an oversized completed data line before growing payload" {
     try std.testing.expectEqual(@as(usize, 0), events.data.items.len);
 }
 
-test "RPC serialization escapes strings and normalizes embedded params" {
-    const a = std.testing.allocator;
-    const method = "tools/\"echo\\\n测试";
-    const params = "{\n\"text\":\"quote\\\" slash\\\\ line\\n\",\"optional\":null}";
-    const message = try buildRequest(a, 7, method, params);
-    defer a.free(message);
-    const parsed = try std.json.parseFromSlice(struct {
-        jsonrpc: []const u8,
-        id: i64,
-        method: []const u8,
-        params: struct { text: []const u8, optional: ?bool },
-    }, a, message, .{});
-    defer parsed.deinit();
-    try std.testing.expectEqualStrings(method, parsed.value.method);
-    try std.testing.expectEqualStrings("quote\" slash\\ line\n", parsed.value.params.text);
-    try std.testing.expect(parsed.value.params.optional == null);
-    try std.testing.expect(std.mem.indexOfScalar(u8, message, '\n') == null);
-
-    const absent = try buildRequest(a, 8, method, null);
-    defer a.free(absent);
-    const no_params = try std.json.parseFromSlice(std.json.Value, a, absent, .{});
-    defer no_params.deinit();
-    try std.testing.expect(no_params.value.object.get("params") == null);
-
-    const refusal = try buildErrorResponse(a, 9, -32601, method);
-    defer a.free(refusal);
-    const error_response = try std.json.parseFromSlice(std.json.Value, a, refusal, .{});
-    defer error_response.deinit();
-    try std.testing.expectEqualStrings(method, error_response.value.object.get("error").?.object.get("message").?.string);
-}
-
-test "RPC envelopes reject invalid embedded JSON" {
-    const a = std.testing.allocator;
-    for ([_][]const u8{ "{", "{} , \"injected\":true", "{}\n{}", "[]", "\"text\"", "42" }) |params| {
-        try std.testing.expectError(error.McpInvalidArguments, buildRequest(a, 1, "tools/list", params));
-    }
-}
-
 test "a request renders params it was handed without reading them back" {
     const a = std.testing.allocator;
     const name = "echo\"\\\n测试";
@@ -1683,7 +1581,7 @@ test "a request renders params it was handed without reading them back" {
 
 test "build request carries the id, the method and the params" {
     const allocator = std.testing.allocator;
-    const message = try buildRequest(allocator, 7, "tools/call", "{\"name\":\"echo\"}");
+    const message = try buildRequestWith(allocator, 7, "tools/call", .{ .name = "echo" });
     defer allocator.free(message);
 
     try std.testing.expectEqualStrings(
@@ -1704,6 +1602,16 @@ test "build error response names the code" {
         "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}",
         message,
     );
+
+    // A refusal repeats the request's own words, so a message carrying quotes
+    // or a line ending is escaped rather than breaking the envelope.
+    const method = "tools/\"echo\\\n测试";
+    const refusal = try buildErrorResponse(allocator, 9, -32601, method);
+    defer allocator.free(refusal);
+    try std.testing.expect(std.mem.indexOfScalar(u8, refusal, '\n') == null);
+    const error_response = try std.json.parseFromSlice(std.json.Value, allocator, refusal, .{});
+    defer error_response.deinit();
+    try std.testing.expectEqualStrings(method, error_response.value.object.get("error").?.object.get("message").?.string);
 }
 
 /// The JSON text of a value, for tests that read a result as text.

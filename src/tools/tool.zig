@@ -61,6 +61,20 @@ pub const Context = struct {
         return .{ .output = try std.fmt.allocPrint(self.allocator, fmt, args), .is_error = true };
     }
 
+    /// What every tool that works on a session answers when the call carries
+    /// no agent to work on: host-only calls are made without one, and the model
+    /// is told what is missing rather than shown a crash.
+    pub fn refuseNoAgent(self: Context) !ToolResult {
+        return self.refuse("Error: this tool requires an agent context.");
+    }
+
+    /// The result a call gets when its arguments could not be read at all.
+    /// `shape` is the tool's own answer to what a usable call looks like: the
+    /// tool is the one that knows, this only frames the failure.
+    pub fn refuseUnusable(self: Context, name: []const u8, shape: []const u8, err: anyerror) !ToolResult {
+        return self.refuseFmt("Error: {s} arguments are unusable ({s}); {s}", .{ name, @errorName(err), shape });
+    }
+
     /// The result a call gets when it still carries the `offset` paging
     /// argument that a tool answering with one page no longer takes: the model
     /// has to narrow the call rather than be handed page one again as though it

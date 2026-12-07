@@ -9,6 +9,7 @@
 const std = @import("std");
 const result_mod = @import("result.zig");
 const deadline_mod = @import("../util/deadline.zig");
+const truncateUtf8 = @import("../util/text.zig").truncateUtf8;
 
 const ToolResult = result_mod.ToolResult;
 const Deadline = deadline_mod.Deadline;
@@ -321,14 +322,6 @@ const Body = struct {
     truncated: bool,
 };
 
-/// The first `limit` bytes of `text`, backed off to a character boundary so
-/// that what is handed over is text rather than half of a character.
-fn cutAt(text: []const u8, limit: usize) []const u8 {
-    var end = @min(limit, text.len);
-    while (end > 0 and end < text.len and (text[end] & 0xc0) == 0x80) end -= 1;
-    return text[0..end];
-}
-
 /// The buffer a response body is read through: the reader's whole window, so
 /// a large page arrives in a handful of reads rather than millions of tiny
 /// ones. As large as one transfer in the MCP transport.
@@ -375,7 +368,7 @@ fn readResponseBody(
         try checkResponseBodyComplete(response);
         return .{ .text = try aw.toOwnedSlice(), .truncated = false };
     }
-    const kept = try allocator.dupe(u8, cutAt(aw.written(), limit));
+    const kept = try allocator.dupe(u8, truncateUtf8(aw.written(), limit));
     aw.deinit();
     return .{ .text = kept, .truncated = true };
 }
@@ -412,14 +405,6 @@ fn allocDecompressBuffer(allocator: std.mem.Allocator, encoding: std.http.Conten
         .deflate, .gzip => try allocator.alloc(u8, std.compress.flate.max_window_len),
         .compress => error.UnsupportedCompressionMethod,
     };
-}
-
-test "a cut body ends on a character boundary" {
-    const text = "ab\u{00e9}cd"; // 'é' is two bytes
-    try std.testing.expectEqualStrings("ab", cutAt(text, 3));
-    try std.testing.expectEqualStrings("ab\u{00e9}", cutAt(text, 4));
-    try std.testing.expectEqualStrings(text, cutAt(text, 16));
-    try std.testing.expectEqualStrings("", cutAt(text, 0));
 }
 
 test "a media type is lowercased and loses its parameters" {

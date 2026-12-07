@@ -10,6 +10,7 @@
 //! description, and every cosmetic problem is reported rather than hidden.
 const std = @import("std");
 const paths = @import("../util/paths.zig");
+const truncateUtf8 = @import("../util/text.zig").truncateUtf8;
 
 /// The longest skill name, in bytes: the spec's 64 characters are ASCII here.
 pub const max_name_bytes: usize = 64;
@@ -548,14 +549,6 @@ fn validName(name: []const u8) bool {
         if (!(std.ascii.isLower(byte) or std.ascii.isDigit(byte) or byte == '-')) return false;
     }
     return true;
-}
-
-/// The beginning of `text` that fits `max` bytes without cutting a character.
-fn truncateUtf8(text: []const u8, max: usize) []const u8 {
-    if (text.len <= max) return text;
-    var end = max;
-    while (end > 0 and (text[end] & 0b1100_0000) == 0b1000_0000) end -= 1;
-    return text[0..end];
 }
 
 fn addProblem(

@@ -35,10 +35,7 @@ fn run(ctx: tool.Context, arguments: []const u8) !ToolResult {
         // Answered from the call's own parse: `offset` belongs to `read`, and
         // finding it out does not cost the arguments a second reading.
         error.UnsupportedOffset => return ctx.refuseOffset("fd"),
-        else => return ctx.refuseFmt(
-        "Error: fd arguments are unusable ({s}); it needs a non-empty 'pattern' holding a glob, and a 'path' it can use",
-            .{@errorName(err)},
-        ),
+        else => return ctx.refuseUnusable("fd", "it needs a non-empty 'pattern' holding a glob, and a 'path' it can use", err),
     };
     defer args.deinit(ctx.allocator);
     return fd(ctx.io, ctx.allocator, args);

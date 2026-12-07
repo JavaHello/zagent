@@ -83,7 +83,7 @@ fn executeRaw(comptime specs: []const tool.Tool, ctx: tool.Context, name: []cons
     }
     // MCP names are discovered at runtime; all calls still share this entry.
     if (std.mem.startsWith(u8, name, @import("../mcp/mod.zig").tool_prefix)) {
-        const agent = ctx.agent orelse return ctx.refuse("Error: this tool requires an agent context.");
+        const agent = ctx.agent orelse return ctx.refuseNoAgent();
         return agent.mcp_registry.call(ctx.allocator, name, arguments);
     }
     return error.UnknownTool;

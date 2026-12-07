@@ -41,10 +41,7 @@ fn run(ctx: tool.Context, arguments: []const u8) !ToolResult {
         // became of that argument, rather than being read as one that asked for
         // a page and nothing else.
         error.SaveToRemoved => ctx.refuse("Error: web_fetch has no 'save_to' argument. It returns a page's text; keep a file with bash and curl instead."),
-        else => ctx.refuseFmt(
-            "Error: web_fetch arguments are unusable ({s}); it needs a 'url'",
-            .{@errorName(err)},
-        ),
+        else => ctx.refuseUnusable("web_fetch", "it needs a 'url'", err),
     };
     defer ctx.allocator.free(url);
 

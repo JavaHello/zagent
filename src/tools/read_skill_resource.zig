@@ -23,7 +23,7 @@ fn writeSummary(ctx: tool.Context, w: *std.Io.Writer, arguments: []const u8) !bo
 }
 
 fn run(ctx: tool.Context, arguments: []const u8) !tool.ToolResult {
-    const agent = ctx.agent orelse return ctx.refuse("Error: this tool requires an agent context.");
+    const agent = ctx.agent orelse return ctx.refuseNoAgent();
     const name = args_mod.requiredString(ctx.allocator, arguments, "name") catch
         return ctx.refuse("Error: read_skill_resource needs a non-empty 'name' string: the exact name of an installed skill.");
     defer ctx.allocator.free(name);

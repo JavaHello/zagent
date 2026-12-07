@@ -5,6 +5,7 @@
 //! and the plan travel together: a cleared history keeps the plan, a resumed
 //! session brings it back, and a new session starts without one.
 const std = @import("std");
+const text = @import("../util/text.zig");
 
 pub const max_steps: usize = 50;
 pub const max_title_bytes: usize = 200;
@@ -261,25 +262,12 @@ fn normalize(a: std.mem.Allocator, raw: []const u8, limit: usize) ![]u8 {
         }
         const room = limit - aw.written().len;
         if (word.len > room) {
-            try aw.writer.writeAll(word[0..charBoundary(word, room)]);
+            try aw.writer.writeAll(text.truncateUtf8(word, room));
             break;
         }
         try aw.writer.writeAll(word);
     }
     return aw.toOwnedSlice();
-}
-
-/// The longest prefix of `text` at most `bytes` long that ends on a character
-/// boundary: a multi-byte character the cut lands inside is left out whole
-/// rather than half written.
-fn charBoundary(text: []const u8, bytes: usize) usize {
-    if (bytes >= text.len) return text.len;
-    var end = bytes;
-    if (end > 0 and (text[end] & 0xC0) == 0x80) {
-        // The cut stands inside a character; back up to where it started.
-        while (end > 0 and (text[end] & 0xC0) == 0x80) end -= 1;
-    }
-    return end;
 }
 
 test "a step longer than its limit is cut to it, not dropped" {

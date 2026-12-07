@@ -52,9 +52,10 @@ const duckduckgo_endpoint = "https://html.duckduckgo.com/html/?q=";
 const text_browser_user_agent = "Lynx/2.8.9rel.1 libwww-FM/2.14 SSL-MM/1.4.1";
 
 fn run(ctx: tool.Context, arguments: []const u8) !ToolResult {
-    const request = parseArguments(ctx.allocator, arguments) catch |err| return ctx.refuseFmt(
-        "Error: web_search arguments are unusable ({s}); it needs a 'query' and a 'limit' between 1 and {d}",
-        .{ @errorName(err), max_limit },
+    const request = parseArguments(ctx.allocator, arguments) catch |err| return ctx.refuseUnusable(
+        "web_search",
+        "it needs a 'query' and a 'limit' between 1 and " ++ std.fmt.comptimePrint("{d}", .{max_limit}),
+        err,
     );
     defer request.deinit(ctx.allocator);
 

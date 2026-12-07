@@ -4,6 +4,7 @@
 const std = @import("std");
 const Agent = @import("../agent/mod.zig").Agent;
 const prompt = @import("../agent/prompt.zig");
+const boundaryAt = @import("../util/text.zig").boundaryAt;
 const tool = @import("tool.zig");
 
 pub const spec: tool.Tool = .{
@@ -78,13 +79,14 @@ pub fn writeCallBrief(w: *std.Io.Writer, raw: []const u8) !void {
     while (used < raw.len and used < limit) : (used += 1) {
         if (raw[used] == '\n' or raw[used] == '\r') break;
     }
-    while (used > 0 and used < raw.len and (raw[used] & 0xC0) == 0x80) used -= 1;
+    // A brief never ends in the middle of a character.
+    used = boundaryAt(raw, used);
     try @import("../util/terminal/sanitize.zig").writeSanitized(w, raw[0..used]);
     if (used < raw.len) try w.writeAll("…");
 }
 
 fn run(ctx: tool.Context, args: []const u8) !tool.ToolResult {
-    const agent = ctx.agent orelse return ctx.refuse("Error: this tool requires an agent context.");
+    const agent = ctx.agent orelse return ctx.refuseNoAgent();
     return execute(agent, args);
 }
 

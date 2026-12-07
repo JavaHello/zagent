@@ -95,24 +95,24 @@ pub fn looksLikeHtml(body: []const u8) bool {
     return containsIgnoreCase(head, "<html") or containsIgnoreCase(head, "<!doctype html");
 }
 
-/// Whether a failure's body says the server was busy rather than the request
-/// wrong, and is therefore worth sending again.
+/// Whether a failure says the server was busy rather than the request wrong,
+/// and is therefore worth sending again.
 ///
-/// The prose is searched before the JSON is parsed, so a body that is not JSON
-/// at all is still read for its words. A code is looked for in both shapes the
-/// backends use: an `error` object beside the type, and a whole failed
-/// response whose `error` member is that same object.
-pub fn isTransientErrorBody(allocator: std.mem.Allocator, body: []const u8) bool {
+/// `body` is the answer's text when there is one to scan, and `root` is its one
+/// parse, which the code and the message are read from. The prose is searched
+/// before the JSON is judged, so a body that is not JSON at all is still read
+/// for its words; a code is looked for in both shapes the backends use: an
+/// `error` object beside the type, and a whole failed response whose `error`
+/// member is that same object.
+pub fn isTransientFailure(body: ?[]const u8, root: std.json.Value) bool {
     // A refusal is a short answer at the front of the body, and the words of a
     // web page are not the backend's: a proxy's challenge says "try again
     // later" about itself, and retrying a turn against it fixes nothing.
-    const head = body[0..@min(body.len, max_scanned_error_bytes)];
+    const text = body orelse return isTransientErrorRoot(root);
+    const head = text[0..@min(text.len, max_scanned_error_bytes)];
     if (looksLikeHtml(head)) return false;
     if (isTransientErrorText(head)) return true;
-
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch return false;
-    defer parsed.deinit();
-    return isTransientErrorRoot(parsed.value);
+    return isTransientErrorRoot(root);
 }
 
 /// The same judgment for an answer already parsed: whether its `error` says
@@ -133,4 +133,32 @@ pub fn isTransientErrorRoot(root: std.json.Value) bool {
         if (message == .string and isTransientErrorText(message.string)) return true;
     }
     return false;
+}
+
+test "a failure body says whether another attempt can help" {
+    // The judgment is made on the body as it arrived, beside its one parse.
+    const transient = struct {
+        fn body(text: []const u8) bool {
+            const a = std.testing.allocator;
+            var arena_state = std.heap.ArenaAllocator.init(a);
+            defer arena_state.deinit();
+            const root = std.json.parseFromSliceLeaky(std.json.Value, arena_state.allocator(), text, .{}) catch std.json.Value{ .null = {} };
+            return isTransientFailure(text, root);
+        }
+    }.body;
+
+    // A body that names a full queue or an overloaded model is worth another
+    // attempt whatever number it arrived under: the ChatGPT backend sheds a
+    // request it has already accepted, so that answer is a 200.
+    try std.testing.expect(transient("{\"error\":{\"code\":\"server_overloaded\",\"message\":\"Our servers are currently overloaded. Please try again later.\"}}"));
+    try std.testing.expect(transient("{\"status\":\"failed\",\"error\":{\"code\":\"queue_full\"}}"));
+    // The server's own words, when it sends no code at all.
+    try std.testing.expect(transient("Selected model is at capacity. Please try a different model."));
+    // A model that does not exist, and a request that was wrong, fail the same
+    // way however often they are sent.
+    try std.testing.expect(!transient("{\"error\":{\"code\":\"model_not_found\",\"message\":\"The 'gpt-5.4' model is not supported when using Codex with a ChatGPT account.\"}}"));
+    try std.testing.expect(!transient("{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"bad request\"}}"));
+    // A proxy's challenge page says "try again later" about itself; the model
+    // was never asked.
+    try std.testing.expect(!transient("<html><head><title>403</title></head><body>Please try again later.</body></html>"));
 }

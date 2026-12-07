@@ -21,12 +21,11 @@ const parse_common = @import("../model/parse_common.zig");
 const tool = @import("tool.zig");
 const read = @import("read.zig");
 const summary = @import("summary.zig");
-const util = @import("util.zig");
+const truncateUtf8 = @import("../util/text.zig").truncateUtf8;
 
 const ToolResult = result_mod.ToolResult;
 const toolError = result_mod.toolError;
 const optionalUnsigned = args_mod.optionalUnsigned;
-const truncateUtf8 = util.truncateUtf8;
 
 /// The sub-directory of a run's scratch directory that holds cached output. It
 /// is inside the scratch directory on purpose: nothing here is meant to outlive

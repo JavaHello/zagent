@@ -16,7 +16,7 @@
 const std = @import("std");
 const sanitize = @import("../util/terminal/sanitize.zig");
 const term = @import("../ui/term.zig");
-const util = @import("util.zig");
+const truncateUtf8 = @import("../util/text.zig").truncateUtf8;
 
 /// What one argument value may take of the line before it is cut. A shell
 /// command is worth reading to its end; an MCP argument holding a file is not.
@@ -105,7 +105,7 @@ pub fn writeObject(w: *std.Io.Writer, allocator: std.mem.Allocator, arguments: [
 /// Write one argument value on the call's line: sanitised onto one line, and cut
 /// where it stops being worth reading.
 pub fn writeText(w: *std.Io.Writer, raw: []const u8) !void {
-    const cut = util.truncateUtf8(raw, value_bytes);
+    const cut = truncateUtf8(raw, value_bytes);
     try sanitize.writeOnOneLine(w, cut);
     if (cut.len < raw.len) try w.writeAll("…");
 }
