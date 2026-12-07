@@ -35,6 +35,12 @@ pub fn execute(self: *Registry, allocator: std.mem.Allocator, arguments_json: []
     if (name != .string) return errorResult(allocator, "Server name must be a string.", .{});
     for (self.servers) |*server| {
         if (!std.mem.eql(u8, server.config.name, name.string)) continue;
+        // A connection that broke is not a load either: its tools would be
+        // advertised as available and fail on every call after this one.
+        if (server.connection) |*connection| {
+            if (connection.broken)
+                return errorResult(allocator, "MCP server '{s}' is no longer connected.", .{name.string});
+        }
         if (server.failure != null or server.connection == null or server.tool_count == 0)
             return errorResult(allocator, "MCP server '{s}' has no available tools.", .{name.string});
         const was_loaded = server.loaded;

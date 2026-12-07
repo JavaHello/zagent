@@ -1513,14 +1513,15 @@ pub const Registry = struct {
         defer allocator.free(starts);
         for (starts) |*started| started.* = .skipped;
         {
-            var spawned: usize = 0;
-            errdefer for (starts[0..spawned]) |*started| started.abandon(io, allocator);
+            // Whole, never counted: `starts` is laid out by configuration
+            // index and the disabled ones sit in it as `skipped`, so a count
+            // of what was spawned is not the range that needs cleaning up.
+            errdefer for (starts) |*started| started.abandon(io, allocator);
             for (configs, starts) |server_config, *started| {
                 if (server_config.disabled) continue;
                 if (progress) |watcher| watcher.started(watcher.context, server_config.name);
                 const owned_env = try env.clone(allocator);
                 started.* = Started.spawn(io, allocator, server_config, owned_env);
-                spawned += 1;
             }
         }
 
@@ -1893,6 +1894,7 @@ fn describeError(err: anyerror) []const u8 {
     return switch (err) {
         error.McpTimeout => "it did not answer in time",
         error.McpClosed => "it closed the connection",
+        error.McpUnavailable => "it is no longer connected",
         error.McpProtocol => "it sent something unusable",
         error.McpMessageTooLong => "it sent more than this client reads",
         error.McpUnsupportedVersion => "it speaks no MCP revision this client knows",
@@ -2889,4 +2891,12 @@ test "the registry connects what mcp.json names, end to end" {
     defer result.deinit(allocator);
     try std.testing.expectEqualStrings("echoed", result.output);
     try std.testing.expect(!result.is_error);
+
+    // A connection that broke is not loadable again: its tools would be
+    // advertised as available and fail on every call after this one.
+    registry.servers[0].connection.?.broken = true;
+    const broken = try load_mcp_tools.execute(&registry, allocator, "{\"server\":\"demo\"}");
+    defer broken.deinit(allocator);
+    try std.testing.expect(broken.is_error);
+    try std.testing.expect(std.mem.indexOf(u8, broken.output, "no longer connected") != null);
 }
