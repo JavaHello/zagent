@@ -183,6 +183,12 @@ fn perform(allocator: std.mem.Allocator, deadline: *Deadline, request: Request) 
     // redirect names, which is a decision this loop can make per hop.
     var current: []u8 = try allocator.dupe(u8, request.url);
     defer allocator.free(current);
+    // The URL the next hop replaced, kept until the request borrowing it is
+    // deinitialized at the end of the iteration: `req.uri` points into the
+    // string `current` held when the request was made, and the defers below
+    // run after the branch that swapped the two.
+    var previous: ?[]u8 = null;
+    defer if (previous) |old| allocator.free(old);
 
     // One client for the whole chain of hops rather than one per hop: its
     // connection pool is what a redirect back to the same host reads its next
@@ -193,6 +199,13 @@ fn perform(allocator: std.mem.Allocator, deadline: *Deadline, request: Request) 
 
     var hop: u16 = 0;
     while (true) {
+        // The URL a replaced hop left behind is freed here rather than where
+        // it is replaced: the request that borrows it is deinitialized by the
+        // defers at the end of that iteration, and this runs after them.
+        if (previous) |old| {
+            allocator.free(old);
+            previous = null;
+        }
         const uri = std.Uri.parse(current) catch |err| return .{
             .failure = .{ .step = .invalid_url, .reason = err },
         };
@@ -227,7 +240,7 @@ fn perform(allocator: std.mem.Allocator, deadline: *Deadline, request: Request) 
                 // the redirect left unread — bounded by the same deadline —
                 // and hands it back to the pool, so a redirect that stays on
                 // this host is followed over the connection it came from.
-                allocator.free(current);
+                previous = current;
                 current = next;
                 hop += 1;
                 continue;
