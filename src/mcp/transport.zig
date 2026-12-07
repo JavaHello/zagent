@@ -462,6 +462,11 @@ pub const StdioSpec = struct {
 /// therefore one that cannot block, and the deadline is looked at between steps.
 const write_step_bytes = 512;
 
+/// How long a server is given to end on the close of its input before SIGKILL
+/// ends it, and how often that ending is looked for.
+const close_grace_ms = 1_000;
+const close_poll_ms = 25;
+
 /// A server spoken to over its standard streams: one JSON-RPC message per line,
 /// which is the whole of the stdio binding.
 pub const Stdio = struct {
@@ -514,11 +519,12 @@ pub const Stdio = struct {
         self.inbox.deinit();
     }
 
-    /// Close the server's input, then make sure it is gone.
+    /// Close the server's input, then make sure it is gone — and never let a
+    /// server that will not go hold the agent on its way out.
     ///
     /// Closing stdin is what the binding calls for, and the only portable
     /// shutdown signal there is: a server that reads end-of-file exits by
-    /// itself. The kill that follows is for one that does not — and it reaps
+    /// itself. The kill that follows is for one that does not, and it reaps
     /// the process either way, so a server never outlives the agent as a
     /// zombie.
     pub fn close(self: *Stdio) void {
@@ -526,7 +532,61 @@ pub const Stdio = struct {
             stdin.close(self.io);
             self.child.stdin = null;
         }
-        if (self.child.id != null) self.child.kill(self.io);
+        if (self.child.id == null) return;
+        if (@import("builtin").os.tag == .windows) {
+            // `TerminateProcess` is already the forceful end `kill` reaches
+            // for, and nothing can hold it up.
+            self.child.kill(self.io);
+            return;
+        }
+        self.closePosix();
+    }
+
+    /// The kill, timed. `std`'s `Child.kill` is SIGTERM and then a wait with
+    /// no timeout and no SIGKILL after it, so a server that ignores SIGTERM —
+    /// or takes its time dying — hangs the very exit it was killed for. So the
+    /// end is made here instead: one grace period to end on the end-of-file
+    /// that has just been sent, SIGKILL for one that does not, and a reap
+    /// either way.
+    fn closePosix(self: *Stdio) void {
+        const posix = std.posix;
+        const builtin = @import("builtin");
+        const pid = self.child.id.?;
+        var status: if (builtin.link_libc) c_int else i32 = undefined;
+
+        var waited_ms: i64 = 0;
+        wait: while (waited_ms < close_grace_ms) {
+            // `waitpid` with `WNOHANG` reports a reaped child by its pid, zero
+            // for one still running, and minus one where there is nothing of
+            // ours left to wait for.
+            const gone = posix.system.waitpid(pid, &status, posix.W.NOHANG);
+            if (gone > 0) return self.reap();
+            if (gone < 0) switch (posix.errno(gone)) {
+                .INTR => continue :wait,
+                else => return self.reap(),
+            };
+            self.io.sleep(.fromMilliseconds(close_poll_ms), .awake) catch break;
+            waited_ms += close_poll_ms;
+        }
+
+        // SIGKILL cannot be ignored or delayed, so the wait after it ends.
+        posix.kill(pid, .KILL) catch {};
+        while (true) {
+            const gone = posix.system.waitpid(pid, &status, 0);
+            if (gone >= 0) break;
+            if (posix.errno(gone) != .INTR) break;
+        }
+        self.reap();
+    }
+
+    /// What `std`'s own kill does once the process is gone: close what is left
+    /// of its streams and mark it waited for, so `close` stays idempotent.
+    fn reap(self: *Stdio) void {
+        if (self.child.stdout) |stdout| {
+            stdout.close(self.io);
+            self.child.stdout = null;
+        }
+        self.child.id = null;
     }
 
     /// Write one message. Nothing is buffered in this process: a request sitting
@@ -1933,4 +1993,27 @@ test "a server that keeps sending requests cannot hold a request past its deadli
     // on the stream.
     try std.testing.expect(started.untilNow(io, .awake).toMilliseconds() < 2_000);
     try std.testing.expect(!noisy.poisoned);
+}
+
+test "a server that ignores the end of its input cannot hold the agent on the way out" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+
+    // Nothing reads this one's input and nothing ends it early: the thirty
+    // seconds it runs for are thirty seconds a close that waited for the
+    // child to agree would sit through.
+    var stubborn = try Stdio.start(a, io, .{ .argv = &.{ "/bin/sh", "-c", "exec sleep 30" } }, &env);
+    defer stubborn.deinit();
+    const started = std.Io.Timestamp.now(io, .awake);
+    stubborn.close();
+    // The end-of-file is given one grace period, then SIGKILL: far short of
+    // the thirty seconds the child was prepared to run for.
+    try std.testing.expect(started.untilNow(io, .awake).toMilliseconds() < 5_000);
+    // And it is reaped either way, so no server outlives the agent as a
+    // zombie: closing again finds nothing to do.
+    try std.testing.expect(stubborn.child.id == null);
+    stubborn.close();
 }
