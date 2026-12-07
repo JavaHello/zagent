@@ -1020,18 +1020,27 @@ pub const Renderer = struct {
         }
 
         const indent = self.margin(.{ .quote_depth = quote_depth, .indent = table_indent });
-        for (0..lines) |line_index| {
+        // Each rendered cell is walked once: its lines are taken in order from
+        // a cursor of its own, and each is measured once for the row to lay
+        // out. Finding a line by searching from the buffer's start every time
+        // — and measuring it twice — is what cost a tall row its lines squared.
+        var next: [max_table_columns]usize = @splat(0);
+        for (0..lines) |_| {
+            var drawn: [max_table_columns][]const u8 = undefined;
+            var measures: [max_table_columns]usize = undefined;
             // A row whose later cells are empty on this line stops there: the
             // padding that would align them is whitespace at the end of a line.
             var last: usize = 0;
             for (0..cols) |c| {
-                if (term.width(nthRenderedLine(bufs[c][0..used[c]], line_index)) > 0) last = c;
+                drawn[c] = nextRenderedLine(bufs[c][0..used[c]], &next[c]);
+                measures[c] = term.width(drawn[c]);
+                if (measures[c] > 0) last = c;
             }
 
             try self.wrap.beginRaw(indent);
             for (0..last + 1) |c| {
-                const line = nthRenderedLine(bufs[c][0..used[c]], line_index);
-                const slack = widths[c] -| term.width(line);
+                const line = drawn[c];
+                const slack = widths[c] -| measures[c];
 
                 var lead: usize = 0;
                 switch (aligns[c]) {
@@ -1343,15 +1352,16 @@ fn renderedLines(buf: []const u8) usize {
     return std.mem.count(u8, buf, "\n") + 1;
 }
 
-fn nthRenderedLine(buf: []const u8, index: usize) []const u8 {
-    var start: usize = 0;
-    var n: usize = 0;
-    while (n < index) : (n += 1) {
-        const newline = std.mem.indexOfScalarPos(u8, buf, start, '\n') orelse return "";
-        start = newline + 1;
-    }
-    const end = std.mem.indexOfScalarPos(u8, buf, start, '\n') orelse buf.len;
-    return buf[start..end];
+/// The next line of a rendered cell, taken from `start`, which moves past it.
+/// Past the last line — including the empty one a trailing newline stands for —
+/// there is nothing, which is what a shorter cell holds on the lines its taller
+/// neighbours set.
+fn nextRenderedLine(buf: []const u8, start: *usize) []const u8 {
+    if (start.* >= buf.len) return "";
+    const end = std.mem.indexOfScalarPos(u8, buf, start.*, '\n') orelse buf.len;
+    const line = buf[start.*..end];
+    start.* = end + 1;
+    return line;
 }
 
 /// Narrow `widths` in place until the row fits `avail` columns, keeping the
