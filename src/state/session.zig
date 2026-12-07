@@ -1,5 +1,6 @@
 //! Durable conversations. API configuration and credentials are excluded.
 const std = @import("std");
+const atomic_file = @import("../util/atomic_file.zig");
 const parse_common = @import("../model/parse_common.zig");
 const plan_mod = @import("plan.zig");
 const signals = @import("../util/signals.zig");
@@ -217,10 +218,20 @@ pub fn saveChild(io: std.Io, allocator: std.mem.Allocator, path: []const u8, mes
     defer allocator.free(workspace);
     const steps = try plan.stored(allocator);
     defer allocator.free(steps);
-    const temporary = try std.fmt.allocPrint(allocator, "{s}.tmp", .{path});
+    // The images are left out: a checkpoint is written whole at every request
+    // boundary and every `checkpoint_window_ms`, and a conversation that has
+    // been shown a few photos would rewrite their megabytes of base64 every
+    // time. A resume restores the conversation's words — `content` keeps the
+    // placeholders that name the media — and not the pixels behind them.
+    const stripped = try withoutImages(allocator, messages);
+    defer allocator.free(stripped);
+    // A temporary name of this save's own: a checkpoint that overlaps another
+    // save of the same session must not share the file it writes before the
+    // rename, or the two truncate each other in it.
+    const temporary = try atomic_file.temporaryPath(allocator, io, path);
     defer allocator.free(temporary);
     if (std.fs.path.dirname(path)) |parent| try cwd.createDirPath(io, parent);
-    const file = try cwd.createFile(io, temporary, .{ .permissions = .fromMode(0o600) });
+    const file = try cwd.createFile(io, temporary, .{ .exclusive = true, .permissions = .fromMode(0o600) });
     defer file.close(io);
     errdefer cwd.deleteFile(io, temporary) catch {};
     // Written straight to the file: a checkpoint is as large as the whole
@@ -231,7 +242,7 @@ pub fn saveChild(io: std.Io, allocator: std.mem.Allocator, path: []const u8, mes
     try std.json.Stringify.value(.{
         .version = schema_version,
         .workspace = workspace,
-        .messages = messages,
+        .messages = stripped,
         .plan = steps,
         .child = child,
     }, .{}, &file_writer.interface);
@@ -241,6 +252,19 @@ pub fn saveChild(io: std.Io, allocator: std.mem.Allocator, path: []const u8, mes
     // session file whose contents a power loss never wrote.
     try file.sync(io);
     try cwd.rename(temporary, cwd, path, io);
+}
+
+/// The messages as the files here hold them: `images` is null in every one.
+/// Both saves leave the attachments' bytes out — the checkpoint for what it
+/// would cost to rewrite them, the compression file for what its reader can
+/// page through — and this is the whole of how.
+fn withoutImages(allocator: std.mem.Allocator, messages: []const Message) ![]Message {
+    const stripped = try allocator.alloc(Message, messages.len);
+    for (messages, stripped) |message, *copy| {
+        copy.* = message;
+        copy.images = null;
+    }
+    return stripped;
 }
 
 /// A context-compression file: the standing system prompt, kept apart so the
@@ -269,10 +293,10 @@ pub const CompressionFile = struct {
 /// Indentation costs nothing on the way back — the reader parses either.
 pub fn writeCompressionFile(io: std.Io, allocator: std.mem.Allocator, path: []const u8, system: []const u8, messages: []const Message) !void {
     const cwd = std.Io.Dir.cwd();
-    const temporary = try std.fmt.allocPrint(allocator, "{s}.tmp", .{path});
+    const temporary = try atomic_file.temporaryPath(allocator, io, path);
     defer allocator.free(temporary);
     if (std.fs.path.dirname(path)) |parent| try cwd.createDirPath(io, parent);
-    const file = try cwd.createFile(io, temporary, .{ .permissions = .fromMode(0o600) });
+    const file = try cwd.createFile(io, temporary, .{ .exclusive = true, .permissions = .fromMode(0o600) });
     defer file.close(io);
     errdefer cwd.deleteFile(io, temporary) catch {};
     var buf: [64 * 1024]u8 = undefined;
@@ -281,12 +305,8 @@ pub fn writeCompressionFile(io: std.Io, allocator: std.mem.Allocator, path: []co
     // and a base64 payload is one unpageable line of megabytes. What survives
     // the compression is the summary text, placeholders included, so the
     // bytes would not travel back either way.
-    const stripped = try allocator.alloc(Message, messages.len);
+    const stripped = try withoutImages(allocator, messages);
     defer allocator.free(stripped);
-    for (messages, stripped) |message, *copy| {
-        copy.* = message;
-        copy.images = null;
-    }
     try std.json.Stringify.value(.{ .system = system, .messages = stripped }, .{ .whitespace = .indent_2 }, &file_writer.interface);
     try file_writer.interface.flush();
     try file.sync(io);
@@ -1460,7 +1480,7 @@ test "session roundtrip retains tool calls, reasoning and the plan" {
     try std.testing.expectError(error.InvalidSessionToolSequence, load(io, allocator, path));
 }
 
-test "a snapshot keeps attached images and a compression file drops them" {
+test "a snapshot and a compression file both drop attached images" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -1487,12 +1507,12 @@ test "a snapshot keeps attached images and a compression file drops them" {
     var loaded = try load(io, allocator, path);
     defer loaded.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 2), loaded.messages.items.len);
-    const restored = loaded.messages.items[0].images.?;
-    try std.testing.expectEqual(@as(usize, 1), restored.len);
-    try std.testing.expectEqualStrings("image/png", restored[0].media_type);
-    try std.testing.expectEqualStrings("aGVsbG8=", restored[0].data);
-    try std.testing.expectEqualStrings("shot.png", restored[0].name);
-    try std.testing.expectEqual(@as(usize, 5), restored[0].bytes);
+    // The snapshot carries the words and not the pixels: it is written whole
+    // at every request boundary, and a base64 payload rewritten every time is
+    // what that cannot afford. The placeholder in `content` stays and names
+    // the media for the message it rode in.
+    try std.testing.expectEqualStrings("look at [image: shot.png]", loaded.messages.items[0].content.?);
+    try std.testing.expect(loaded.messages.items[0].images == null);
     try std.testing.expect(loaded.messages.items[1].images == null);
 
     // The compression file drops the bytes: the compressor reads it page by

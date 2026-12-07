@@ -9,6 +9,7 @@
 const std = @import("std");
 const tool = @import("tool.zig");
 const summary = @import("summary.zig");
+const atomic_file = @import("../util/atomic_file.zig");
 const parse_common = @import("../model/parse_common.zig");
 
 const Value = std.json.Value;
@@ -311,10 +312,12 @@ fn jsonEqual(a: Value, b: Value) bool {
 fn writeFileAtomic(io: std.Io, a: std.mem.Allocator, path: []const u8, value: Value) !void {
     const cwd = std.Io.Dir.cwd();
     const stat = try cwd.statFile(io, path, .{});
-    const temporary = try std.fmt.allocPrint(a, "{s}.tmp", .{path});
+    // A temporary name of this save's own: two patches that overlap must not
+    // share the file they write before the rename.
+    const temporary = try atomic_file.temporaryPath(a, io, path);
     defer a.free(temporary);
     if (std.fs.path.dirname(path)) |parent| try cwd.createDirPath(io, parent);
-    const file = try cwd.createFile(io, temporary, .{ .permissions = stat.permissions });
+    const file = try cwd.createFile(io, temporary, .{ .exclusive = true, .permissions = stat.permissions });
     defer file.close(io);
     errdefer cwd.deleteFile(io, temporary) catch {};
     var buf: [64 * 1024]u8 = undefined;

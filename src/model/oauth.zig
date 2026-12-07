@@ -6,6 +6,7 @@
 //! exchange (`refresh`) and what a token is worth (`wrap`).
 
 const std = @import("std");
+const atomic_file = @import("../util/atomic_file.zig");
 
 /// A response body the caller owns. Free `body`; `status` is the HTTP status.
 pub const Reply = struct {
@@ -80,18 +81,6 @@ pub fn readTokens(comptime Tokens: type, a: std.mem.Allocator, io: std.Io, auth_
     return std.json.parseFromSlice(Tokens, a, data, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
 }
 
-/// A temporary path no other writer can be using: two turns that refresh at
-/// the same moment each save to their own file, and one left behind by a crash
-/// never stops the next save. Exclusive creation still keeps the write off a
-/// pre-existing path.
-var save_sequence: std.atomic.Value(u64) = .init(0);
-
-fn temporaryPath(a: std.mem.Allocator, io: std.Io, auth_path: []const u8) ![]u8 {
-    const stamp = std.Io.Timestamp.now(io, .real);
-    const sequence = save_sequence.fetchAdd(1, .monotonic);
-    return std.fmt.allocPrint(a, "{s}.{d}.{d}.tmp", .{ auth_path, stamp.nanoseconds, sequence });
-}
-
 /// Replace the credential file with `tokens`. The write lands in a new file
 /// and is renamed over the old one, so a reader never sees a half-written
 /// sign-in and a crash never leaves the next save with nowhere to go.
@@ -100,7 +89,7 @@ pub fn save(comptime Tokens: type, a: std.mem.Allocator, io: std.Io, auth_path: 
     defer a.free(data);
     const cwd = std.Io.Dir.cwd();
     if (std.fs.path.dirname(auth_path)) |parent| try cwd.createDirPath(io, parent);
-    const temporary = try temporaryPath(a, io, auth_path);
+    const temporary = try atomic_file.temporaryPath(a, io, auth_path);
     defer a.free(temporary);
     const file = try cwd.createFile(io, temporary, .{ .exclusive = true, .permissions = .fromMode(0o600) });
     defer file.close(io);

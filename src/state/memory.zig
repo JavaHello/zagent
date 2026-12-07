@@ -7,6 +7,7 @@
 //! failed read or write never takes the agent down: memory is an aid, not a
 //! dependency.
 const std = @import("std");
+const atomic_file = @import("../util/atomic_file.zig");
 const parse_common = @import("../model/parse_common.zig");
 
 pub const max_entries: usize = 200;
@@ -222,9 +223,12 @@ pub const Memory = struct {
             try aw.writer.writeByte('\n');
         }
 
-        const temporary = try std.fmt.allocPrint(self.allocator, "{s}.tmp", .{path});
+        // A temporary name of this save's own: the sub-agents share one memory
+        // file and save concurrently, and a name they all use is a file they
+        // all truncate each other in before the rename.
+        const temporary = try atomic_file.temporaryPath(self.allocator, self.io, path);
         defer self.allocator.free(temporary);
-        const file = try cwd.createFile(self.io, temporary, .{ .permissions = .fromMode(0o600) });
+        const file = try cwd.createFile(self.io, temporary, .{ .exclusive = true, .permissions = .fromMode(0o600) });
         defer file.close(self.io);
         errdefer cwd.deleteFile(self.io, temporary) catch {};
         try file.writeStreamingAll(self.io, aw.written());
