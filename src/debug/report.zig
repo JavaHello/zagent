@@ -351,7 +351,14 @@ fn writeGenericNode(w: *std.Io.Writer, arena: std.mem.Allocator, event: std.json
 fn nodeStart(w: *std.Io.Writer, event: std.json.Value, head: Head) !void {
     const kind = string(event, "event");
     const seq = integer(event, "seq") orelse 0;
-    try w.print("<li class=\"node k-{s}\" data-kind=\"{s}\" id=\"e{d}\">\n", .{ kind, kind, seq });
+    // The kind comes from the trace, and a trace can be anyone's file: it goes
+    // through the attribute escaper, never `escaped`, or a quote in it ends
+    // the attribute and writes the rest as markup.
+    try w.writeAll("<li class=\"node k-");
+    try escapedAttribute(w, kind);
+    try w.writeAll("\" data-kind=\"");
+    try escapedAttribute(w, kind);
+    try w.print("\" id=\"e{d}\">\n", .{seq});
     try w.writeAll("<div class=\"rail\"><span class=\"dot\"></span></div>\n<div class=\"card\">\n<div class=\"head\">\n");
     try w.print("<span class=\"kind\">{s}</span>\n<span class=\"title\">", .{head.label});
     try escaped(w, head.title);
@@ -450,8 +457,9 @@ fn writeTime(w: *std.Io.Writer, event: std.json.Value) !void {
 
 /// HTML-safe text. The payloads are model output, file contents and command
 /// output: they are data, and must never become markup. Quotes are left alone:
-/// this is element content, never an attribute, and a JSON body reads better
-/// when it looks like the JSON that was sent.
+/// this is element content; anything written into a quoted attribute goes
+/// through `escapedAttribute` instead, and a JSON body reads better when it
+/// looks like the JSON that was sent.
 fn escaped(w: *std.Io.Writer, text: []const u8) !void {
     var start: usize = 0;
     for (text, 0..) |byte, index| {
@@ -459,6 +467,28 @@ fn escaped(w: *std.Io.Writer, text: []const u8) !void {
             '&' => "&amp;",
             '<' => "&lt;",
             '>' => "&gt;",
+            else => null,
+        };
+        if (replacement) |entity| {
+            if (index > start) try w.writeAll(text[start..index]);
+            try w.writeAll(entity);
+            start = index + 1;
+        }
+    }
+    if (start < text.len) try w.writeAll(text[start..]);
+}
+
+/// HTML-safe text inside a double-quoted attribute value: everything `escaped`
+/// covers and the quote itself, which is what would otherwise end the attribute
+/// and turn the rest of the value into markup.
+fn escapedAttribute(w: *std.Io.Writer, text: []const u8) !void {
+    var start: usize = 0;
+    for (text, 0..) |byte, index| {
+        const replacement: ?[]const u8 = switch (byte) {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            '"' => "&quot;",
             else => null,
         };
         if (replacement) |entity| {
@@ -707,6 +737,18 @@ test "a broken line or an unknown step does not lose the report" {
     try std.testing.expect(std.mem.indexOf(u8, html, "first") != null);
     try std.testing.expect(std.mem.indexOf(u8, html, "something_new") != null);
     try std.testing.expect(std.mem.indexOf(u8, html, "kept") != null);
+}
+
+test "a kind from a shared trace cannot end its attribute" {
+    const jsonl = "{\"event\":\"x\\\" onclick=\\\"alert(1)\",\"seq\":0,\"t\":0,\"text\":\"hi\"}\n";
+    const html = try render(std.testing.allocator, jsonl);
+    defer std.testing.allocator.free(html);
+    // The quote is an entity inside the attribute, so what it carries stays
+    // data and never becomes markup.
+    try std.testing.expect(std.mem.indexOf(u8, html, "data-kind=\"x\x26quot; onclick=\x26quot;alert(1)\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "class=\"node k-x\x26quot;") != null);
+    // The unescaped kind would have closed the attribute right there.
+    try std.testing.expect(std.mem.indexOf(u8, html, "data-kind=\"x\"") == null);
 }
 
 test "the report path sits next to its trace" {
