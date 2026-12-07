@@ -309,6 +309,14 @@ const stall_timeout_ms: i64 = 10 * std.time.ms_per_min;
 /// a look every second costs nothing and keeps the overshoot out of sight.
 const stall_tick_ms: i64 = std.time.ms_per_s;
 
+/// How much of one response body may be read into memory. The answer to a
+/// request is bounded by the tokens it may hold, so a body past this is not a
+/// reply: it is a proxy or a gateway sending what it likes, and reading it
+/// whole is what would take the process down with it. The read stops one byte
+/// past the limit — that byte is what tells a cut body from a whole one — and
+/// what lies beyond is never read or held.
+const max_response_body_bytes: usize = 32 * 1024 * 1024;
+
 /// Ends a request whose answer has stopped arriving.
 ///
 /// `std.http` reads through `std.Io` operations of its own and takes no
@@ -1472,7 +1480,12 @@ pub const Client = struct {
         if (response.head.status != .ok) {
             var aw: std.Io.Writer.Allocating = .init(self.allocator);
             defer aw.deinit();
-            _ = reader.streamRemaining(&aw.writer) catch {};
+            // A failure body is read as far as the body limit and no further:
+            // what a proxy puts behind a status code has no bound but this
+            // one. The beginning of a body over it is still enough for the
+            // parse below, which already treats an unreadable body as the
+            // empty one, so the cut costs nothing here.
+            _ = readBodyAtMost(reader, &aw, max_response_body_bytes) catch {};
             if (raw) |buffer| buffer.appendSlice(self.allocator, aw.written()) catch {};
             self.last_status = response.head.status;
             // The body decides as well as the status: a failure the server
@@ -1492,12 +1505,16 @@ pub const Client = struct {
         if (json_response) {
             var buffered: std.Io.Writer.Allocating = .init(self.allocator);
             defer buffered.deinit();
-            _ = reader.streamRemaining(&buffered.writer) catch |err| switch (err) {
+            // The body of a whole reply is held in memory to be parsed, so it
+            // is held to the body limit: a body that arrives past it is not a
+            // reply this client is going to parse.
+            const truncated = readBodyAtMost(reader, &buffered, max_response_body_bytes) catch |err| switch (err) {
                 error.ReadFailed => return self.transportFailure(&req, err),
-                // The writer here collects the body in memory, so the only way
-                // it can fail is that the allocation did.
+                // The writer here collects the body in memory, so the only
+                // way it can fail is that the allocation did.
                 error.WriteFailed => return error.OutOfMemory,
             };
+            if (truncated) return error.ResponseTooLarge;
             if (raw) |buffer| buffer.appendSlice(self.allocator, buffered.written()) catch {};
             // The body is parsed once, and its usage and its business fields
             // are read from that one tree.
@@ -1521,6 +1538,10 @@ pub const Client = struct {
         // arrived: the answer is whole, and the half line of whatever came
         // after it is no part of it.
         var ended_after_terminal = false;
+        // A stream is a body too, and a body has a limit: what arrives is
+        // counted as the stream is walked, so a proxy that streams what it
+        // likes holds no more than one chunk past the limit at a time.
+        var body_bytes: usize = 0;
         while (true) {
             const avail = reader.buffered();
             if (avail.len == 0) {
@@ -1557,6 +1578,18 @@ pub const Client = struct {
                 rest = rest[end + 1 ..];
             }
             reader.toss(avail.len);
+            body_bytes += avail.len;
+            if (body_bytes > max_response_body_bytes) {
+                // A reply whose terminal event arrived is whole, and the
+                // stream that goes on past the limit after it is not worth
+                // losing the reply to. A stream that had not finished its
+                // reply by the limit is a body this client will not hold.
+                if (streamSettled(self.protocol, &state)) {
+                    ended_after_terminal = true;
+                    break;
+                }
+                return error.ResponseTooLarge;
+            }
         }
         if (line.items.len > 0 and !ended_after_terminal) {
             try self.handleSseLine(line.items, &data, sink, &state);
@@ -1576,6 +1609,22 @@ pub const Client = struct {
             if (err == error.ApiError) self.recordHttpErrorRoot(response.head.status, null, root);
             return err;
         };
+    }
+
+    /// The body, held in memory up to `limit` bytes. One byte past the limit
+    /// is read — it is what tells a cut body from a whole one — and nothing
+    /// beyond it is ever read or held. Returns whether the body was cut at the
+    /// limit. A read or write failure leaves the bytes read so far in `aw` and
+    /// is the caller's to report.
+    fn readBodyAtMost(reader: *std.Io.Reader, aw: *std.Io.Writer.Allocating, limit: usize) std.Io.Reader.StreamRemainingError!bool {
+        while (true) {
+            const room = limit + 1 - aw.written().len;
+            _ = reader.stream(&aw.writer, .limited(room)) catch |err| switch (err) {
+                error.EndOfStream => return false,
+                error.ReadFailed, error.WriteFailed => |e| return e,
+            };
+            if (aw.written().len > limit) return true;
+        }
     }
 
     /// Append one line's bytes to the line being assembled, leaving out the
@@ -3537,4 +3586,30 @@ test "a text-only message still travels as a plain string" {
     const input = parsed.value.object.get("input").?.array.items;
     try std.testing.expectEqual(@as(usize, 1), input.len);
     try std.testing.expectEqualStrings("hello", input[0].object.get("content").?.string);
+}
+
+test "a body is held to its limit and one byte past it says it was cut" {
+    const a = std.testing.allocator;
+
+    // A body that ends at the limit is whole, and arrives whole.
+    var whole: std.Io.Reader = .fixed("hello");
+    var kept: std.Io.Writer.Allocating = .init(a);
+    defer kept.deinit();
+    try std.testing.expect(!try Client.readBodyAtMost(&whole, &kept, 5));
+    try std.testing.expectEqualStrings("hello", kept.written());
+
+    // A body past the limit is kept to one byte more — the byte that told it
+    // was cut — and nothing beyond that is read or held.
+    var long: std.Io.Reader = .fixed("hello world");
+    var cut: std.Io.Writer.Allocating = .init(a);
+    defer cut.deinit();
+    try std.testing.expect(try Client.readBodyAtMost(&long, &cut, 5));
+    try std.testing.expectEqualStrings("hello ", cut.written());
+
+    // An empty body is a whole one, and says so.
+    var empty: std.Io.Reader = .fixed("");
+    var none: std.Io.Writer.Allocating = .init(a);
+    defer none.deinit();
+    try std.testing.expect(!try Client.readBodyAtMost(&empty, &none, 5));
+    try std.testing.expectEqualStrings("", none.written());
 }
