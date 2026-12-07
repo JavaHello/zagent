@@ -459,12 +459,17 @@ fn parseFrontmatter(allocator: std.mem.Allocator, text: []const u8) !Frontmatter
                     continue;
                 }
                 const value = unquote(raw);
+                // Duped before the old copy is freed: a failed dupe must not
+                // leave a dangling pointer here for `meta.deinit` to free
+                // again on the error path.
                 if (std.mem.eql(u8, key, "name")) {
+                    const copy = try allocator.dupe(u8, value);
                     if (meta.name) |old| allocator.free(old);
-                    meta.name = try allocator.dupe(u8, value);
+                    meta.name = copy;
                 } else if (std.mem.eql(u8, key, "description")) {
+                    const copy = try allocator.dupe(u8, value);
                     if (meta.description) |old| allocator.free(old);
-                    meta.description = try allocator.dupe(u8, value);
+                    meta.description = copy;
                 }
             }
         }
@@ -877,6 +882,24 @@ test "frontmatter reads block scalars and reports a missing fence" {
 
     try testing.expectError(error.MissingFrontmatter, parseFrontmatter(a, "# no frontmatter\n"));
     try testing.expectError(error.MissingFrontmatter, parseFrontmatter(a, "---\nname: demo\n"));
+}
+
+test "frontmatter cleans up when an allocation fails" {
+    // The second `name` and `description` replace the first: a dupe that fails
+    // must leave nothing freed twice behind it.
+    const text =
+        "---\n" ++
+        "name: one\n" ++
+        "description: first\n" ++
+        "name: two\n" ++
+        "description: second\n" ++
+        "---\nBody\n";
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var meta = try parseFrontmatter(allocator, text);
+            meta.deinit(allocator);
+        }
+    }.run, .{});
 }
 
 test "skill names follow the spec" {
