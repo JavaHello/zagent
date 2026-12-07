@@ -14,6 +14,11 @@
 //! a web page that never arrives and an MCP server that takes a request and
 //! says nothing must both end at the deadline they were given, not hold the
 //! session for ever.
+//!
+//! A client that lives longer than one request cannot read through the `Io` of
+//! a `Deadline`: that one's table sits in the stack of the request that made
+//! it. Such a client is built on a [Wrapper](#Wrapper) instead, which keeps the
+//! same table wherever its owner keeps it.
 const std = @import("std");
 
 /// What a caller that names no deadline of its own gets: long enough for a
@@ -92,5 +97,29 @@ pub const Deadline = struct {
             },
             else => self.inner.operate(operation),
         };
+    }
+};
+
+/// The same `Io`, with its table kept wherever the caller keeps this: a client
+/// that is built on it once and used under many deadlines reads through a
+/// pointer that outlives every one of them. What a network operation waits for
+/// is still the deadline `enter`ed on the calling thread when the operation
+/// runs, and every other entry of the table is this process's own.
+pub const Wrapper = struct {
+    /// This process's own table, with `operate` replaced.
+    vtable: std.Io.VTable,
+    /// The `userdata` of the `Io` this wraps, for every entry but `operate`.
+    userdata: ?*anyopaque,
+
+    pub fn init(inner: std.Io) Wrapper {
+        var wrapper: Wrapper = .{ .vtable = inner.vtable.*, .userdata = inner.userdata };
+        wrapper.vtable.operate = &Deadline.operate;
+        return wrapper;
+    }
+
+    /// The `Io` a long-lived client is built with. This must not move for as
+    /// long as anything reads through the result.
+    pub fn io(self: *Wrapper) std.Io {
+        return .{ .userdata = self.userdata, .vtable = &self.vtable };
     }
 };

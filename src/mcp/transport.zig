@@ -717,6 +717,29 @@ pub const HttpSpec = struct {
     headers: []const [2][]const u8 = &.{},
 };
 
+/// The client one `Http` sends its requests on: a `std.http.Client` and the
+/// deadline-aware `Io` it reads through, in one allocation whose address stays
+/// put. The client is what carries the pool of open sockets, so the requests of
+/// a conversation reuse their connections instead of handshaking anew for
+/// every message.
+const PooledClient = struct {
+    wrapper: deadline_mod.Wrapper,
+    client: std.http.Client,
+
+    fn create(allocator: std.mem.Allocator, io: std.Io) !*PooledClient {
+        const pooled = try allocator.create(PooledClient);
+        errdefer allocator.destroy(pooled);
+        pooled.wrapper = .init(io);
+        pooled.client = .{ .allocator = allocator, .io = pooled.wrapper.io() };
+        return pooled;
+    }
+
+    fn destroy(self: *PooledClient, allocator: std.mem.Allocator) void {
+        self.client.deinit();
+        allocator.destroy(self);
+    }
+};
+
 /// A server spoken to over HTTP. The current revision is one POST per message.
 /// A handshake revision may answer `initialize` with an `Mcp-Session-Id`, which
 /// is then sent on every later request and deleted when the connection closes.
@@ -740,6 +763,11 @@ pub const Http = struct {
     sse: ?*SseSession = null,
     /// Set once the SSE stream can no longer be read. Later calls fail at once.
     sse_broken: bool = false,
+    /// The client every request of this connection is made on, kept for as
+    /// long as the connection is. Made on the first request, in an allocation
+    /// of its own: the deadline table its `Io` names by pointer must not move
+    /// with `Http`, the same reason `SseSession` is heap-allocated.
+    client: ?*PooledClient = null,
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, spec: HttpSpec) Http {
         return .{
@@ -748,6 +776,15 @@ pub const Http = struct {
             .url = spec.url,
             .headers = spec.headers,
         };
+    }
+
+    /// The client this connection's requests are made on, built when the first
+    /// one asks. Each request enters its own deadline around the call, and the
+    /// `Io` this client reads through waits under whichever deadline the
+    /// calling thread has entered.
+    fn sharedClient(self: *Http) !*std.http.Client {
+        if (self.client == null) self.client = try PooledClient.create(self.allocator, self.io);
+        return &self.client.?.client;
     }
 
     pub fn close(self: *Http) void {
@@ -767,6 +804,11 @@ pub const Http = struct {
             session.deinit(self.allocator);
             self.allocator.destroy(session);
             self.sse = null;
+        }
+        // Last: `close` still posts its goodbye through this client.
+        if (self.client) |pooled| {
+            pooled.destroy(self.allocator);
+            self.client = null;
         }
     }
 
@@ -815,12 +857,59 @@ pub const Http = struct {
         if (response == .http_error) return Error.McpProtocol;
     }
 
+    /// Send one message and read the message that answers it.
+    ///
+    /// A socket the server closed while it sat in the pool fails before its
+    /// application ever saw this request: the kernel answers a write to a
+    /// closed socket with a reset and drops the message. One more attempt on a
+    /// fresh connection is then safe, and is made only when this request could
+    /// have been handed a pooled socket and no answer began to arrive. A
+    /// failure of a connection just opened is a failure of the server itself,
+    /// and one after the head is a message the server may already have acted
+    /// on: both are passed on as they came.
     fn post(self: *Http, allocator: std.mem.Allocator, deadline: *deadline_mod.Deadline, call: Call) !Response {
+        const may_reuse = self.poolHoldsSocket();
+        var got_head = false;
+        return self.postOnce(allocator, call, &got_head) catch |err| {
+            const stale = may_reuse and !got_head and switch (err) {
+                // What a socket closed while it sat idle says: no answer at
+                // all, or a write or read that the reset ended.
+                error.HttpConnectionClosing, error.WriteFailed, error.ReadFailed => true,
+                else => false,
+            };
+            if (!stale) return err;
+            self.dropIdle(deadline);
+            return self.postOnce(allocator, call, &got_head);
+        };
+    }
+
+    /// Whether the next request can be handed a socket this connection has
+    /// already used: the pool holds this server's sockets, so one waiting in it
+    /// is the one the request takes.
+    fn poolHoldsSocket(self: *Http) bool {
+        const pooled = self.client orelse return false;
+        return pooled.client.connection_pool.free_len > 0;
+    }
+
+    /// Empty the pool of the sockets it holds idle: the one a request just
+    /// failed on was closed by the server, and others left from the same idle
+    /// spell may be closed with it. The retry then opens a fresh one.
+    fn dropIdle(self: *Http, deadline: *deadline_mod.Deadline) void {
+        const pooled = self.client orelse return;
+        const pool = &pooled.client.connection_pool;
+        const size = pool.free_size;
+        pool.resize(deadline.io(), 0) catch return;
+        pool.resize(deadline.io(), size) catch {};
+    }
+
+    /// One attempt at what `post` may repeat: `got_head` says whether the
+    /// server began to answer, which is what tells a closed-while-idle socket
+    /// from a failure of the server.
+    fn postOnce(self: *Http, allocator: std.mem.Allocator, call: Call, got_head: *bool) !Response {
         const target = self.sse_endpoint orelse self.url;
         const uri = std.Uri.parse(target) catch return Error.McpBadEndpoint;
 
-        var client: std.http.Client = .{ .allocator = allocator, .io = deadline.io() };
-        defer client.deinit();
+        const client = try self.sharedClient();
 
         // The headers a request carries have to outlive it, and the ones built
         // here are strings: an arena keeps the bookkeeping to one line.
@@ -864,6 +953,7 @@ pub const Http = struct {
 
         var head_buffer: [16 * 1024]u8 = undefined;
         var response = req.receiveHead(&head_buffer) catch |err| return err;
+        got_head.* = true;
 
         // The head's strings point into `head_buffer` and are invalidated the
         // moment the body is read, so everything wanted from it is taken now.
@@ -961,8 +1051,7 @@ pub const Http = struct {
         defer deadline_mod.Deadline.exit(outer);
 
         const uri = std.Uri.parse(self.url) catch return;
-        var client: std.http.Client = .{ .allocator = self.allocator, .io = deadline.io() };
-        defer client.deinit();
+        const client = self.sharedClient() catch return;
         var req = client.request(.DELETE, uri, .{
             .redirect_behavior = .unhandled,
             .extra_headers = &.{.{ .name = "Mcp-Session-Id", .value = id }},
@@ -1924,4 +2013,218 @@ test "a server that ignores the end of its input cannot hold the agent on the wa
     // zombie: closing again finds nothing to do.
     try std.testing.expect(stubborn.child.id == null);
     stubborn.close();
+}
+
+// ---------------------------------------------------------------------------
+// HTTP connection reuse
+// ---------------------------------------------------------------------------
+
+/// What one connection of the test server does with the requests it reads.
+const Service = struct {
+    /// How many requests this connection reads before it is closed.
+    requests: usize,
+    /// Whether those requests are answered. One that answers nothing reads a
+    /// request and closes: the socket a server dropped without a reply.
+    answer: bool = true,
+};
+
+/// A TCP server that speaks just enough HTTP to answer `testCall` with the one
+/// JSON-RPC response it expects, following a plan of services — one entry per
+/// connection, the last holding for every connection after it. `stop` ends it
+/// and joins its thread, after which its counts are final.
+const TestServer = struct {
+    listener: std.Io.net.Server,
+    address: std.Io.net.IpAddress,
+    plan: []const Service,
+    thread: std.Thread,
+    stopped: std.atomic.Value(bool) = .init(false),
+    /// Connections accepted, and whole requests read off them.
+    connections: usize = 0,
+    requests: usize = 0,
+
+    /// Serve in a thread of its own, filling in the caller's `server` — the
+    /// thread points into it, so the caller's own storage is what must hold
+    /// it. Binds 127.0.0.1, the first free port from `first_port` up.
+    fn start(server: *TestServer, io: std.Io, first_port: u16, plan: []const Service) !void {
+        const opened = try listenOn(io, first_port);
+        server.* = .{
+            .listener = opened.server,
+            .address = opened.address,
+            .plan = plan,
+            .thread = undefined,
+        };
+        server.thread = try std.Thread.spawn(.{}, run, .{server});
+    }
+
+    fn stop(self: *TestServer, io: std.Io) void {
+        if (self.stopped.swap(true, .seq_cst)) return;
+        // A connection of its own is what wakes an accept that is waiting:
+        // shutting the listening socket down does not do it on every platform.
+        // It arrives after `stopped` was set, so the serving loop closes it
+        // and ends without reading a request off it.
+        if (self.address.connect(io, .{ .mode = .stream })) |stream| stream.close(io) else |_| {}
+        self.thread.join();
+        self.listener.deinit(io);
+    }
+
+    fn run(self: *TestServer) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        while (true) {
+            var stream = self.listener.accept(io) catch return;
+            defer stream.close(io);
+            if (self.stopped.load(.seq_cst)) return;
+            const index = self.connections;
+            self.connections += 1;
+            const service = self.plan[@min(index, self.plan.len - 1)];
+            for (0..service.requests) |_| {
+                if (!self.readRequest(io, &stream)) return;
+                self.requests += 1;
+                if (!service.answer) break;
+                self.answer(io, &stream) catch return;
+            }
+        }
+    }
+
+    /// Read one whole request — the head and the body its Content-Length
+    /// names — off the connection. False when the connection ends first.
+    fn readRequest(self: *TestServer, io: std.Io, stream: *std.Io.net.Stream) bool {
+        _ = self;
+        var buffer: [16 * 1024]u8 = undefined;
+        var used: usize = 0;
+        while (true) {
+            var slice = [_][]u8{buffer[used..]};
+            const read = stream.read(io, &slice) catch return false;
+            if (read == 0) return false;
+            used += read;
+            const head_end = std.mem.indexOf(u8, buffer[0..used], "\r\n\r\n") orelse continue;
+            const length = contentLength(buffer[0..head_end]) orelse return false;
+            return used >= head_end + 4 + length;
+        }
+    }
+
+    /// Answer as JSON-RPC: whatever was asked, the result is `{}`.
+    fn answer(self: *TestServer, io: std.Io, stream: *std.Io.net.Stream) !void {
+        _ = self;
+        const body = "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{}}";
+        var buffer: [512]u8 = undefined;
+        var writer = stream.writer(io, &buffer);
+        try writer.interface.print("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body });
+        try writer.interface.flush();
+    }
+};
+
+/// Listen on 127.0.0.1, taking the first free port from `first_port` up, and
+/// answer with the server and the address it is bound to.
+fn listenOn(io: std.Io, first_port: u16) !struct { server: std.Io.net.Server, address: std.Io.net.IpAddress } {
+    var port = first_port;
+    while (port < first_port + 100) : (port += 1) {
+        var text: [32]u8 = undefined;
+        const literal = try std.fmt.bufPrint(&text, "127.0.0.1:{d}", .{port});
+        var address = try std.Io.net.IpAddress.parseLiteral(literal);
+        // Reused so a connection left in its wait state by an earlier test
+        // does not hold the port against this one.
+        if (std.Io.net.IpAddress.listen(&address, io, .{ .reuse_address = true })) |server| {
+            return .{ .server = server, .address = address };
+        } else |err| switch (err) {
+            error.AddressInUse => continue,
+            else => return err,
+        }
+    }
+    return error.AddressInUse;
+}
+
+/// The Content-Length a head names, or null when it names none.
+fn contentLength(head: []const u8) ?usize {
+    var lines = std.mem.splitSequence(u8, head, "\r\n");
+    while (lines.next()) |line| {
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const name = std.mem.trim(u8, line[0..colon], " ");
+        if (!std.ascii.eqlIgnoreCase(name, "content-length")) continue;
+        return std.fmt.parseInt(usize, std.mem.trim(u8, line[colon + 1 ..], " "), 10) catch null;
+    }
+    return null;
+}
+
+/// The one request these servers answer: id 7, to `{"result":{}}`.
+fn testCall() Call {
+    return .{
+        .id = 7,
+        .method = "tools/call",
+        .protocol_version = "2025-06-18",
+        .timeout_ms = 5_000,
+        .message = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{}}",
+    };
+}
+
+test "the requests of one connection share one socket" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    // One connection that answers two requests: the second request travels a
+    // socket the pool already held, not a fresh handshake.
+    var server: TestServer = undefined;
+    try TestServer.start(&server, io, 23456, &.{.{ .requests = 2 }});
+    defer server.stop(io);
+
+    var url_text: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_text, "http://127.0.0.1:{d}/mcp", .{23456});
+    var http = Http.init(a, io, .{ .url = url, .headers = &.{} });
+    defer http.deinit();
+
+    for (0..2) |_| {
+        var response = try http.request(a, testCall());
+        defer response.deinit(a);
+        try std.testing.expect(response == .result);
+    }
+
+    server.stop(io);
+    try std.testing.expectEqual(@as(usize, 1), server.connections);
+    try std.testing.expectEqual(@as(usize, 2), server.requests);
+}
+
+test "a request that finds its pooled socket closed is made again on a fresh one" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    // Every connection answers one request and closes — the close standing in
+    // for the one a server does to a connection that sat idle. The second
+    // request reuses the first connection, finds it closed, and is safe to
+    // make again: the closed socket never took it to the server.
+    var server: TestServer = undefined;
+    try TestServer.start(&server, io, 23556, &.{.{ .requests = 1 }});
+    defer server.stop(io);
+
+    var url_text: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_text, "http://127.0.0.1:{d}/mcp", .{23556});
+    var http = Http.init(a, io, .{ .url = url, .headers = &.{} });
+    defer http.deinit();
+
+    for (0..2) |_| {
+        var response = try http.request(a, testCall());
+        defer response.deinit(a);
+        try std.testing.expect(response == .result);
+    }
+
+    server.stop(io);
+    try std.testing.expectEqual(@as(usize, 2), server.connections);
+}
+
+test "a request on a connection just opened is not made again when it fails" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    // The first connection carries no earlier socket to blame: a request that
+    // fails on one the client opened itself is not sent again — the server
+    // may have acted on it and lost only its answer.
+    var server: TestServer = undefined;
+    try TestServer.start(&server, io, 23656, &.{.{ .requests = 1, .answer = false }});
+    defer server.stop(io);
+
+    var url_text: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_text, "http://127.0.0.1:{d}/mcp", .{23656});
+    var http = Http.init(a, io, .{ .url = url, .headers = &.{} });
+    defer http.deinit();
+
+    try std.testing.expectError(error.HttpConnectionClosing, http.request(a, testCall()));
+
+    server.stop(io);
+    try std.testing.expectEqual(@as(usize, 1), server.connections);
+    try std.testing.expectEqual(@as(usize, 1), server.requests);
 }
