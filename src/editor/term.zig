@@ -307,7 +307,9 @@ test "clearing the screen scrolls it out of view instead of erasing it" {
 /// A bare Escape dismisses a popup without waiting for another keystroke.
 pub fn readEscape(io: Io, file: File, buffer: []u8) !usize {
     if (is_windows) return read(io, file, buffer);
-    const original = try std.posix.tcgetattr(file.handle);
+    // Not a terminal: there are no timeouts to set on a redirected input, and
+    // the plain read is all there is.
+    const original = std.posix.tcgetattr(file.handle) catch return read(io, file, buffer);
     var timed = original;
     timed.cc[@backingInt(std.posix.V.MIN)] = 0;
     timed.cc[@backingInt(std.posix.V.TIME)] = 1;

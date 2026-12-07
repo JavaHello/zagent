@@ -406,9 +406,12 @@ fn linenoiseEdit(ln: *Linenoise, in: File, out: File, prompt: []const u8) !?[]co
                 const utf8_len = std.unicode.utf8ByteSequenceLength(c) catch continue;
 
                 utf8_buf[0] = c;
-                if (utf8_len > 1 and (try ln.readSome(in, utf8_buf[1..utf8_len])) < utf8_len - 1) return null;
-
-                try state.editInsert(utf8_buf[0..utf8_len]);
+                // One character can arrive in more than one read, and a read
+                // that hands over fewer bytes than it still needs is not the
+                // end of the input: read the rest until the character is
+                // whole, and insert what arrived when the bytes stop coming.
+                const got = try ln.readUtf8Tail(in, utf8_buf[1..utf8_len]);
+                try state.editInsert(utf8_buf[0 .. 1 + got]);
             },
         }
     }
@@ -757,6 +760,27 @@ pub const Linenoise = struct {
         return term.readEscape(self.io, file, buffer);
     }
 
+    /// The bytes a multi-byte character is still missing, read until it is
+    /// whole.
+    ///
+    /// `readSome` hands over what is here rather than what was asked for, so
+    /// one read can end with the character half read — and half a character is
+    /// not the end of the input: over a link that dribbles bytes out, a Chinese
+    /// character split across two reads ended the whole session. So the read
+    /// is repeated while the bytes keep coming, and a gap between them — the
+    /// wait of `readSomeTimed` — gives up on the character instead of holding
+    /// the editor for bytes that are never sent; whatever arrived is inserted
+    /// as it is.
+    fn readUtf8Tail(self: *Linenoise, file: File, buffer: []u8) !usize {
+        var have: usize = 0;
+        while (have < buffer.len) {
+            const got = try self.readSomeTimed(file, buffer[have..]);
+            if (got == 0) break;
+            have += got;
+        }
+        return have;
+    }
+
     /// A completion popup gets first refusal; escape sequences never call this.
     pub fn escape(self: *Linenoise, popup_open: bool) !void {
         if (!popup_open) {
@@ -882,4 +906,44 @@ test "a paste larger than one read keeps its text and its terminator" {
     var next: [1]u8 = undefined;
     try std.testing.expectEqual(1, try ln.readSome(file, &next));
     try std.testing.expectEqual(@as(u8, 'x'), next[0]);
+}
+
+test "a character split across reads is read whole, not taken for the end of the input" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // '你' is three bytes — E4 BD A0 — and the terminal hands them over in
+    // pieces: the lead byte was read as the key, the middle one is already in
+    // the type-ahead (a paste that read too far leaves bytes there), and the
+    // last is still with the terminal. A read that came back short used to end
+    // the session there and then.
+    const output = try tmp.dir.createFile(std.testing.io, "split", .{});
+    try output.writeStreamingAll(std.testing.io, "\xa0");
+    output.close(std.testing.io);
+    const file = try tmp.dir.openFile(std.testing.io, "split", .{});
+    defer file.close(std.testing.io);
+    var ln: Linenoise = .{
+        .allocator = allocator,
+        .io = std.testing.io,
+        .env = undefined,
+        .history = History.empty(allocator),
+    };
+    defer ln.deinit();
+    ln.ahead[0] = 0xbd;
+    ln.ahead_len = 1;
+
+    var utf8_buf: [4]u8 = undefined;
+    utf8_buf[0] = 0xe4;
+    const got = try ln.readUtf8Tail(file, utf8_buf[1..3]);
+    try std.testing.expectEqual(@as(usize, 2), got);
+    try std.testing.expectEqualSlices(u8, "\xe4\xbd\xa0", utf8_buf[0..3]);
+
+    // A character whose remaining bytes never arrive gets as far as it got,
+    // and the reading goes on: a stray lead byte is not the end of the input.
+    const blank = try tmp.dir.createFile(std.testing.io, "blank", .{});
+    blank.close(std.testing.io);
+    const empty = try tmp.dir.openFile(std.testing.io, "blank", .{});
+    defer empty.close(std.testing.io);
+    const none = try ln.readUtf8Tail(empty, utf8_buf[1..3]);
+    try std.testing.expectEqual(@as(usize, 0), none);
 }
