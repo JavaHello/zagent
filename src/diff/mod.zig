@@ -1144,10 +1144,30 @@ fn diffGitSubject(allocator: std.mem.Allocator, line: []const u8) error{OutOfMem
     return headerPath(allocator, rest[split + 1 ..]);
 }
 
+/// Read a `rename from`/`rename to` line into the section.
+///
+/// These two lines carry the path as the file is really called, with no
+/// `a/`/`b/` to strip: git writes `rename from a/foo.txt` for the file
+/// `a/foo.txt`, and a top-level directory named `a` is part of the name.
+/// Stripping it as a header's prefix moved the rename onto another file, and
+/// made `a/foo.txt → b/foo.txt` read as a rename of one name to itself, whose
+/// section was then dropped without a word.
 fn setSectionPath(allocator: std.mem.Allocator, slot: *?[]const u8, rest: []const u8) error{OutOfMemory}!void {
-    const path = (try headerPath(allocator, rest)) orelse return;
+    const path = (try pathName(allocator, rest)) orelse return;
     if (slot.*) |old| allocator.free(old);
     slot.* = path;
+}
+
+/// The name `named()` gives, owned and as the section already read it.
+///
+/// A section's names are already paths — `diff --git` and the rename lines were
+/// read when they were seen — so this copies one rather than reading it again:
+/// a second pass through `headerPath` stripped `a/` or `b/` off a name that is
+/// a real top-level directory, and a deletion of `a/empty.txt` was carried out
+/// on `empty.txt` instead.
+fn namedPath(allocator: std.mem.Allocator, section: *const Section) error{OutOfMemory}!?[]const u8 {
+    const name = section.from orelse section.to orelse section.subject orelse return null;
+    return try allocator.dupe(u8, name);
 }
 
 /// A copy is not a rename, and the difference is a file: this tool would land
@@ -1185,14 +1205,14 @@ fn finishSection(allocator: std.mem.Allocator, section: *Section, diag: *Diagnos
     // An empty file is all that `new file mode` says on its own: git writes no
     // headers and no hunks for one, because there are no lines to add.
     if (section.new_file_mode) |mode| {
-        const path = (try headerPath(allocator, section.named())) orelse {
+        const path = (try namedPath(allocator, section)) orelse {
             diag.say("the section on line {d} creates a file but names none", .{section.line});
             return error.BadPatch;
         };
         return FilePatch{ .old_path = null, .new_path = path, .mode = mode, .hunks = &.{} };
     }
     if (section.deleted_file_mode) {
-        const path = (try headerPath(allocator, section.named())) orelse {
+        const path = (try namedPath(allocator, section)) orelse {
             diag.say("the section on line {d} deletes a file but names none", .{section.line});
             return error.BadPatch;
         };
@@ -1203,7 +1223,7 @@ fn finishSection(allocator: std.mem.Allocator, section: *Section, diag: *Diagnos
     // the change is a pair of names that are the same, so it reads as a
     // modification with no hunks.
     if (section.givenMode()) |mode| {
-        const path = (try headerPath(allocator, section.named())) orelse {
+        const path = (try namedPath(allocator, section)) orelse {
             diag.say("the section on line {d} changes a mode but names no file", .{section.line});
             return error.BadPatch;
         };
@@ -1459,16 +1479,10 @@ fn isDecoration(line: []const u8) bool {
     return false;
 }
 
-/// The path out of a `---` or `+++` header, a `diff --git` name, or a `rename
-/// from`/`rename to` line, or null for `/dev/null`.
-///
-/// A git patch writes `a/path` and `b/path`, and `-p1` is what strips those two
-/// off. A name git had to escape is written the way git quotes one — as a C
-/// string whose octal escapes are the name's own bytes, `"a/caf\303\251.txt"`
-/// for `a/café.txt` — and is read back unquoted. Doing both here rather than
-/// asking the model to is what lets the output of `git diff` be pasted in as it
-/// comes.
-fn headerPath(allocator: std.mem.Allocator, rest: []const u8) !?[]const u8 {
+/// The path out of a `---` or `+++` header or a `diff --git` name, or null for
+/// `/dev/null`: the name as written, read past git's quoting and past the tab
+/// that may separate it from a timestamp.
+fn pathName(allocator: std.mem.Allocator, rest: []const u8) !?[]const u8 {
     const trimmed = std.mem.trim(u8, rest, " \t");
     if (trimmed.len == 0) return null;
 
@@ -1478,7 +1492,7 @@ fn headerPath(allocator: std.mem.Allocator, rest: []const u8) !?[]const u8 {
         const name = try unquotePath(allocator, trimmed);
         defer allocator.free(name);
         if (std.mem.eql(u8, name, "/dev/null")) return null;
-        return stripDiffPrefix(allocator, name);
+        return try allocator.dupe(u8, name);
     }
 
     // A timestamp may follow the path, separated by a tab.
@@ -1486,7 +1500,23 @@ fn headerPath(allocator: std.mem.Allocator, rest: []const u8) !?[]const u8 {
     const bare = std.mem.trim(u8, path, " ");
     if (bare.len == 0) return null;
     if (std.mem.eql(u8, bare, "/dev/null")) return null;
-    return stripDiffPrefix(allocator, bare);
+    return try allocator.dupe(u8, bare);
+}
+
+/// The path out of a `---` or `+++` header or a `diff --git` name, or null for
+/// `/dev/null`, with git's two side prefixes off.
+///
+/// A git patch writes `a/path` and `b/path` on these lines, and `-p1` is what
+/// strips those two off. A name git had to escape is written the way git quotes
+/// one — as a C string whose octal escapes are the name's own bytes,
+/// `"a/caf\303\251.txt"` for `a/café.txt` — and is read back unquoted. Doing
+/// both here rather than asking the model to is what lets the output of `git
+/// diff` be pasted in as it comes. A `rename from`/`rename to` line is read by
+/// `pathName` instead: it carries no prefix to strip.
+fn headerPath(allocator: std.mem.Allocator, rest: []const u8) !?[]const u8 {
+    const name = (try pathName(allocator, rest)) orelse return null;
+    defer allocator.free(name);
+    return stripDiffPrefix(allocator, name);
 }
 
 /// `a/path` and `b/path` are git's two sides of one name; what the file is
@@ -2708,6 +2738,86 @@ test "a git path loses its a/ or b/ prefix, and a timestamp is not part of it" {
     try testing.expectEqualStrings("src/main.zig", bare.?);
 
     try testing.expectEqual(@as(?[]const u8, null), try headerPath(allocator, "/dev/null"));
+}
+
+test "a name that opens with a/ or b/ is a name of its own, not a prefix to strip twice" {
+    // Git writes `rename from`/`rename to` with no prefix at all, and a
+    // section's `diff --git` name has already lost its one prefix by the time
+    // the section is named again. Reading either through the header's rules
+    // took `a/` off a file whose top-level directory is called `a`: a rename
+    // landed on another file, `a/foo.txt → b/foo.txt` read as a rename to
+    // itself and its whole section was dropped, and deleting `a/empty.txt`
+    // would have deleted `empty.txt`.
+    const allocator = testing.allocator;
+    var diag: Diagnostic = .init(allocator);
+    defer diag.deinit();
+
+    {
+        // The two names differ only in their first directory; stripped, they
+        // compare equal and the section silently disappears.
+        const patch = try parse(allocator,
+            \\diff --git a/a/foo.txt b/b/foo.txt
+            \\similarity index 100%
+            \\rename from a/foo.txt
+            \\rename to b/foo.txt
+        , &diag);
+        defer patch.deinit(allocator);
+        try testing.expectEqual(@as(usize, 1), patch.files.len);
+        try testing.expect(patch.files[0].renamed);
+        try testing.expectEqualStrings("a/foo.txt", patch.files[0].old_path.?);
+        try testing.expectEqualStrings("b/foo.txt", patch.files[0].new_path.?);
+    }
+    {
+        // A rename with hunks: the headers repeat the two names after
+        // prefixes of their own, and all three readings have to agree.
+        const patch = try parse(allocator,
+            \\diff --git a/a/foo.txt b/a/renamed.txt
+            \\rename from a/foo.txt
+            \\rename to a/renamed.txt
+            \\--- a/a/foo.txt
+            \\+++ b/a/renamed.txt
+            \\@@ -1 +1 @@
+            \\-old
+            \\+new
+        , &diag);
+        defer patch.deinit(allocator);
+        try testing.expectEqual(@as(usize, 1), patch.files.len);
+        try testing.expect(patch.files[0].renamed);
+        try testing.expectEqualStrings("a/foo.txt", patch.files[0].old_path.?);
+        try testing.expectEqualStrings("a/renamed.txt", patch.files[0].new_path.?);
+    }
+    {
+        // An empty file's creation and deletion carry nothing but its name.
+        const created = try parse(allocator,
+            \\diff --git a/a/empty.txt b/a/empty.txt
+            \\new file mode 100644
+        , &diag);
+        defer created.deinit(allocator);
+        try testing.expectEqual(@as(usize, 1), created.files.len);
+        try testing.expectEqual(@as(?[]const u8, null), created.files[0].old_path);
+        try testing.expectEqualStrings("a/empty.txt", created.files[0].new_path.?);
+
+        const deleted = try parse(allocator,
+            \\diff --git a/a/empty.txt b/a/empty.txt
+            \\deleted file mode 100644
+        , &diag);
+        defer deleted.deinit(allocator);
+        try testing.expectEqual(@as(usize, 1), deleted.files.len);
+        try testing.expectEqualStrings("a/empty.txt", deleted.files[0].old_path.?);
+        try testing.expectEqual(@as(?[]const u8, null), deleted.files[0].new_path);
+    }
+    {
+        // A change of permissions alone names its file the same way.
+        const patch = try parse(allocator,
+            \\diff --git a/a/keep.txt b/a/keep.txt
+            \\old mode 100644
+            \\new mode 100755
+        , &diag);
+        defer patch.deinit(allocator);
+        try testing.expectEqual(@as(usize, 1), patch.files.len);
+        try testing.expectEqualStrings("a/keep.txt", patch.files[0].old_path.?);
+        try testing.expectEqualStrings("a/keep.txt", patch.files[0].new_path.?);
+    }
 }
 
 test "a file whose second hunk is wrong is refused whole" {
