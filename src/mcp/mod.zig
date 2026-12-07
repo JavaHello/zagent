@@ -1264,11 +1264,16 @@ fn writeContent(w: *std.Io.Writer, item: std.json.Value, following: bool) !bool 
 }
 
 /// Roughly what a base64 payload expands to. It is here to say how big the
-/// thing the model is not being shown was, not to be exact.
+/// thing the model is not being shown was, not to be exact. The server writes
+/// these bytes, so a count that would go below zero — a payload that is all
+/// padding, which no encoder writes but any server can — rounds to zero
+/// instead of wrapping.
 fn decodedSize(base64: []const u8) usize {
     if (base64.len == 0) return 0;
-    const padding: usize = if (base64.len >= 1 and base64[base64.len - 1] == '=') 1 else 0;
-    return base64.len / 4 * 3 - padding;
+    var padding: usize = 0;
+    if (base64[base64.len - 1] == '=') padding += 1;
+    if (base64.len > 1 and base64[base64.len - 2] == '=') padding += 1;
+    return base64.len / 4 * 3 -| padding;
 }
 
 fn errorResult(allocator: std.mem.Allocator, comptime fmt: []const u8, args: anytype) !tools.ToolResult {
@@ -2089,6 +2094,25 @@ test "bytes are named rather than carried" {
     defer result.deinit(allocator);
 
     try std.testing.expectEqualStrings("look\n[image: image/png, 3 bytes]", result.output);
+}
+
+test "a payload that is all padding sizes as zero rather than wrapping" {
+    // The server writes `data`, so what it is quoted as has to survive
+    // whatever it sends: `=` on its own took the count below zero and
+    // panicked the agent in a checked build.
+    try std.testing.expectEqual(@as(usize, 0), decodedSize(""));
+    try std.testing.expectEqual(@as(usize, 0), decodedSize("="));
+    try std.testing.expectEqual(@as(usize, 0), decodedSize("=="));
+    try std.testing.expectEqual(@as(usize, 3), decodedSize("AAAA"));
+    try std.testing.expectEqual(@as(usize, 2), decodedSize("AAA="));
+    try std.testing.expectEqual(@as(usize, 1), decodedSize("AA=="));
+
+    const allocator = std.testing.allocator;
+    const result = try renderCallResult(allocator,
+        \\{"resultType":"complete","content":[{"type":"image","data":"=","mimeType":"image/png"}]}
+    );
+    defer result.deinit(allocator);
+    try std.testing.expectEqualStrings("[image: image/png, 0 bytes]", result.output);
 }
 
 test "links, embedded resources and an unknown kind are all readable" {
