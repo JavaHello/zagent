@@ -107,9 +107,7 @@ pub const Stream = struct {
     pub fn write(self: *Stream, io: std.Io, data: []const u8) !void {
         if (data.len == 0) return;
         try self.file.writeStreamingAll(io, data);
-        for (data) |byte| {
-            if (byte == '\n') self.newlines += 1;
-        }
+        self.newlines += std.mem.countScalar(u8, data, '\n');
         self.hash.update(data);
         self.bytes += data.len;
         self.last_byte = data[data.len - 1];
@@ -388,25 +386,6 @@ pub fn retrieve(io: std.Io, allocator: std.mem.Allocator, dir: []const u8, argum
     return page;
 }
 
-/// The first place `needle` appears in `haystack`, ignoring ASCII case. A model
-/// looking for an error in a log does not care which case a build chose.
-fn indexOfIgnoreCase(haystack: []const u8, needle: []const u8) ?usize {
-    if (needle.len == 0) return 0;
-    if (needle.len > haystack.len) return null;
-    var start: usize = 0;
-    while (start + needle.len <= haystack.len) : (start += 1) {
-        var matched = true;
-        for (needle, haystack[start..][0..needle.len]) |want, got| {
-            if (std.ascii.toLower(want) != std.ascii.toLower(got)) {
-                matched = false;
-                break;
-            }
-        }
-        if (matched) return start;
-    }
-    return null;
-}
-
 fn queryPage(
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -440,7 +419,9 @@ fn queryPage(
         const ending = read.readLine(reader, allocator, &current, max_line_bytes) catch |err|
             return toolError(allocator, "Error reading ccr {s}: {s}", .{ id, @errorName(err) });
         if (ending == .eof) break;
-        if (ending == .line and indexOfIgnoreCase(current.items, query) != null) {
+        // A model looking for an error in a log does not care which case a
+        // build chose, so the search ignores ASCII case.
+        if (ending == .line and std.ascii.findIgnoreCase(current.items, query) != null) {
             matches += 1;
             if (matches < offset) continue;
             if (limit != null and shown == limit.?) {
