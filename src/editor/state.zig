@@ -432,19 +432,25 @@ pub const LinenoiseState = struct {
     /// Explicit CRLF and wrapping share the same layout used for the cursor.
     /// With a `view`, only the rows it shows are written; the walk itself is
     /// over every codepoint either way.
+    ///
+    /// The buffer can hold bytes that are not UTF-8 at all — a terminal
+    /// sending Latin-1 puts them there — and one of those must not stop the
+    /// line being drawn: `unicode.pieces` hands them over one byte at a time
+    /// and `width` counts each for one cell, so the layout and the drawing
+    /// never disagree about where the cursor is.
     fn writeInput(writer: *std.Io.Writer, bytes: []const u8, position: *Position, columns: usize, masked: bool, view: ?*View) !void {
-        var iter = (try std.unicode.Utf8View.init(bytes)).iterator();
-        while (iter.nextCodepointSlice()) |cp| {
-            if (cp.len == 1 and cp[0] == '\n') {
+        var iter = unicode.pieces(bytes);
+        while (iter.next()) |cp| {
+            if (cp.bytes.len == 1 and cp.bytes[0] == '\n') {
                 position.row += 1;
                 position.col = 0;
                 if (view) |shown| try shown.begin(writer, position.row) else try writer.writeAll("\r\n");
             } else {
-                const cells = if (masked) 1 else width(cp);
+                const cells = if (masked) 1 else width(cp.bytes);
                 if (position.advance(cells, columns)) {
                     if (view) |shown| try shown.begin(writer, position.row) else try writer.writeAll("\r\n");
                 }
-                if (view == null or view.?.shows(position.row)) try writer.writeAll(if (masked) "*" else cp);
+                if (view == null or view.?.shows(position.row)) try writer.writeAll(if (masked) "*" else cp.bytes);
             }
         }
     }
@@ -1022,6 +1028,19 @@ test "multiline layout tracks CJK wrapping, blank lines and cursor splits" {
     try std.testing.expectEqual(3, position.row);
     try std.testing.expectEqual(2, position.col);
     try std.testing.expectEqualStrings("你好a\r\nb\r\n\r\n中", output.written());
+}
+
+test "a buffer holding bytes that make no character is still drawn" {
+    // The terminal sent a Latin-1 `é` where a UTF-8 character was expected:
+    // three bytes that decode to nothing together. They are drawn as they
+    // arrived, one cell each, and the cursor lands where the drawing put it —
+    // once, not in a session that ends over one bad byte.
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+    var position: LinenoiseState.Position = .{};
+    try LinenoiseState.writeInput(&output.writer, "\xe9xy", &position, 10, false, null);
+    try std.testing.expectEqualStrings("\xe9xy", output.written());
+    try std.testing.expectEqual(3, position.col);
 }
 
 test "large multiline input stays inside viewport and supports Unicode editing" {
