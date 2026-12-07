@@ -381,13 +381,22 @@ test "the example in the description is a patch that applies" {
     var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const dir = try fixturePath(&tmp, &buf);
 
+    // Both names are rewritten through placeholder bytes, one pass each: the
+    // fixture directory is random, and one whose name ends in `b` makes
+    // `a/{s}/greet.txt` end in `b/greet.txt` — which the second rewrite used
+    // to take for the header and rewrite again, doubling the directory in one
+    // header and leaving the patch naming two different files.
+    const slots = try std.mem.replaceOwned(u8, allocator, example, "a/greet.txt", "\x01");
+    defer allocator.free(slots);
+    const both = try std.mem.replaceOwned(u8, allocator, slots, "b/greet.txt", "\x02");
+    defer allocator.free(both);
     const from_a = try std.fmt.allocPrint(allocator, "a/{s}/greet.txt", .{dir});
     defer allocator.free(from_a);
     const from_b = try std.fmt.allocPrint(allocator, "b/{s}/greet.txt", .{dir});
     defer allocator.free(from_b);
-    const named_a = try std.mem.replaceOwned(u8, allocator, example, "a/greet.txt", from_a);
+    const named_a = try std.mem.replaceOwned(u8, allocator, both, "\x01", from_a);
     defer allocator.free(named_a);
-    const patch = try std.mem.replaceOwned(u8, allocator, named_a, "b/greet.txt", from_b);
+    const patch = try std.mem.replaceOwned(u8, allocator, named_a, "\x02", from_b);
     defer allocator.free(patch);
 
     const result = try applyPatch(io, allocator, patch);
