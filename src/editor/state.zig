@@ -98,6 +98,13 @@ pub const LinenoiseState = struct {
     /// opened the list the user had just closed; the list stays closed until
     /// the query it was closed for changes.
     popup_closed: ?u64 = null,
+    /// The query the drawn candidates were computed for. The popup answers
+    /// the text before the caret, and a redraw that leaves it unchanged asks
+    /// the question the shown list already answers — a repaint between two
+    /// edits, a scroll that only moved the log — so the callback is not run
+    /// again for it. A caret key that moves the caret changes this text, and
+    /// with it the candidates.
+    popup_query: ?u64 = null,
     /// Recalled commands must not divert subsequent arrows into completion.
     history_navigation: bool = false,
     /// Ctrl-L asked the host to clear its screen and draw the log again.
@@ -126,6 +133,9 @@ pub const LinenoiseState = struct {
         for (self.popup_items) |item| item.deinit(self.allocator);
         if (self.popup_items.len > 0) self.allocator.free(self.popup_items);
         self.popup_items = &.{};
+        // The candidates this query answered with are gone: the next draw
+        // computes them again.
+        self.popup_query = null;
     }
 
     fn clearPopup(self: *Self) !void {
@@ -610,10 +620,7 @@ pub const LinenoiseState = struct {
         // The window can change while a line is being edited; the host repaints
         // when it does, and the editor must wrap for the new width.
         self.cols = @max(getColumns(self.ln.io, self.stdin, self.stdout) catch self.cols, 4);
-        if (recompute_popup) {
-            self.freePopup();
-            self.popup_rows = 0;
-        }
+        if (recompute_popup) self.popup_rows = 0;
 
         // The layout decides where the cursor lands and how many rows the
         // input needs, and only those decide the viewport: measure first,
@@ -624,10 +631,21 @@ pub const LinenoiseState = struct {
         const total_rows = measurement.total_rows;
 
         // The popup only appears above a single, unwrapped line, as inline.
-        if (recompute_popup and !self.history_navigation and !self.ln.mask_mode and total_rows == 1 and !self.popupClosed()) {
-            if (self.ln.popup_callback) |callback| {
-                self.popup_items = try callback(self.ln.popup_context, self.allocator, self.ln.io, self.buf.items[0..self.pos]);
-                self.popup_selected = 0;
+        if (recompute_popup) {
+            const wanted = !self.history_navigation and !self.ln.mask_mode and total_rows == 1 and !self.popupClosed();
+            const callback = if (wanted) self.ln.popup_callback else null;
+            // A redraw that left the text before the caret unchanged asks
+            // the question the drawn list already answers, and the callback
+            // is not run again for it.
+            const query = self.queryHash();
+            const fresh = self.popup_query != null and self.popup_query.? == query;
+            if (callback == null or !fresh) {
+                self.freePopup();
+                if (callback) |compute| {
+                    self.popup_items = try compute(self.ln.popup_context, self.allocator, self.ln.io, self.buf.items[0..self.pos]);
+                    self.popup_selected = 0;
+                    self.popup_query = query;
+                }
             }
         }
         const popup_wanted: usize = if (self.popup_items.len > 0) @min(self.popup_items.len, 6) + 1 else 0;
@@ -712,19 +730,27 @@ pub const LinenoiseState = struct {
     pub fn refreshLine(self: *Self) !void {
         if (self.ln.bottom_anchor) return self.refreshBottom(true);
         try self.clearPopup();
-        self.freePopup();
+        const wanted = !self.history_navigation and !self.usesMultiLine() and !self.ln.mask_mode and !self.popupClosed();
+        const callback = if (wanted) self.ln.popup_callback else null;
+        // A redraw that left the text before the caret unchanged asks the
+        // question the drawn list already answers, and the callback is not
+        // run again for it.
+        const query = self.queryHash();
+        const fresh = self.popup_query != null and self.popup_query.? == query;
+        if (callback == null or !fresh) self.freePopup();
         if (self.usesMultiLine()) {
             try self.refreshMultiLine();
         } else {
             try self.refreshSingleLine();
         }
         // The popup occupies rows below a horizontally scrolling input.
-        if (!self.history_navigation and !self.usesMultiLine() and !self.ln.mask_mode and !self.popupClosed()) {
-            if (self.ln.popup_callback) |callback| {
-                self.popup_items = try callback(self.ln.popup_context, self.allocator, self.ln.io, self.buf.items[0..self.pos]);
+        if (callback) |compute| {
+            if (!fresh) {
+                self.popup_items = try compute(self.ln.popup_context, self.allocator, self.ln.io, self.buf.items[0..self.pos]);
                 self.popup_selected = 0;
-                try self.drawPopup();
+                self.popup_query = query;
             }
+            try self.drawPopup();
         }
     }
 
@@ -1203,6 +1229,13 @@ fn testPopup(_: ?*anyopaque, allocator: Allocator, io: std.Io, input: []const u8
     return items;
 }
 
+/// `testPopup`, counting how often it was run.
+fn countingPopup(context: ?*anyopaque, allocator: Allocator, io: std.Io, input: []const u8) ![]@import("linenoise.zig").PopupItem {
+    const calls: *usize = @ptrCast(@alignCast(context.?));
+    calls.* += 1;
+    return testPopup(null, allocator, io, input);
+}
+
 test "a bottom anchored input is drawn on the last rows and asks for its height" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -1314,6 +1347,64 @@ test "a bottom anchored popup sits above the input and keeps its items while mov
     try state.editInsert("a");
     try std.testing.expectEqual(@as(usize, 2), state.popup_items.len);
     try std.testing.expect(state.popup_rows > 0);
+}
+
+test "an unchanged query keeps its candidates instead of computing them again" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const out = try tmp.dir.createFile(std.testing.io, "output", .{});
+    defer out.close(std.testing.io);
+
+    for ([_]bool{ false, true }) |bottom| {
+        var ln: Linenoise = .{
+            .allocator = allocator,
+            .io = std.testing.io,
+            .env = undefined,
+            .history = History.empty(allocator),
+            .bottom_anchor = bottom,
+            .popup_callback = countingPopup,
+        };
+        defer ln.deinit();
+        var calls: usize = 0;
+        ln.popup_context = &calls;
+        var state: LinenoiseState = .{
+            .allocator = allocator,
+            .ln = &ln,
+            .stdin = out,
+            .stdout = out,
+            .prompt = "> ",
+            .cols = 20,
+        };
+        defer state.buf.deinit(allocator);
+        defer state.deinitPopup();
+        try state.buf.appendSlice(allocator, "@");
+        state.pos = 1;
+        try state.refreshLine();
+        try std.testing.expectEqual(@as(usize, 1), calls);
+        try std.testing.expectEqual(@as(usize, 2), state.popup_items.len);
+
+        // A caret key that stays where it is, and a repaint between two
+        // edits, ask the question the drawn list already answers: the
+        // candidates are computed no second time and keep the highlight.
+        try state.movePopup(true);
+        try state.editMoveEnd();
+        try state.refreshLine();
+        try std.testing.expectEqual(@as(usize, 1), calls);
+        try std.testing.expectEqual(@as(usize, 2), state.popup_items.len);
+        try std.testing.expectEqual(@as(usize, 1), state.popup_selected);
+
+        // The caret moved to the start: the text before it is empty now, a
+        // different question with a different answer.
+        try state.editMoveHome();
+        try std.testing.expectEqual(@as(usize, 2), calls);
+        try std.testing.expectEqual(@as(usize, 2), state.popup_items.len);
+
+        // And typing at the caret asks again — the last time.
+        try state.editInsert("a");
+        try std.testing.expectEqual(@as(usize, 3), calls);
+        try std.testing.expectEqual(@as(usize, 2), state.popup_items.len);
+    }
 }
 
 test "a frame after the first is drawn without taking new memory" {
