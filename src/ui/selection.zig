@@ -44,6 +44,10 @@ pub fn offset(bytes: []const u8, cell: usize, after: bool) usize {
     return i;
 }
 
+/// The text of a selection as the screen showed it: styling and control
+/// characters are dropped and nothing else is. A copy is what was rendered —
+/// the renderer keeps glyphs out of the gutter (see `render.zig`), so there is
+/// no decoration to take back out here and none to mangle a diagram with.
 pub fn plain(a: std.mem.Allocator, bytes: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
@@ -69,11 +73,22 @@ test "mouse reports validate coordinates and distinguish drag and release" {
 }
 
 test "selection uses cells, preserves Unicode, and removes styling" {
-    const s = "\x1b[31m你é好\x1b[0m\n";
+    // The é is decomposed on purpose: its combining mark has a width of zero,
+    // which is what the cell mapping has to step over without splitting.
+    const s = "\x1b[31m\u{4f60}e\u{301}\u{597d}\x1b[0m\n";
     const start = offset(s, 1, false);
     const end = offset(s, 2, true);
     const p = try plain(std.testing.allocator, s[start..end]);
     defer std.testing.allocator.free(p);
-    try std.testing.expectEqualStrings("你é", p);
+    try std.testing.expectEqualStrings("\u{4f60}e\u{301}", p);
     try std.testing.expectEqual(@as(usize, 3), try std.unicode.utf8CountCodepoints(p));
+}
+
+test "a copy is the rendered text, line for line and space for space" {
+    // A code line as the renderer draws it — blank gutter, code with its own
+    // indentation — copies exactly as it stood on the screen.
+    const drawn = "    code\n        indented\n";
+    const p = try plain(std.testing.allocator, drawn);
+    defer std.testing.allocator.free(p);
+    try std.testing.expectEqualStrings("    code\n        indented\n", p);
 }

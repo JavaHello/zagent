@@ -1658,6 +1658,27 @@ test "a drag repaints while the pointer moves and never holds back the release" 
     try std.testing.expect(s.dirty);
 }
 
+test "a copy takes the log exactly as it was drawn" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(std.testing.io, "out", .{});
+    defer file.close(std.testing.io);
+    var s = Screen.init(a, std.testing.io, true);
+    s.out = file;
+    defer {
+        s.active = false;
+        s.deinit();
+    }
+    // A code line as the renderer draws it: blank gutter, code.
+    try s.transcript.appendSlice(a, "    code\n");
+    s.selection_end = s.transcript.items.len;
+    try s.copySelection();
+    // Everything the line drew is copied — the count the notice reports is
+    // the count that reaches the clipboard.
+    try std.testing.expectEqualStrings("已请求复制 9 个字符", s.notice[0..s.notice_len]);
+}
+
 test "tmux command failure reports failure without emitting a false success" {
     const a = std.testing.allocator;
     var env = std.process.Environ.Map.init(a);

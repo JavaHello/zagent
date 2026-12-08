@@ -34,9 +34,16 @@ const max_span_scan: usize = 2048;
 const max_quote_depth: u8 = 4;
 const max_list_depth: usize = 8;
 const max_inline_depth: u8 = 4;
-/// Columns of base indent applied to a fenced block, so the bar does not sit
+/// Columns of base indent applied to a fenced block, so the code does not sit
 /// flush against the left margin.
 const code_indent: usize = 2;
+
+/// Columns where a bar used to be drawn, before the copy it polluted decided
+/// the question: a glyph like `│` or `▏` is copied out of a terminal — tmux's
+/// copy-mode included — with the code around it, and a painted background
+/// reads as a white strip. The columns stay as blank space, so the layout is
+/// unchanged and what a copy carries is exactly what the screen shows.
+const bar_columns: usize = 2;
 
 /// Columns of base indent applied to a table, matching a fenced block's.
 const table_indent: usize = 2;
@@ -61,8 +68,6 @@ pub const Theme = struct {
     h3: Style = .{ .bold = true },
     h4: Style = .{ .bold = true, .dim = true },
     code_lang: Style = .{ .dim = true },
-    code_bar: Style = .{ .dim = true },
-    quote_bar: Style = .{ .dim = true },
     marker: Style = .{ .dim = true },
     link_text: Style = .{ .underline = true, .color = .cyan },
     link_url: Style = .{ .dim = true },
@@ -71,8 +76,6 @@ pub const Theme = struct {
 
     bullet_glyph: []const u8 = "\xe2\x80\xa2", // •
     rule_glyph: []const u8 = "\xe2\x94\x80", // ─
-    quote_bar_glyph: []const u8 = "\xe2\x94\x82 ", // │
-    code_bar_glyph: []const u8 = "\xe2\x96\x8f ", // ▏
 
     pub const default: Theme = .{};
 
@@ -116,9 +119,9 @@ const Prefix = struct {
     marker: []const u8 = "",
     marker_style: Style = .{},
 
-    fn width(self: Prefix, theme: Theme) usize {
-        var total: usize = @as(usize, self.quote_depth) * term.width(theme.quote_bar_glyph);
-        if (self.code_bar) total += term.width(theme.code_bar_glyph);
+    fn width(self: Prefix) usize {
+        var total: usize = @as(usize, self.quote_depth) * bar_columns;
+        if (self.code_bar) total += bar_columns;
         total += self.indent;
         if (self.marker.len > 0) total += term.width(self.marker) + 1;
         return total;
@@ -150,7 +153,7 @@ const Wrap = struct {
         self.cont = cont;
         // The one rule that implements "reflow only what is indented": a
         // paragraph has an empty prefix and is therefore left to the terminal.
-        self.allow_wrap = first.width(self.theme) > 0;
+        self.allow_wrap = first.width() > 0;
         self.line_index = 0;
         self.started = false;
         self.col = 0;
@@ -171,26 +174,20 @@ const Wrap = struct {
     }
 
     fn writePrefix(self: *Wrap, p: Prefix) !void {
+        // The quote gutters, the indent and the code block's own columns are
+        // all blank — see `bar_columns` — so the prefix is spaces and the
+        // order between them only decides how wide it is.
         var i: u8 = 0;
-        while (i < p.quote_depth) : (i += 1) {
-            try self.setStyle(self.theme.quote_bar);
-            try self.w.writeAll(self.theme.quote_bar_glyph);
-        }
-        // Indent before the bar: a fenced block nested in a list should have
-        // its bar to the right of the list's indentation, not the other way
-        // round. Width is a sum, so the order here does not affect it.
+        while (i < p.quote_depth) : (i += 1) try writeSpacesTo(self.w, bar_columns);
         try writeSpacesTo(self.w, p.indent);
-        if (p.code_bar) {
-            try self.setStyle(self.theme.code_bar);
-            try self.w.writeAll(self.theme.code_bar_glyph);
-        }
+        if (p.code_bar) try writeSpacesTo(self.w, bar_columns);
         try self.setStyle(.{});
         if (p.marker.len > 0) {
             try self.setStyle(p.marker_style);
             try self.w.writeAll(p.marker);
             try self.w.writeByte(' ');
         }
-        self.col = p.width(self.theme);
+        self.col = p.width();
     }
 
     fn ensureLine(self: *Wrap) !void {
@@ -987,7 +984,7 @@ pub const Renderer = struct {
         if (cols == 0) return self.tableProse(table);
 
         const indent = self.margin(.{ .quote_depth = table.quote_depth, .indent = table_indent });
-        fitColumns(widths[0..cols], self.wrap.width -| indent.width(self.theme));
+        fitColumns(widths[0..cols], self.wrap.width -| indent.width());
 
         try self.tableRowLine(table.rows[0], cols, widths[0..cols], aligns[0..cols], table.quote_depth, self.theme.table_header);
         try self.tableRule(cols, widths[0..cols], table.quote_depth);
@@ -1106,7 +1103,7 @@ pub const Renderer = struct {
         const prefix = self.margin(.{ .quote_depth = quote_depth });
         self.wrap.setup(prefix, prefix);
         const glyph_width = term.width(self.theme.rule_glyph);
-        const room = self.wrap.width -| prefix.width(self.theme);
+        const room = self.wrap.width -| prefix.width();
         try self.wrap.repeat(self.theme.rule, self.theme.rule_glyph, room / glyph_width);
         return self.wrap.finish();
     }
@@ -1151,7 +1148,7 @@ pub const Renderer = struct {
             .indent = code_indent,
         });
         self.wrap.setup(prefix, prefix);
-        self.wrap.allow_wrap = self.options.wrap_code and prefix.width(self.theme) > 0;
+        self.wrap.allow_wrap = self.options.wrap_code and prefix.width() > 0;
         // Start the line before flow sees whitespace: prose drops leading
         // spaces on an unstarted line, but code indentation is content.
         try self.wrap.ensureLine();
@@ -1573,7 +1570,7 @@ test "a document margin moves every line out, prefix and all" {
         .indent = 2,
     });
     try testing.expectEqualStrings(
-        "  Quiz\n\n  \xe2\x80\xa2 one two\n    three\n\n    zig\n    \xe2\x96\x8f code();\n",
+        "  Quiz\n\n  \xe2\x80\xa2 one two\n    three\n\n    zig\n      code();\n",
         aw.written(),
     );
 }
@@ -1593,9 +1590,9 @@ test "trailing spaces are never emitted" {
 
 // --- blocks -----------------------------------------------------------------
 
-test "a fence labels itself and bars every line" {
+test "a fence labels itself and indents every code line" {
     try expectPlain(
-        "  zig\n  \xe2\x96\x8f const x = 1;\n  \xe2\x96\x8f try foo();\n",
+        "  zig\n    const x = 1;\n    try foo();\n",
         "```zig\nconst x = 1;\ntry foo();\n```",
         80,
     );
@@ -1603,30 +1600,40 @@ test "a fence labels itself and bars every line" {
 
 test "a fence preserves leading spaces in code and character diagrams" {
     try expectPlain(
-        "  text\n  ▏ 创建协程\n  ▏                 ↓\n  ▏        ┌────────┼─────────┐\n  ▏        │        │         │\n",
+        "  text\n    创建协程\n                    ↓\n           ┌────────┼─────────┐\n           │        │         │\n",
         "```text\n创建协程\n                ↓\n       ┌────────┼─────────┐\n       │        │         │\n```",
         80,
     );
-    try expectPlain("  ▏     return x;\n", "```\n    return x;\n```", 80);
+    try expectPlain("        return x;\n", "```\n    return x;\n```", 80);
 }
 
 test "a fence body is not parsed as markdown" {
-    try expectPlain("  \xe2\x96\x8f **not bold**\n", "```\n**not bold**\n```", 80);
-    try expectPlain("  \xe2\x96\x8f # not a heading\n", "```\n# not a heading\n```", 80);
-    try expectPlain("  \xe2\x96\x8f - not a list\n", "```\n- not a list\n```", 80);
+    try expectPlain("    **not bold**\n", "```\n**not bold**\n```", 80);
+    try expectPlain("    # not a heading\n", "```\n# not a heading\n```", 80);
+    try expectPlain("    - not a list\n", "```\n- not a list\n```", 80);
 }
 
 test "an unclosed fence still renders its body" {
-    try expectPlain("  \xe2\x96\x8f a\n  \xe2\x96\x8f b\n", "```\na\nb", 80);
+    try expectPlain("    a\n    b\n", "```\na\nb", 80);
 }
 
 test "a tilde fence works too" {
-    try expectPlain("  \xe2\x96\x8f a\n", "~~~\na\n~~~", 80);
+    try expectPlain("    a\n", "~~~\na\n~~~", 80);
 }
 
-test "blockquotes bar every line, including wrapped continuations" {
-    try expectPlain("\xe2\x94\x82 a\n\xe2\x94\x82 b\n", "> a\n> b", 80);
-    try expectPlain("\xe2\x94\x82 a b\n\xe2\x94\x82 c\n", "> a b c", 6);
+test "blockquotes indent every line, including wrapped continuations" {
+    try expectPlain("  a\n  b\n", "> a\n> b", 80);
+    try expectPlain("  a b\n  c\n", "> a b c", 6);
+}
+
+test "the gutter carries no glyph for a copy to take" {
+    // tmux's copy-mode and a terminal's own selection both copy the pane's
+    // characters, so the gutter must not hold any: it is blank space, and a
+    // `│` or `▏` in a copy can only have come from content.
+    const out = try renderWith(testing.allocator, "```\ncode\n```\n\n> quoted", 80, false);
+    defer testing.allocator.free(out);
+    try testing.expect(std.mem.indexOf(u8, out, "\xe2\x94\x82") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "\xe2\x96\x8f") == null);
 }
 
 test "headings and rules are recognised" {
@@ -1696,12 +1703,12 @@ test "escape sequences in the input never reach the output" {
 }
 
 test "an escape inside a fence is stripped as well" {
-    try expectPlain("  \xe2\x96\x8f red\n", "```\n\x1b[31mred\x1b[0m\n```", 80);
+    try expectPlain("    red\n", "```\n\x1b[31mred\x1b[0m\n```", 80);
 }
 
 test "invalid utf-8 is escaped rather than emitted raw" {
     try expectPlain("ok \\xFF end\n", "ok \xff end", 80);
-    try expectPlain("  \xe2\x96\x8f a\\xFFb\n", "```\na\xffb\n```", 80);
+    try expectPlain("    a\\xFFb\n", "```\na\xffb\n```", 80);
 }
 
 test "other control bytes are escaped" {
@@ -1722,7 +1729,7 @@ test "empty and newline-only documents" {
 
 test "tabs expand to tab stops" {
     // A tab in a code line moves to the next multiple of four.
-    try expectPlain("  \xe2\x96\x8f a   b\n", "```\na\tb\n```", 80);
+    try expectPlain("    a   b\n", "```\na\tb\n```", 80);
 }
 
 test "deeply nested quotes do not run away" {
@@ -1777,8 +1784,6 @@ test "styled mode wraps a list item with the prefix styled" {
 
 /// `─`, so the expectations below stay readable next to the CJK text.
 const dash = "\xe2\x94\x80";
-/// `│`, the blockquote bar.
-const vbar = "\xe2\x94\x82";
 
 test "a table renders with a header rule and aligned columns" {
     try expectPlain(
@@ -1854,11 +1859,11 @@ test "a row with a missing cell stops there, and an extra cell is kept" {
     );
 }
 
-test "a table inside a blockquote keeps its bars" {
+test "a table inside a blockquote keeps its indent" {
     try expectPlain(
-        vbar ++ "   a  b\n" ++
-            vbar ++ "   " ++ dash ++ "  " ++ dash ++ "\n" ++
-            vbar ++ "   1  2\n",
+        "    a  b\n" ++
+            "    " ++ dash ++ "  " ++ dash ++ "\n" ++
+            "    1  2\n",
         "> | a | b |\n> | - | - |\n> | 1 | 2 |",
         80,
     );
@@ -1902,7 +1907,7 @@ test "a fence opened after a table body is not part of it" {
     defer testing.allocator.free(out);
     // The table rendered, and the fence after it rendered as a code block.
     try testing.expect(std.mem.indexOf(u8, out, dash) != null);
-    try testing.expect(std.mem.indexOf(u8, out, "\xe2\x96\x8f code") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "    code\n") != null);
 }
 
 test "a table survives being the last thing in the document" {
