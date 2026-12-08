@@ -419,6 +419,9 @@ fn buildPlan(
     removed: usize,
     mode: ?u32,
 ) error{OutOfMemory}!Plan {
+    // The content arrives owned and is handed on with the plan, so if either
+    // name cannot be copied the rebuilt file it holds goes back too.
+    errdefer if (content) |c| allocator.free(c);
     const owned_path = try allocator.dupe(u8, path);
     errdefer allocator.free(owned_path);
     const owned_old = if (old_path) |old| try allocator.dupe(u8, old) else null;
