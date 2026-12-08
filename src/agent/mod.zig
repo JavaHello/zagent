@@ -3665,6 +3665,11 @@ test "a picture a tool read becomes a user message of its own, after the batch" 
     const io = std.testing.io;
     const harness = try TestHarness.init(allocator, io);
     defer harness.deinit(allocator);
+    // The terminal note for the attached picture goes to stderr, and a test
+    // run over the build protocol keeps that stream: it would surface as
+    // output of the run step itself.
+    var silence = try Silence.init(io);
+    defer silence.deinit(io);
     const ctx: tools.Context = .{
         .io = io,
         .allocator = allocator,
@@ -3751,6 +3756,10 @@ test "a MiMo model is offered the audio and video tools by default" {
     const io = std.testing.io;
     const harness = try TestHarness.initWith(allocator, io, "mimo-vl-test");
     defer harness.deinit(allocator);
+    // The clip's terminal note is written to stderr; silence it for the same
+    // reason the other tests that note attachments do.
+    var silence = try Silence.init(io);
+    defer silence.deinit(io);
     for ([_][]const u8{ "read_image", "read_audio", "read_video" }) |name| {
         for (harness.agent.omit_names) |omitted| {
             try std.testing.expect(!std.mem.eql(u8, name, omitted));
