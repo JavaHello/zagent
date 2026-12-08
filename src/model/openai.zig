@@ -1938,7 +1938,10 @@ fn appendTurn(
     if (std.mem.eql(u8, message.role, "tool")) {
         const call_id = message.tool_call_id orelse return error.MissingCallId;
         const result = message.tool_result orelse return error.MissingToolResult;
-        const output = try search_tools.formatToolOutput(arena, result);
+        // The result was rendered for the model when it was recorded; only a
+        // message built without one is rendered here, into the request's own
+        // arena.
+        const output = message.tool_result_json orelse try search_tools.formatToolOutput(arena, result);
         try input.append(arena, .{ .output = .{ .call_id = call_id, .output = output } });
         return;
     }
@@ -2855,6 +2858,23 @@ test "Responses request uses typed items and flat non-strict function schemas" {
         try std.testing.expect(!tool.object.get("strict").?.bool);
     }
     try std.testing.expectEqualStrings("mcp__test__search", tools[tools.len - 1].object.get("name").?.string);
+}
+
+test "a tool result rendered with the message is sent as it stands" {
+    const a = std.testing.allocator;
+    // The rendering the message kept — plainly not what serializing the
+    // result below would produce — is what travels.
+    const rendered = "{\"output\":\"rendered once\",\"is_error\":false,\"exit_code\":null,\"timed_out\":false,\"termination\":null,\"ccr_id\":null}";
+    const messages = [_]Message{
+        .{ .role = "tool", .content = null, .reasoning_content = null, .tool_calls = null, .tool_call_id = "call_1", .tool_result = .{ .output = "raw output", .is_error = false }, .tool_result_json = rendered },
+    };
+    const encoded = try buildRequestWithToolSelection(a, "provider/model-name", &messages, 32, null, false, .{});
+    defer a.free(encoded);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, encoded, .{});
+    defer parsed.deinit();
+    const input = parsed.value.object.get("input").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), input.len);
+    try std.testing.expectEqualStrings(rendered, input[0].object.get("output").?.string);
 }
 
 test "Responses request escapes strings and rejects malformed replay" {

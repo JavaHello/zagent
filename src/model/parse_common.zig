@@ -217,6 +217,13 @@ pub const Message = struct {
     response_items: ?[]const u8 = null,
     /// Sole owner of tool output and execution metadata; content stays null.
     tool_result: ?ToolResult = null,
+    /// The tool result as the model takes it: `formatToolOutput` of
+    /// `tool_result`, rendered once when the message was recorded or read
+    /// back. Request building replays this instead of serializing and
+    /// escaping every past result again on every turn. No file carries it —
+    /// `jsonStringify` writes the stored schema only, and a message read
+    /// back renders its own copy.
+    tool_result_json: ?[]const u8 = null,
     /// The media attached to this message: the `[image: name]`, `[audio:
     /// name]` and `[video: name]` placeholders in `content` name them for the
     /// terminal, and this carries the bytes the protocols send. Only a user
@@ -226,9 +233,26 @@ pub const Message = struct {
     /// the key the session schema writes and reads.
     images: ?[]Media = null,
 
+    /// The stored schema and nothing more: `tool_result_json` is this
+    /// process's rendering, rebuilt when a message is read back, and no
+    /// snapshot or compression file grows by it.
+    pub fn jsonStringify(self: Message, jw: anytype) !void {
+        try jw.write(.{
+            .role = self.role,
+            .content = self.content,
+            .reasoning_content = self.reasoning_content,
+            .tool_calls = self.tool_calls,
+            .tool_call_id = self.tool_call_id,
+            .response_items = self.response_items,
+            .tool_result = self.tool_result,
+            .images = self.images,
+        });
+    }
+
     pub fn deinit(self: Message, allocator: std.mem.Allocator) void {
         if (self.content) |c| allocator.free(c);
         if (self.tool_result) |result| result.deinit(allocator);
+        if (self.tool_result_json) |rendered| allocator.free(rendered);
         if (self.images) |images| {
             for (images) |image| image.deinit(allocator);
             allocator.free(images);

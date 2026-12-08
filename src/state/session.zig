@@ -596,7 +596,10 @@ fn loadSource(io: std.Io, allocator: std.mem.Allocator, source: *std.json.Reader
             errdefer allocator.free(content);
             const id = try allocator.dupe(u8, call.id);
             errdefer allocator.free(id);
-            try messages.append(allocator, .{ .role = "tool", .content = null, .reasoning_content = null, .tool_calls = null, .tool_call_id = id, .tool_result = .{ .output = content, .is_error = true } });
+            const result: parse_common.ToolResult = .{ .output = content, .is_error = true };
+            const rendered = try parse_common.formatToolOutput(allocator, result);
+            errdefer allocator.free(rendered);
+            try messages.append(allocator, .{ .role = "tool", .content = null, .reasoning_content = null, .tool_calls = null, .tool_call_id = id, .tool_result = result, .tool_result_json = rendered });
         }
     }
     const plan = restored: {
@@ -697,6 +700,9 @@ fn readStoredMessage(source: *std.json.Reader, allocator: std.mem.Allocator, sca
         } else return error.UnknownField;
     }
     if (!role_seen or !content_seen or !reasoning_seen or !calls_seen or !call_id_seen or !items_seen or !result_seen) return error.MissingField;
+    // A tool result is rendered for the model as it is read back, the way a
+    // result recorded in this process is rendered when it arrives.
+    if (message.tool_result) |result| message.tool_result_json = try parse_common.formatToolOutput(allocator, result);
 }
 
 /// The images a message carries: null, or an array of the media type, the
@@ -1454,6 +1460,10 @@ test "session roundtrip retains tool calls, reasoning and the plan" {
     // The signal that ended a call is part of the status, so a restored
     // conversation still shows how it ended.
     try std.testing.expectEqualDeep(messages[2].tool_result, loaded.messages.items[2].tool_result);
+    // A tool result is rendered for the model as the snapshot is read back:
+    // requests replay it instead of serializing the result again.
+    try std.testing.expect(loaded.messages.items[1].tool_result_json != null);
+    try std.testing.expect(std.mem.indexOf(u8, loaded.messages.items[1].tool_result_json.?, "\"done\"") != null);
     try std.testing.expectEqual(@as(usize, 2), loaded.plan.steps.items.len);
     try std.testing.expectEqual(plan_mod.Status.in_progress, loaded.plan.steps.items[1].status);
     try std.testing.expectEqualStrings("half way", loaded.plan.steps.items[1].note.?);

@@ -899,10 +899,14 @@ pub const Agent = struct {
                 errdefer self.allocator.free(content);
                 const id = try self.allocator.dupe(u8, call.id);
                 errdefer self.allocator.free(id);
+                const result: tools.ToolResult = .{ .output = content, .is_error = true };
+                const rendered = try tools.formatToolOutput(self.allocator, result);
+                errdefer self.allocator.free(rendered);
                 try self.history.append(self.allocator, .{
                     .role = "tool",
                     .content = null,
-                    .tool_result = .{ .output = content, .is_error = true },
+                    .tool_result = result,
+                    .tool_result_json = rendered,
                     .tool_call_id = id,
                     .reasoning_content = null,
                     .tool_calls = null,
@@ -1954,6 +1958,9 @@ pub const Agent = struct {
             .tool_result = result,
         };
         errdefer message.deinit(self.allocator);
+        // Rendered for the model here, once: every request that replays this
+        // conversation reuses this instead of serializing the result again.
+        message.tool_result_json = try tools.formatToolOutput(self.allocator, result);
         message.tool_call_id = try self.allocator.dupe(u8, call_id);
         try self.history.append(self.allocator, message);
         self.checkpoint();

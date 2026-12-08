@@ -200,7 +200,10 @@ fn blocksFor(arena: std.mem.Allocator, message: openai.Message, thinking: bool, 
     if (std.mem.eql(u8, message.role, "tool")) {
         const id = message.tool_call_id orelse return blocks.items;
         const result = message.tool_result orelse return blocks.items;
-        const output = try search_tools.formatToolOutput(arena, result);
+        // The result was rendered for the model when it was recorded; only a
+        // message built without one is rendered here, into the request's own
+        // arena.
+        const output = message.tool_result_json orelse try search_tools.formatToolOutput(arena, result);
         try blocks.append(arena, try toolResultBlock(arena, id, output, result.is_error));
         return blocks.items;
     }
@@ -786,6 +789,31 @@ fn integer(value: ?std.json.Value) ?u64 {
     const held = value orelse return null;
     if (held != .integer or held.integer < 0) return null;
     return @intCast(held.integer);
+}
+
+test "a tool result rendered with the message is sent as it stands" {
+    const a = std.testing.allocator;
+    // The rendering the message kept — plainly not what serializing the
+    // result below would produce — is what travels.
+    const rendered = "{\"output\":\"rendered once\",\"is_error\":false,\"exit_code\":null,\"timed_out\":false,\"termination\":null,\"ccr_id\":null}";
+    const messages = [_]openai.Message{
+        .{ .role = "tool", .content = null, .reasoning_content = null, .tool_calls = null, .tool_call_id = "toolu_1", .tool_result = .{ .output = "raw output", .is_error = false }, .tool_result_json = rendered },
+    };
+    const body = try buildRequest(a, .{
+        .model = "claude-sonnet-4-5",
+        .max_tokens = 4096,
+        .messages = &messages,
+        .stream = false,
+    });
+    defer a.free(body);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+    defer parsed.deinit();
+    const out = parsed.value.object.get("messages").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), out.len);
+    const results = out[0].object.get("content").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), results.len);
+    try std.testing.expectEqualStrings(rendered, results[0].object.get("content").?.string);
 }
 
 test "a request hoists the system prompt, merges tool results and maps the tools" {
