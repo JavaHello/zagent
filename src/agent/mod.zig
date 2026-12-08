@@ -2431,18 +2431,42 @@ pub const Agent = struct {
         defer body.deinit();
         try sanitize.writeSanitized(&body.writer, content[0..preview_len]);
         if (content.len > preview_len) try body.writer.writeAll("...");
-        var aw: std.Io.Writer.Allocating = .init(self.allocator);
-        defer aw.deinit();
+        // Drawn straight to the line it is read on, through a fixed buffer
+        // rather than assembled whole and copied once more on its way out: a
+        // delegated report is shown whole, and holding one three times over on
+        // its way to a terminal is worth avoiding. The sanitized body is the
+        // one copy the drawing keeps — the block writer and the markdown
+        // renderer both read their input whole.
+        var buf: [8192]u8 = undefined;
+        if (self.screen) |screen| {
+            if (screen.isActive()) {
+                var log_writer = screen.logWriter(&buf);
+                // A preview is a diagnostic: a terminal that will not take it
+                // is no reason to end the turn.
+                self.writePreview(&log_writer.writer, body.written(), status, delegated) catch {};
+                log_writer.writer.flush() catch {};
+                return;
+            }
+        }
+        var file_writer = std.Io.File.stderr().writerStreaming(self.io, &buf);
+        self.writePreview(&file_writer.interface, body.written(), status, delegated) catch {};
+        file_writer.interface.flush() catch {};
+    }
+
+    /// The drawing half of `previewToolResult`, for a writer that already knows
+    /// where the line goes. A delegated report is the one body shown rendered —
+    /// it reads as a document of its own — and only when the conversation
+    /// renders markdown at all.
+    fn writePreview(self: *Agent, w: *std.Io.Writer, body: []const u8, status: tools.ToolResult, delegated: bool) !void {
         if (delegated and self.render_markdown) {
-            try writeResultPreview(&aw.writer, "", status);
-            try render.render(&aw.writer, body.written(), .{
+            try writeResultPreview(w, "", status);
+            try render.render(w, body, .{
                 .width = term.usableWidth(term.columns(std.Io.File.stderr())),
                 .indent = layout.after_glyph.len,
             });
         } else {
-            try writeResultPreview(&aw.writer, body.written(), status);
+            try writeResultPreview(w, body, status);
         }
-        self.emitBestEffort(std.Io.File.stderr(), "{s}", .{aw.written()});
     }
 
     /// Print the model's answer: rendered for a terminal, raw otherwise.
