@@ -52,13 +52,15 @@ pub const Response = struct {
     /// redirect led to.
     url: []u8,
     status: std.http.Status,
-    /// The server's phrase for the status, or the one std has for it.
-    reason: []const u8,
+    /// The server's phrase for the status, or the one std has for it. Empty
+    /// until the copies are made; an empty field frees as a no-op, so a half
+    /// built answer can be deinitialized at any point.
+    reason: []const u8 = &.{},
     /// The media type of the body, lowercased and without its parameters; empty
     /// when the server named none.
-    content_type: []const u8,
+    content_type: []const u8 = &.{},
     /// The body; empty when the server sent none.
-    body: []u8,
+    body: []const u8 = &.{},
     /// Whether the body was cut at the request's limit.
     truncated: bool = false,
 
@@ -272,11 +274,15 @@ fn answer(
         .allocator = allocator,
         .url = try allocator.dupe(u8, url),
         .status = head.status,
-        .reason = try allocator.dupe(u8, reason),
-        .content_type = try mediaType(allocator, head.content_type),
-        .body = try allocator.dupe(u8, ""),
     };
+    // The fields are copied one after the other, so a failure half way leaves
+    // an answer that is only half filled — but every field still empty frees
+    // as a no-op, and this frees whatever was taken before the failure. It
+    // does not cover the body read below: that is answered as a failure rather
+    // than returned as an error, and frees the copies itself.
     errdefer result.deinit();
+    result.reason = try allocator.dupe(u8, reason);
+    result.content_type = try mediaType(allocator, head.content_type);
 
     const has_body = responseHasBody(response);
     if (!has_body) {
@@ -284,13 +290,13 @@ fn answer(
         // response whose framing never ends. Closing the connection instead
         // costs nothing: this connection is not reused.
         if (response.request.connection) |connection| connection.closing = true;
-    }
-
-    if (has_body) {
-        const body = readResponseBody(allocator, response, request.max_body_bytes) catch |err| return .{
-            .failure = .{ .step = if (err == error.UnsupportedCompressionMethod) .compression else .body, .reason = err },
+    } else {
+        const body = readResponseBody(allocator, response, request.max_body_bytes) catch |err| {
+            result.deinit();
+            return .{
+                .failure = .{ .step = if (err == error.UnsupportedCompressionMethod) .compression else .body, .reason = err },
+            };
         };
-        allocator.free(result.body);
         result.body = body.text;
         result.truncated = body.truncated;
     }
