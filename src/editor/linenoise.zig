@@ -8,6 +8,7 @@ const ArrayList = std.ArrayList;
 const File = std.Io.File;
 
 const LinenoiseState = @import("state.zig").LinenoiseState;
+const Scratch = @import("state.zig").Scratch;
 pub const History = @import("history.zig").History;
 const term = @import("term.zig");
 const isUnsupportedTerm = term.isUnsupportedTerm;
@@ -703,6 +704,10 @@ pub const Linenoise = struct {
     /// Direction (up) and whether to scroll a page rather than wheel lines.
     scroll_callback: ?*const fn (?*anyopaque, bool, bool) anyerror!void = null,
     mouse_callback: ?*const fn (?*anyopaque, []const u8) anyerror!void = null,
+    /// What drawing runs on, reused across every frame — see `Scratch` in
+    /// state.zig. Kept here rather than on the one edit so the buffers are
+    /// taken once for the session instead of once per prompt line.
+    scratch: Scratch = .{},
     /// The line being edited when Ctrl-Z suspended it, restored and freed by
     /// the next `linenoise` call.
     pending_input: ?[]u8 = null,
@@ -805,6 +810,7 @@ pub const Linenoise = struct {
     /// Free all resources occupied by this struct
     pub fn deinit(self: *Self) void {
         self.history.deinit();
+        self.scratch.deinit();
         if (self.pending_input) |pending| self.allocator.free(pending);
     }
 

@@ -36,6 +36,47 @@ fn calculateStartOrEnd(comptime mode: StartOrEnd, buf: []const u8, avail_space: 
     };
 }
 
+/// What drawing runs on, reused across frames instead of being made anew for
+/// each — one key or tick drew up to four fresh `Allocating` buffers before
+/// this, every one of them freed again before the next key. Nothing kept here
+/// outlives the call that fills it: all of it is written out to the terminal
+/// before a buffer is cleared again, so `clearRetainingCapacity` between
+/// frames is free once a frame has settled at its size.
+pub const Scratch = struct {
+    /// The allocator the buffers were taken from, null until the first draw.
+    taken: ?Allocator = null,
+    /// The frame published to the terminal in one write: erasures, popup,
+    /// input rows and the cursor position.
+    frame: std.Io.Writer.Allocating = undefined,
+    /// The input rows one draw lays out, joined by line breaks.
+    rows: std.Io.Writer.Allocating = undefined,
+    ready: bool = false,
+
+    /// Take the buffers from `allocator`, unless they are already taken:
+    /// every draw of one session runs on one allocator, so this is a no-op
+    /// from the second call on.
+    pub fn use(self: *Scratch, allocator: Allocator) void {
+        if (self.ready) {
+            const taken = self.taken.?;
+            if (taken.ptr == allocator.ptr and taken.vtable == allocator.vtable) return;
+            self.deinit();
+        }
+        self.* = .{
+            .taken = allocator,
+            .frame = .init(allocator),
+            .rows = .init(allocator),
+            .ready = true,
+        };
+    }
+
+    pub fn deinit(self: *Scratch) void {
+        if (!self.ready) return;
+        self.frame.deinit();
+        self.rows.deinit();
+        self.* = .{};
+    }
+};
+
 pub const LinenoiseState = struct {
     allocator: Allocator,
     ln: *Linenoise,
@@ -95,12 +136,13 @@ pub const LinenoiseState = struct {
             return;
         }
         if (self.popup_rows == 0) return;
-        var aw: std.Io.Writer.Allocating = .init(self.allocator);
-        defer aw.deinit();
-        try aw.writer.writeAll(ansi.SAVE_CURSOR);
-        for (0..self.popup_rows) |_| try aw.writer.writeAll("\r\n" ++ ansi.CLEAR_LINE);
-        try aw.writer.writeAll(ansi.RESTORE_CURSOR);
-        try self.stdout.writeStreamingAll(self.ln.io, aw.written());
+        self.ln.scratch.use(self.allocator);
+        const frame = &self.ln.scratch.frame;
+        frame.clearRetainingCapacity();
+        try frame.writer.writeAll(ansi.SAVE_CURSOR);
+        for (0..self.popup_rows) |_| try frame.writer.writeAll("\r\n" ++ ansi.CLEAR_LINE);
+        try frame.writer.writeAll(ansi.RESTORE_CURSOR);
+        try self.stdout.writeStreamingAll(self.ln.io, frame.written());
         self.popup_rows = 0;
     }
 
@@ -126,24 +168,25 @@ pub const LinenoiseState = struct {
         if (self.popup_items.len == 0) return;
         const visible = @min(self.popup_items.len, 6);
         const first = @min(self.popup_selected -| (visible / 2), self.popup_items.len - visible);
-        var aw: std.Io.Writer.Allocating = .init(self.allocator);
-        defer aw.deinit();
+        self.ln.scratch.use(self.allocator);
+        const frame = &self.ln.scratch.frame;
+        frame.clearRetainingCapacity();
         for (first..first + visible) |index| {
-            try aw.writer.writeAll("\r\n" ++ ansi.CLEAR_LINE);
+            try frame.writer.writeAll("\r\n" ++ ansi.CLEAR_LINE);
             const selected = index == self.popup_selected;
-            if (selected) try aw.writer.writeAll(ansi.BOLD_CYAN);
+            if (selected) try frame.writer.writeAll(ansi.BOLD_CYAN);
             var remaining = self.cols -| 1;
-            try popupText(&aw.writer, if (selected) " > " else "   ", &remaining);
-            try popupText(&aw.writer, self.popup_items[index].label, &remaining);
-            try popupText(&aw.writer, "  ", &remaining);
-            try popupText(&aw.writer, self.popup_items[index].description, &remaining);
-            try aw.writer.writeAll(ansi.RESET);
+            try popupText(&frame.writer, if (selected) " > " else "   ", &remaining);
+            try popupText(&frame.writer, self.popup_items[index].label, &remaining);
+            try popupText(&frame.writer, "  ", &remaining);
+            try popupText(&frame.writer, self.popup_items[index].description, &remaining);
+            try frame.writer.writeAll(ansi.RESET);
         }
-        try aw.writer.writeAll("\r\n" ++ ansi.CLEAR_LINE);
+        try frame.writer.writeAll("\r\n" ++ ansi.CLEAR_LINE);
         var remaining = self.cols -| 1;
-        try popupText(&aw.writer, " ↑/↓ select · Tab/Enter insert · Esc close", &remaining);
-        try aw.writer.print(ansi.CURSOR_UP ++ "\r", .{visible + 1});
-        try self.stdout.writeStreamingAll(self.ln.io, aw.written());
+        try popupText(&frame.writer, " ↑/↓ select · Tab/Enter insert · Esc close", &remaining);
+        try frame.writer.print(ansi.CURSOR_UP ++ "\r", .{visible + 1});
+        try self.stdout.writeStreamingAll(self.ln.io, frame.written());
         self.popup_rows = visible + 1;
         // Redraw the input after relative movement, including when the popup
         // scrolled at the bottom of the terminal.
@@ -473,8 +516,9 @@ pub const LinenoiseState = struct {
     }
 
     fn refreshMultiLine(self: *Self) !void {
-        var aw: std.Io.Writer.Allocating = .init(self.allocator);
-        defer aw.deinit();
+        self.ln.scratch.use(self.allocator);
+        const aw = &self.ln.scratch.frame;
+        aw.clearRetainingCapacity();
         const writer = &aw.writer;
         if (self.cursor_row > 0) try writer.print(ansi.CURSOR_UP, .{self.cursor_row});
         try writer.writeAll("\r");
@@ -488,8 +532,8 @@ pub const LinenoiseState = struct {
         // not move above the terminal screen.
         const columns = @max(self.cols -| 1, 2);
         const height = @max(term.getRows(self.stdout) -| 2, 1);
-        var rows: std.Io.Writer.Allocating = .init(self.allocator);
-        defer rows.deinit();
+        const rows = &self.ln.scratch.rows;
+        rows.clearRetainingCapacity();
         var start = self.viewport_start;
         var drawn = try self.drawRows(&rows.writer, columns, height, start);
         // Which rows are shown is decided by the cursor, and the cursor is what
@@ -544,23 +588,14 @@ pub const LinenoiseState = struct {
         };
     }
 
-    /// Lay the input out into display rows and note where the cursor lands.
-    const BottomLayout = struct {
-        bytes: std.Io.Writer.Allocating,
-        cursor: Position,
-        total_rows: usize,
-    };
-
-    fn bottomLayout(self: *Self) !BottomLayout {
-        var layout: std.Io.Writer.Allocating = .init(self.allocator);
-        errdefer layout.deinit();
-        const columns = @max(self.cols -| 1, 2);
-        var position: Position = .{ .col = width(self.prompt) };
-        try layout.writer.writeAll(self.prompt);
-        try writeInput(&layout.writer, self.buf.items[0..self.pos], &position, columns, self.ln.mask_mode, null);
-        const cursor = position;
-        try writeInput(&layout.writer, self.buf.items[self.pos..], &position, columns, self.ln.mask_mode, null);
-        return .{ .bytes = layout, .cursor = cursor, .total_rows = position.row + 1 };
+    /// Where the cursor lands and how many rows the input needs, without
+    /// writing the rows themselves: which of them a frame shows is decided by
+    /// this. The walk cannot be skipped — where a row ends depends on the
+    /// widths of everything before it — but a view that shows nothing keeps
+    /// what nobody sees out of every buffer.
+    fn measure(self: *Self, columns: usize) !Drawn {
+        var discarding: std.Io.Writer.Discarding = .init(&.{});
+        return self.drawRows(&discarding.writer, columns, 0, 0);
     }
 
     /// Draw the editor anchored to the bottom of the screen.
@@ -580,10 +615,13 @@ pub const LinenoiseState = struct {
             self.popup_rows = 0;
         }
 
-        var layout = try self.bottomLayout();
-        defer layout.bytes.deinit();
-        const cursor = layout.cursor;
-        const total_rows = layout.total_rows;
+        // The layout decides where the cursor lands and how many rows the
+        // input needs, and only those decide the viewport: measure first,
+        // then draw just the rows the viewport shows.
+        const columns = @max(self.cols -| 1, 2);
+        const measurement = try self.measure(columns);
+        const cursor = measurement.cursor;
+        const total_rows = measurement.total_rows;
 
         // The popup only appears above a single, unwrapped line, as inline.
         if (recompute_popup and !self.history_navigation and !self.ln.mask_mode and total_rows == 1 and !self.popupClosed()) {
@@ -605,6 +643,14 @@ pub const LinenoiseState = struct {
         self.viewport_start = @min(self.viewport_start, total_rows -| visible);
         const cursor_row = cursor.row - self.viewport_start;
 
+        // Only the rows the viewport shows are drawn: the walk lays out every
+        // row — where a shown row ends depends on the widths of all before it
+        // — but none of the hidden ones is copied into a buffer.
+        self.ln.scratch.use(self.allocator);
+        const rendered = &self.ln.scratch.rows;
+        rendered.clearRetainingCapacity();
+        _ = try self.drawRows(&rendered.writer, columns, visible, self.viewport_start);
+
         const reserved = visible + popup_visible;
         // Hide before the layout callback can move into the log/status area,
         // and only show again once the input cursor is in its final position.
@@ -618,8 +664,8 @@ pub const LinenoiseState = struct {
         self.force_repaint = false;
         const input_top = rows - reserved + 1;
 
-        var aw: std.Io.Writer.Allocating = .init(self.allocator);
-        defer aw.deinit();
+        const aw = &self.ln.scratch.frame;
+        aw.clearRetainingCapacity();
         const writer = &aw.writer;
 
         if (popup_visible > 0) {
@@ -644,16 +690,13 @@ pub const LinenoiseState = struct {
             self.popup_rows = popup_visible;
         }
 
-        var lines = std.mem.splitSequence(u8, layout.bytes.written(), "\r\n");
+        // Every line the draw wrote is one row the viewport shows, in order.
+        var lines = std.mem.splitSequence(u8, rendered.written(), "\r\n");
         var row: usize = 0;
-        var drawn: usize = 0;
         while (lines.next()) |line| : (row += 1) {
-            if (row < self.viewport_start) continue;
-            if (drawn == visible) break;
-            try writer.print(ansi.ROW_START, .{input_top + popup_visible + drawn});
+            try writer.print(ansi.ROW_START, .{input_top + popup_visible + row});
             try writer.writeAll(line);
             try writer.writeAll(ansi.CLEAR_LINE_END);
-            drawn += 1;
         }
         try writer.print(ansi.CURSOR_POSITION, .{
             input_top + popup_visible + cursor_row,
@@ -1271,6 +1314,59 @@ test "a bottom anchored popup sits above the input and keeps its items while mov
     try state.editInsert("a");
     try std.testing.expectEqual(@as(usize, 2), state.popup_items.len);
     try std.testing.expect(state.popup_rows > 0);
+}
+
+test "a frame after the first is drawn without taking new memory" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const out = try tmp.dir.createFile(std.testing.io, "output", .{});
+    defer out.close(std.testing.io);
+    // The buffers a draw needs are taken once and cleared between frames, so
+    // making every further allocation fail is how the next frames prove they
+    // take none — the per-key copy of the whole input was one of the things
+    // taken before.
+    var failing = std.testing.FailingAllocator.init(allocator, .{});
+    const heap = failing.allocator();
+    var ln: Linenoise = .{
+        .allocator = heap,
+        .io = std.testing.io,
+        .env = undefined,
+        .history = History.empty(heap),
+        .multiline_mode = true,
+        .bottom_anchor = true,
+    };
+    defer ln.deinit();
+    var state: LinenoiseState = .{
+        .allocator = heap,
+        .ln = &ln,
+        .stdin = out,
+        .stdout = out,
+        .prompt = "> ",
+        .cols = 20,
+    };
+    defer state.buf.deinit(heap);
+    // More rows than the viewport holds, so what is drawn is a screenful of a
+    // large input rather than all of it.
+    var marker: [16]u8 = undefined;
+    for (0..30) |i| {
+        const line = try std.fmt.bufPrint(&marker, "row-{d:0>2}\n", .{i});
+        try state.buf.appendSlice(heap, line);
+    }
+    state.pos = state.buf.items.len;
+
+    try state.refreshLine();
+    failing.fail_index = failing.alloc_index;
+    failing.resize_fail_index = failing.resize_index;
+    try state.refreshLine();
+    try state.editMoveVertical(false);
+
+    // Only the rows the viewport shows are written: the first rows of the
+    // input never reach the terminal.
+    const written = try tmp.dir.readFileAlloc(std.testing.io, "output", allocator, .limited(1 << 20));
+    defer allocator.free(written);
+    try std.testing.expect(std.mem.indexOf(u8, written, "row-29") != null);
+    try std.testing.expect(std.mem.indexOf(u8, written, "row-00") == null);
 }
 
 test "only the rows the viewport shows are written, and they are the rows a full layout holds" {
