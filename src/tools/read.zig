@@ -180,7 +180,8 @@ fn run(ctx: tool.Context, arguments: []const u8) !ToolResult {
     // copy is folded away here, where the page that was asked for and the
     // history it repeats are both at hand. The page comes from what this call
     // already parsed: the arguments are one document and are read once.
-    defer ctx.allocator.free(result.output);
+    // The fold takes the page's own buffer over rather than copying it, so a
+    // read nothing repeats is handed on exactly as it was read.
     return .{
         .output = try deduplicateKeyed(ctx.allocator, history(ctx), .{ .path = path, .page = page }, result.output),
         .is_error = false,
@@ -203,18 +204,19 @@ const duplicate_marker = "[Duplicate read omitted: same path, page and content S
 /// treat a marker as a cache hit: once the original result is gone, the model
 /// must receive the contents again rather than a reference to a missing
 /// message. The returned string is owned by the caller, just like a normal
-/// tool result, and `content` stays the caller's.
+/// tool result, and `content` stays the caller's — which is why the fold
+/// below is handed a copy of its own to take over.
 pub fn deduplicateReadResult(
     allocator: std.mem.Allocator,
     messages: []const parse_common.Message,
     arguments: []const u8,
     content: []const u8,
-) ![]u8 {
+) ![]const u8 {
     // The call's arguments are read once, and the tree that reading made is
     // what the key below borrows from for as long as it is needed.
     const key = (try parseKey(allocator, arguments)) orelse return allocator.dupe(u8, content);
     defer key.deinit();
-    return deduplicateKeyed(allocator, messages, key.key, content);
+    return deduplicateKeyed(allocator, messages, key.key, try allocator.dupe(u8, content));
 }
 
 /// What makes two reads the same page: the file a call named, exactly as its
@@ -272,13 +274,16 @@ fn parseKey(allocator: std.mem.Allocator, arguments: []const u8) !?ParsedKey {
 }
 
 /// Fold `content` into the marker of the earlier result it repeats, when it
-/// repeats one: `key` is the page this call asked for.
+/// repeats one: `key` is the page this call asked for. The buffer is taken
+/// over whole: what comes back is either that same buffer or the smaller
+/// marker standing in for it, and on the way out nothing is copied.
 fn deduplicateKeyed(
     allocator: std.mem.Allocator,
     messages: []const parse_common.Message,
     key: Key,
     content: []const u8,
-) ![]u8 {
+) ![]const u8 {
+    errdefer allocator.free(content);
     for (messages, 0..) |message, index| {
         if (!std.mem.eql(u8, message.role, "tool")) continue;
         const id = message.tool_call_id orelse continue;
@@ -306,15 +311,21 @@ fn deduplicateKeyed(
                     var content_digest: [32]u8 = undefined;
                     std.crypto.hash.sha2.Sha256.hash(content, &content_digest, .{});
                     const marker = try std.fmt.allocPrint(allocator, duplicate_marker, .{ std.fmt.bytesToHex(content_digest, .lower), id });
-                    if (marker.len < content.len) return marker;
+                    // The marker only stands in when it is the smaller of
+                    // the two; a page it would not shrink is kept as it
+                    // stands rather than copied onto itself.
+                    if (marker.len < content.len) {
+                        allocator.free(content);
+                        return marker;
+                    }
                     allocator.free(marker);
-                    return allocator.dupe(u8, content);
+                    return content;
                 }
                 break :scan;
             }
         }
     }
-    return allocator.dupe(u8, content);
+    return content;
 }
 
 /// How much one page of a read may hold. A read with no limit is bounded
@@ -415,23 +426,23 @@ pub fn readFilePageCapped(io: std.Io, allocator: std.mem.Allocator, path: []cons
         // A line the cap cut is the one loss a page cannot cover: its
         // remainder is not a line any offset names. Said in so many words,
         // and the page after names the line that follows.
-        const trimmed = std.mem.trimEnd(u8, body.items, "\n");
+        //
+        // The note is appended to the page's own buffer rather than printed
+        // around a copy of it: the marker is small and the page may be a
+        // whole budget of bytes, which no note about truncation justifies
+        // copying.
+        body.items.len = std.mem.trimEnd(u8, body.items, "\n").len;
         if (resumes_at) |next| {
-            return .{
-                .output = try std.fmt.allocPrint(allocator, "{s}\n[Output truncated: line {d} is longer than {d} bytes and its remainder cannot be paged; continue with offset={d} (1-based line number).]", .{ trimmed, cut_line, line_bytes, next }),
-                .is_error = false,
-            };
+            try body.print(allocator, "\n[Output truncated: line {d} is longer than {d} bytes and its remainder cannot be paged; continue with offset={d} (1-based line number).]", .{ cut_line, line_bytes, next });
+        } else {
+            try body.print(allocator, "\n[Output truncated: line {d} is longer than {d} bytes and its remainder cannot be paged.]", .{ cut_line, line_bytes });
         }
-        return .{
-            .output = try std.fmt.allocPrint(allocator, "{s}\n[Output truncated: line {d} is longer than {d} bytes and its remainder cannot be paged.]", .{ trimmed, cut_line, line_bytes }),
-            .is_error = false,
-        };
+        return .{ .output = try body.toOwnedSlice(allocator), .is_error = false };
     }
     if (resumes_at) |next| {
-        return .{
-            .output = try std.fmt.allocPrint(allocator, "{s}\n[Output truncated; continue with offset={d} (1-based line number).]", .{ std.mem.trimEnd(u8, body.items, "\n"), next }),
-            .is_error = false,
-        };
+        body.items.len = std.mem.trimEnd(u8, body.items, "\n").len;
+        try body.print(allocator, "\n[Output truncated; continue with offset={d} (1-based line number).]", .{next});
+        return .{ .output = try body.toOwnedSlice(allocator), .is_error = false };
     }
     // The page is handed over as it stands: the list's own buffer is the
     // output, not a copy of it.
