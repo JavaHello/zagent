@@ -3,17 +3,43 @@ const std = @import("std");
 const term = @import("term.zig");
 const vt = @import("../util/terminal/ansi.zig");
 
-pub const Mouse = struct { button: usize, x: usize, y: usize, release: bool };
+/// One SGR mouse report with its button code taken apart. xterm's encoding
+/// packs everything into that one number: the low two bits are the button
+/// (0 left, 1 middle, 2 right, 3 none), and the bits above say what happened
+/// and what was held — 4 Shift, 8 Alt, 16 Ctrl, 32 motion, 64 wheel. Every
+/// terminal that reports the mouse speaks this, so the keys a selection cares
+/// about are read from it rather than guessed at.
+pub const Mouse = struct {
+    button: usize,
+    x: usize,
+    y: usize,
+    release: bool,
+    motion: bool,
+    wheel: bool,
+    shift: bool,
+    alt: bool,
+    ctrl: bool,
+};
 pub fn parse(report: []const u8) ?Mouse {
     if (report.len < 6) return null;
     const last = report[report.len - 1];
     if (last != 'M' and last != 'm') return null;
     var parts = std.mem.splitScalar(u8, report[0 .. report.len - 1], ';');
-    const button = std.fmt.parseInt(usize, parts.next() orelse return null, 10) catch return null;
+    const code = std.fmt.parseInt(usize, parts.next() orelse return null, 10) catch return null;
     const x = std.fmt.parseInt(usize, parts.next() orelse return null, 10) catch return null;
     const y = std.fmt.parseInt(usize, parts.next() orelse return null, 10) catch return null;
     if (parts.next() != null or x == 0 or y == 0) return null;
-    return .{ .button = button, .x = x, .y = y, .release = last == 'm' };
+    return .{
+        .button = code & 3,
+        .x = x,
+        .y = y,
+        .release = last == 'm',
+        .motion = code & 32 != 0,
+        .wheel = code & 64 != 0,
+        .shift = code & 4 != 0,
+        .alt = code & 8 != 0,
+        .ctrl = code & 16 != 0,
+    };
 }
 
 /// Offset at a cell; `after` includes the glyph under the pointer.
@@ -66,10 +92,24 @@ pub fn plain(a: std.mem.Allocator, bytes: []const u8) ![]u8 {
 }
 
 test "mouse reports validate coordinates and distinguish drag and release" {
-    try std.testing.expectEqual(@as(usize, 32), parse("32;10;20M").?.button);
+    const drag = parse("32;10;20M").?;
+    try std.testing.expectEqual(@as(usize, 0), drag.button);
+    try std.testing.expect(drag.motion);
     try std.testing.expect(parse("0;10;20m").?.release);
     for ([_][]const u8{ "0;0;1M", "0;1;2;3M", "0;1;2X", "bad" }) |s|
         try std.testing.expect(parse(s) == null);
+}
+
+test "the button code carries its modifiers apart from the button" {
+    // 32 motion + 4 Shift, and the button bits still say left.
+    const held = parse("36;10;20M").?;
+    try std.testing.expectEqual(@as(usize, 0), held.button);
+    try std.testing.expect(held.shift and held.motion);
+    try std.testing.expect(parse("4;10;20M").?.shift);
+    try std.testing.expect(parse("8;10;20M").?.alt);
+    try std.testing.expect(parse("16;10;20M").?.ctrl);
+    try std.testing.expect(parse("64;10;20M").?.wheel);
+    try std.testing.expect(!parse("0;10;20M").?.shift);
 }
 
 test "selection uses cells, preserves Unicode, and removes styling" {

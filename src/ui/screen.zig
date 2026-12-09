@@ -183,6 +183,11 @@ pub const Screen = struct {
     selection_start: usize = 0,
     selection_end: usize = 0,
     dragging: bool = false,
+    /// The last cell the pointer was reported over. A scroll while the button
+    /// is still down moves rows under a pointer that has not moved, and the
+    /// selection's far end follows it onto the rows that arrive.
+    pointer_x: usize = 1,
+    pointer_y: usize = 1,
     /// When the drag last repainted the viewport, so a flood of motion reports
     /// cannot ask for more frames than the screen can show.
     drag_drawn_at: ?std.Io.Timestamp = null,
@@ -190,37 +195,77 @@ pub const Screen = struct {
     notice_len: usize = 0,
     notice_started: ?std.Io.Timestamp = null,
 
-    pub fn mouse(self: *Screen, report: []const u8) !void {
-        if (!self.active) return;
-        const m = selection.parse(report) orelse return;
-        // Only unmodified left-button presses, drags and releases select.
-        if (m.button != 0 and m.button != 32) return;
-        if (m.y > self.logBottom() and !self.dragging) return;
+    /// The transcript bytes a cell of the log area covers: where the glyph
+    /// under the pointer begins and where it ends, so a selection always takes
+    /// whole glyphs.
+    const Cell = struct { start: usize, end: usize };
+
+    fn cellAt(self: *Screen, x: usize, y: usize) !Cell {
         const rows = try self.logRows();
         const end_row = self.followEnd(rows) -| @min(self.scroll_rows, self.scrollLimit(rows));
         const first = end_row -| self.logBottom();
-        const row = @min(first + @min(m.y, self.logBottom()) - 1, @min(end_row, rows.len) -| 1);
+        const row = @min(first + @min(y, self.logBottom()) - 1, @min(end_row, rows.len) -| 1);
         const begin = rows[row];
         const end = if (row + 1 < rows.len) rows[row + 1] else self.transcript.items.len;
         const line = self.transcript.items[begin..end];
-        const point = begin + selection.offset(line, m.x - 1, false);
-        const point_end = begin + selection.offset(line, m.x - 1, true);
-        if (!m.release and m.button == 0) {
-            self.anchor = point;
-            self.anchor_end = point_end;
-            self.selection_start = point;
-            self.selection_end = point;
+        return .{
+            .start = begin + selection.offset(line, x - 1, false),
+            .end = begin + selection.offset(line, x - 1, true),
+        };
+    }
+
+    /// Grow the selection to span the anchor and the cell, whichever side of
+    /// the anchor the pointer has landed on. Says whether anything moved.
+    fn grow(self: *Screen, anchor: usize, anchor_end: usize, cell: Cell) bool {
+        const start = @min(anchor, cell.start);
+        const stop = @max(anchor_end, cell.end);
+        const moved = start != self.selection_start or stop != self.selection_end;
+        self.selection_start = start;
+        self.selection_end = stop;
+        return moved;
+    }
+
+    pub fn mouse(self: *Screen, report: []const u8) !void {
+        if (!self.active) return;
+        const m = selection.parse(report) orelse return;
+        // Only the left button selects — its presses, drags and releases. A
+        // wheel belongs to `scroll`, and Alt/Ctrl select nothing, though a
+        // drag already under way goes on whatever the pointer carries, so
+        // pressing a key mid-drag cannot strand it.
+        if (m.wheel or m.button != 0) return;
+        const press = !m.release and !m.motion;
+        if (press and (m.alt or m.ctrl)) return;
+        if (m.y > self.logBottom() and !self.dragging) return;
+        self.pointer_x = m.x;
+        self.pointer_y = m.y;
+        const cell = try self.cellAt(m.x, m.y);
+        if (press) {
+            // Shift+press is the standard way to grow a selection — every
+            // text view keeps the end where the selection began (its anchor)
+            // and moves the other end to the pointer — so text that scrolling
+            // brought into view joins what is already marked: select, scroll,
+            // Shift+press where the text ends. Without Shift the press begins
+            // a new selection here.
+            if (m.shift) {
+                if (self.anchor) |anchor| {
+                    _ = self.grow(anchor, self.anchor_end, cell);
+                    self.dragging = true;
+                    self.drag_drawn_at = null;
+                    self.dirty = true;
+                    return;
+                }
+            }
+            self.anchor = cell.start;
+            self.anchor_end = cell.end;
+            self.selection_start = cell.start;
+            self.selection_end = cell.start;
             self.dragging = true;
             self.drag_drawn_at = null;
         } else if (self.dragging) {
             const anchor = self.anchor orelse return;
             // A click without motion is not a selection.
-            if (point != anchor or self.selection_end != self.selection_start) {
-                const start = @min(anchor, point);
-                const stop = @max(self.anchor_end, point_end);
-                const moved = start != self.selection_start or stop != self.selection_end;
-                self.selection_start = start;
-                self.selection_end = stop;
+            if (cell.start != anchor or self.selection_end != self.selection_start) {
+                const moved = self.grow(anchor, self.anchor_end, cell);
                 // The highlight follows the pointer rather than appearing once
                 // it lets go: a drag with nothing marked is a drag the user
                 // cannot aim. The viewport is repainted at most once per frame
@@ -557,14 +602,23 @@ pub const Screen = struct {
 
     /// Wheel events advance a few visual rows; keyboard paging keeps its
     /// viewport-sized step. Wrapped lines count as separate visual rows.
+    ///
+    /// Scrolling moves the view under the text, never the selection: what a
+    /// drag marked stays marked, and a button still down goes on selecting
+    /// whatever the scroll has just brought under the pointer. A copy that
+    /// outgrew the screen is made in passes — select, scroll, extend — the
+    /// standard Shift+click extension every text view offers.
     pub fn scroll(self: *Screen, up: bool, page: bool) !void {
-        self.dragging = false;
-        self.selection_end = self.selection_start;
         _ = try self.drain();
         const step = if (page) @max(@as(usize, 1), self.logBottom() -| 1) else 3;
         const total = try self.logRows();
         const limit = self.scrollLimit(total);
         self.scroll_rows = if (up) @min(limit, self.scroll_rows +| step) else self.scroll_rows -| step;
+        if (self.dragging) {
+            if (self.anchor) |anchor| {
+                _ = self.grow(anchor, self.anchor_end, try self.cellAt(self.pointer_x, self.pointer_y));
+            }
+        }
         self.dirty = true;
     }
 
@@ -1656,6 +1710,80 @@ test "a drag repaints while the pointer moves and never holds back the release" 
     s.dirty = false;
     try s.mouse("32;2;1M");
     try std.testing.expect(s.dirty);
+}
+
+test "Shift+press extends the selection from its anchor over scrolled text" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(std.testing.io, "out", .{});
+    defer file.close(std.testing.io);
+    var s = Screen.init(a, std.testing.io, true);
+    s.out = file;
+    defer {
+        s.active = false;
+        s.deinit();
+    }
+    // Six rows tall in bytes, two of them on screen at a time.
+    s.rows = 4;
+    s.cols = 20;
+    for (0..5) |_| try s.transcript.appendSlice(a, "abcd\n");
+    try s.transcript.appendSlice(a, "abcd");
+    // Up to the first screenful: drag over two rows there and let go, the way
+    // a copy is finished. It holds `abcd\nab`.
+    try s.scroll(true, false);
+    try s.scroll(true, false);
+    try s.mouse("0;1;1M");
+    try s.mouse("32;2;2M");
+    try s.mouse("0;2;2m");
+    try std.testing.expectEqualStrings("已请求复制 7 个字符", s.notice[0..s.notice_len]);
+    // Scrolling moves the view under the text, not the text: what was marked
+    // stays marked and the anchor stays put.
+    const start = s.selection_start;
+    try s.scroll(false, false);
+    try std.testing.expectEqual(start, s.selection_start);
+    // Shift+press is the standard way to grow a selection to a second point —
+    // the anchor stays and the far end moves — so text the scroll revealed
+    // joins the copy: the release takes all 22 characters.
+    try s.mouse("4;2;2M");
+    try s.mouse("4;2;2m");
+    try std.testing.expect(!s.dragging);
+    try std.testing.expectEqual(@as(usize, 0), s.selection_start);
+    try std.testing.expectEqual(@as(usize, 22), s.selection_end);
+    try std.testing.expectEqualStrings("已请求复制 22 个字符", s.notice[0..s.notice_len]);
+    // A press without Shift begins a new selection instead.
+    try s.mouse("0;3;2M");
+    try s.mouse("0;3;2m");
+    try std.testing.expectEqual(s.selection_start, s.selection_end);
+}
+
+test "a scroll mid-drag carries the selection over the rows it reveals" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(std.testing.io, "out", .{});
+    defer file.close(std.testing.io);
+    var s = Screen.init(a, std.testing.io, true);
+    s.out = file;
+    defer {
+        s.active = false;
+        s.deinit();
+    }
+    s.rows = 4;
+    s.cols = 20;
+    for (0..5) |_| try s.transcript.appendSlice(a, "abcd\n");
+    try s.transcript.appendSlice(a, "abcd");
+    try s.scroll(true, false);
+    try s.scroll(true, false);
+    try s.mouse("0;1;1M");
+    // The wheel turns while the button is still down: the pointer has not
+    // moved, but the rows under it have, and the selection follows them over
+    // the 16 characters now between the anchor and the pointer.
+    try s.scroll(false, false);
+    try std.testing.expect(s.dragging);
+    try s.mouse("0;1;1m");
+    try std.testing.expectEqual(@as(usize, 0), s.selection_start);
+    try std.testing.expectEqualStrings("已请求复制 16 个字符", s.notice[0..s.notice_len]);
 }
 
 test "a copy takes the log exactly as it was drawn" {

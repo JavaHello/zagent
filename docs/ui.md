@@ -466,3 +466,12 @@ printing the region again. The selected text is highlighted while the pointer is
 still down, so the region can be aimed before letting go, and it is copied on
 release. Motion reports arrive for every cell the pointer crosses, so the
 highlight is repainted at most once per frame the screen can show.
+
+A selection longer than the screen is taken the standard way, following the
+extend-on-Shift convention every desktop text view keeps: drag over the first
+part, scroll (the wheel, with the button still down or after letting go —
+scrolling moves the view under the text and never discards the selection), then
+Shift+press where the text ends. The anchor — the end where the selection
+began — stays put and the other end moves to the pointer, so the copy covers
+everything between them; the release copies the grown selection. A press
+without Shift begins a new selection.

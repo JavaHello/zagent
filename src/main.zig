@@ -66,6 +66,7 @@ const HELP_TAIL =
     \\  /, @, $      Command / project file / installed skill candidates
     \\  ↑/↓          Select candidate; Tab/Enter inserts; Esc closes
     \\  Wheel/PageUp/Down  Scroll output history
+    \\  Drag to copy  Shift+click extends the selection to the pointer
     \\  While running: commands remain available; typed text adjusts the task
     \\  Questions   The menu owns the keyboard; Esc or Ctrl+D dismisses it
     \\  Own answer  Enter on the Other row types there; Esc returns to the options
