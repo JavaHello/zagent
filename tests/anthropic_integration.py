@@ -164,7 +164,7 @@ try:
         assert body['messages'][0]['role'] == 'user', body['messages']
         system = body['system']
         assert isinstance(system, list) and system[0]['type'] == 'text', system
-        assert system[0]['text'].startswith('You are zagent'), system
+        assert system[0]['text'].startswith(f"You are Zagent, an agent powered by {body['model']}."), system
         # Prompt caching: breakpoints on the system prompt, on the last tool,
         # and on the last block of the last message — the stable prefix every
         # request of a turn resends.

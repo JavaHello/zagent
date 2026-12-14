@@ -338,8 +338,8 @@ pub const Agent = struct {
         var scratch = try scratch_mod.Scratch.init(io, allocator, env);
         errdefer scratch.deinit(allocator);
         const system_content = switch (options.role) {
-            .main => try buildSystemPrompt(allocator, mcp_registry, skills, memory.enabled, search, config.media, &host, workspace, scratch.path),
-            .subagent => try buildSubagentPrompt(allocator, mcp_registry, skills, memory.enabled, search, config.media, &host, workspace, scratch.path),
+            .main => try buildSystemPrompt(allocator, config.model, mcp_registry, skills, memory.enabled, search, config.media, &host, workspace, scratch.path),
+            .subagent => try buildSubagentPrompt(allocator, config.model, mcp_registry, skills, memory.enabled, search, config.media, &host, workspace, scratch.path),
         };
         errdefer allocator.free(system_content);
         try history.append(allocator, .{

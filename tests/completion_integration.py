@@ -23,7 +23,7 @@ class API(http.server.BaseHTTPRequestHandler):
         assert self.path == '/v1/responses'
         instructions = json.dumps([m for m in body['input']
                                    if m.get('role') in ('system', 'developer')])
-        assert 'You are zagent' in instructions, instructions
+        assert f"You are Zagent, an agent powered by {body['model']}." in instructions, instructions
         assert '[task_status:' not in instructions, instructions
         calls = [m for m in body['input'] if m.get('type') == 'function_call_output']
         commands = []
