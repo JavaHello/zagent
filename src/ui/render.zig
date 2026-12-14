@@ -49,9 +49,8 @@ const bar_columns: usize = 2;
 const table_indent: usize = 2;
 /// Blank columns between two table cells.
 const table_gap: usize = 2;
-/// Rows buffered before a table is given up on. A "table" longer than this is
-/// far more likely to be prose that happens to contain pipes.
-const max_table_rows: usize = 128;
+/// Header, delimiter and three data rows determine the streaming layout.
+const table_sample_rows = 2 + 3;
 /// Columns past this are not laid out; such a line is treated as prose instead,
 /// which loses nothing.
 const max_table_columns: usize = 10;
@@ -837,12 +836,11 @@ pub const Renderer = struct {
 
         // A table is only recognisable once the line after it is known to be a
         // delimiter row, so the last one is still held here.
-        if (self.table.count > 0) try self.flushTable();
+        try self.flushTable();
     }
 
     /// Push everything fed so far out of the underlying writer, without
-    /// flushing the table buffer (which must wait for a non-table line or the
-    /// end of the document). A streaming caller calls this after each line so
+    /// prematurely ending a table or its sample. Call this after each line so
     /// the terminal shows it before the next one arrives.
     pub fn flushWriter(self: *Renderer) !void {
         try self.wrap.w.flush();
@@ -852,7 +850,7 @@ pub const Renderer = struct {
     /// underlying writer. A streaming caller calls this once after its last
     /// line; a caller using `feed` never has to.
     pub fn finish(self: *Renderer) !void {
-        if (self.table.count > 0) try self.flushTable();
+        try self.flushTable();
         try self.wrap.w.flush();
     }
 
@@ -882,10 +880,8 @@ pub const Renderer = struct {
         // processed normally below. Rows are only ever buffered from lines that
         // would otherwise be a paragraph, so a buffer that turns out not to be
         // a table renders as exactly that.
-        if (self.table.count > 0) {
-            const continues = !self.table.full and
-                quote_depth == self.table.quote_depth and
-                hasRowSeparator(rest);
+        if (self.table.count > 0 or self.table.streaming) {
+            const continues = quote_depth == self.table.quote_depth and hasRowSeparator(rest);
             if (continues) return self.bufferRow(rest, quote_depth);
             try self.flushTable();
         }
@@ -923,51 +919,43 @@ pub const Renderer = struct {
     }
 
     fn bufferRow(self: *Renderer, row: []const u8, quote_depth: u8) !void {
-        if (self.table.count == max_table_rows) {
-            self.table.full = true;
-            try self.flushTable();
+        const t = &self.table;
+        if (t.streaming) {
+            return self.tableRowLine(row, t.cols, t.widths[0..t.cols], t.aligns[0..t.cols], quote_depth, .{});
         }
-        if (self.table.count == 0) self.table.quote_depth = quote_depth;
-        self.table.rows[self.table.count] = row;
-        self.table.count += 1;
+        if (t.count == 0) t.quote_depth = quote_depth;
+        t.rows[t.count] = row;
+        t.count += 1;
+        if (t.count == 2) {
+            var cells: [max_table_columns][]const u8 = undefined;
+            t.cols = splitRow(row, &cells) orelse return self.rejectTable();
+            for (cells[0..t.cols], 0..) |cell, i| {
+                t.aligns[i] = parseAlignment(cell) orelse return self.rejectTable();
+            }
+        }
+        if (t.count == table_sample_rows) try self.emitSample();
     }
 
     fn flushTable(self: *Renderer) !void {
-        const table = self.table;
-        self.table = .{};
-
-        // Fewer than two rows cannot hold a delimiter row, and a buffer that
-        // overflowed is prose that happened to contain pipes.
-        if (table.full or table.count < 2) return self.tableProse(table);
-
-        var cells: [max_table_columns][]const u8 = undefined;
-        var aligns: [max_table_columns]Alignment = @splat(.left);
-        const declared = splitRow(table.rows[1], &cells) orelse return self.tableProse(table);
-        for (cells[0..declared], 0..) |cell, i| {
-            // Every cell of the delimiter row has to be a delimiter, or this
-            // is not a table at all.
-            aligns[i] = parseAlignment(cell) orelse return self.tableProse(table);
-        }
-
-        return self.emitTable(table, aligns, declared);
+        if (self.table.count > 0) try self.emitSample();
+        if (self.table.streaming) self.table = .{};
     }
 
-    /// The buffered rows were never a table after all.
-    fn tableProse(self: *Renderer, table: Table) !void {
+    fn rejectTable(self: *Renderer) !void {
+        const table = self.table;
+        self.table = .{};
         for (table.rows[0..table.count]) |row| {
             try self.paragraph(row, table.quote_depth);
         }
     }
 
-    fn emitTable(
-        self: *Renderer,
-        table: Table,
-        aligns: [max_table_columns]Alignment,
-        declared: usize,
-    ) !void {
+    fn emitSample(self: *Renderer) !void {
+        const table = &self.table;
+        if (table.count < 2) return self.rejectTable();
+        const aligns = &table.aligns;
         var cells: [max_table_columns][]const u8 = undefined;
-        var cols = declared;
-        var widths: [max_table_columns]usize = @splat(0);
+        var cols = table.cols;
+        const widths = &table.widths;
 
         // Every cell is measured before anything is written: the widest one in
         // a column decides that column's width. Row 1 is the delimiter row —
@@ -975,13 +963,14 @@ pub const Renderer = struct {
         // widen the column they stand under.
         for (table.rows[0..table.count], 0..) |row, r| {
             if (r == 1) continue;
-            const count = splitRow(row, &cells) orelse return self.tableProse(table);
+            const count = splitRow(row, &cells) orelse return self.rejectTable();
             cols = @max(cols, count);
             for (cells[0..count], 0..) |cell, c| {
                 widths[c] = @max(widths[c], measureCell(self.theme, cell));
             }
         }
-        if (cols == 0) return self.tableProse(table);
+        // An empty sampled column may still receive data later.
+        for (widths[0..cols]) |*w| w.* = @max(1, w.*);
 
         const indent = self.margin(.{ .quote_depth = table.quote_depth, .indent = table_indent });
         fitColumns(widths[0..cols], self.wrap.width -| indent.width());
@@ -991,6 +980,9 @@ pub const Renderer = struct {
         for (table.rows[2..table.count]) |row| {
             try self.tableRowLine(row, cols, widths[0..cols], aligns[0..cols], table.quote_depth, .{});
         }
+        table.cols = cols;
+        table.count = 0; // Release all borrowed lines; only the layout survives.
+        table.streaming = true;
     }
 
     fn tableRowLine(
@@ -1003,7 +995,10 @@ pub const Renderer = struct {
         base: Style,
     ) !void {
         var cells: [max_table_columns][]const u8 = undefined;
-        const count = splitRow(row, &cells) orelse return;
+        // A late row can exceed the frozen layout. Preserve it as prose
+        // rather than silently dropping cells or repainting earlier rows.
+        const count = splitRow(row, &cells) orelse return self.paragraph(row, quote_depth);
+        if (count > cols) return self.paragraph(row, quote_depth);
 
         var bufs: [max_table_columns][cell_buffer_size]u8 = undefined;
         var used: [max_table_columns]usize = @splat(0);
@@ -1210,12 +1205,13 @@ const Alignment = enum { left, center, right };
 /// Rows held back while a table is being recognised. The slices borrow the
 /// document, so nothing is copied and nothing is allocated.
 const Table = struct {
-    rows: [max_table_rows][]const u8 = undefined,
+    rows: [table_sample_rows][]const u8 = undefined,
     count: usize = 0,
     quote_depth: u8 = 0,
-    /// Set when the buffer filled. The rows are then rendered as prose rather
-    /// than dropped.
-    full: bool = false,
+    cols: usize = 0,
+    aligns: [max_table_columns]Alignment = @splat(.left),
+    widths: [max_table_columns]usize = @splat(0),
+    streaming: bool = false,
 };
 
 fn hasRowSeparator(line: []const u8) bool {

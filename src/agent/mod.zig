@@ -2947,7 +2947,15 @@ const AnswerStream = struct {
                 return err;
             };
             try r.feedLine(owned);
-            if (r.table.count == 0) self.clearRetainedLines();
+            // Only the current sample is borrowed. A quote-depth change can
+            // end one sample and start another in the very same feedLine.
+            const lines = self.retained_lines.items;
+            const released = lines.len - r.table.count;
+            for (lines[0..released]) |old| self.allocator.free(old);
+            if (released != 0) {
+                std.mem.copyForwards([]u8, lines[0..r.table.count], lines[released..]);
+                self.retained_lines.items.len = r.table.count;
+            }
             // Push the line to the terminal now rather than waiting for the
             // writer's buffer to fill; that is what makes the answer stream.
             try r.flushWriter();
@@ -3057,6 +3065,38 @@ test "answer stream leaves the unscanned tail after a write failure" {
     try std.testing.expectEqualStrings("next\n", retry.written());
     try std.testing.expectEqualStrings("tail", stream.pending.items);
     try std.testing.expectEqual(4, stream.search_from);
+}
+
+test "table streams after three data rows without retaining later lines" {
+    const allocator = std.testing.allocator;
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    defer output.deinit();
+    const stream = try allocator.create(AnswerStream);
+    stream.* = .{
+        .agent = undefined,
+        .allocator = allocator,
+        .renderer = render.Renderer.init(&output.writer, .{ .styled = false }),
+    };
+    defer stream.deinit();
+    try stream.emitLine("| Name | Value |");
+    try stream.emitLine("| --- | ---: |");
+    try stream.emitLine("| a | 1 |");
+    try stream.emitLine("| b | 2 |");
+    try std.testing.expectEqual(0, output.written().len);
+    try stream.emitLine("| c | 3 |");
+    try std.testing.expect(std.mem.endsWith(u8, output.written(), "  c         3\n"));
+    try stream.emitLine("| abcd efgh | 4 |");
+    try std.testing.expect(std.mem.endsWith(u8, output.written(), "  abcd      4\n  efgh\n"));
+    for (0..150) |_| {
+        const before = output.written().len;
+        try stream.emitLine("| next | 5 |");
+        try std.testing.expectEqualStrings("  next      5\n", output.written()[before..]);
+        try std.testing.expectEqual(0, stream.retained_lines.items.len);
+    }
+    try stream.emitLine("| extra | 6 | keep |");
+    try std.testing.expect(std.mem.endsWith(u8, output.written(), "| extra | 6 | keep |\n"));
+    try stream.emitLine("done");
+    try std.testing.expect(std.mem.endsWith(u8, output.written(), "done\n"));
 }
 
 test "streamed table rows survive pending buffer compaction and reallocation" {
