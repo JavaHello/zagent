@@ -54,6 +54,13 @@ def instructions(body):
         ensure_ascii=False)
 
 
+def check_plan_guidance(body):
+    # The prompt says when to use plan; the tool describes how to read it.
+    assert 'Use **plan**' in instructions(body)
+    tool = next(tool for tool in body['tools'] if tool.get('name') == 'plan')
+    assert 'with no arguments' in tool['description']
+    return tool['parameters']
+
 def status_of(output):
     result = json.loads(output)
     content = result.pop('output')
@@ -79,11 +86,9 @@ try:
         # The prompt gives fixed usage guidance, never runtime plan state.
         output = run('Plan the refactor')
         assert len(requests) == len(calls) + 1, (len(requests), output)
-        assert 'with no arguments to read the current plan' in instructions(requests[0])
+        plan_schema = check_plan_guidance(requests[0])
         assert all(instructions(body) == instructions(requests[0]) for body in requests)
         assert 'No plan is saved yet' not in instructions(requests[0])
-        plan_schema = next(tool['parameters'] for tool in requests[0]['tools']
-                           if tool.get('name') == 'plan')
         properties = plan_schema['properties']
         for status in (properties['status'], properties['steps']['items']['properties']['status']):
             assert status['enum'] == ['pending', 'in_progress', 'completed', 'blocked'], status
@@ -145,7 +150,7 @@ try:
         run('--resume', session, 'where were we?')
         assert len(requests) == before + 1
         assert '2/3 done' not in instructions(requests[-1]), instructions(requests[-1])
-        assert 'with no arguments to read the current plan' in instructions(requests[-1])
+        check_plan_guidance(requests[-1])
 
         # /plan clear empties it in memory and in the snapshot.
         output = run('--resume', session, stdin='/plan clear\n/plan\n/quit\n')
