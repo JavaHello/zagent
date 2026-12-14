@@ -15,6 +15,7 @@ binary = Path(__file__).resolve().parents[1] / 'zig-out/bin/zagent'
 requests = []
 index = 0
 compression_path = []
+original = 'Compress my context please ' + '上下文' * 600 + ' original-end'
 
 
 class API(http.server.BaseHTTPRequestHandler):
@@ -52,6 +53,25 @@ class API(http.server.BaseHTTPRequestHandler):
             output = [{'type': 'message', 'role': 'assistant',
                        'content': [{'type': 'output_text',
                                     'text': 'Compressed one user message.'}]}]
+        elif position == 4:
+            output = [{'type': 'function_call', 'call_id': 'compress_context-2',
+                       'name': 'compress_context', 'arguments': '{}'}]
+        elif position == 5:
+            patch = [{'op': 'replace', 'path': '/messages/0/content', 'value': 'shorter'}]
+            output = [{'type': 'function_call', 'call_id': 'patch-again',
+                       'name': 'json_patch', 'arguments': json.dumps({
+                           'path': extract_path(body), 'patch': patch})}]
+        elif position == 6:
+            output = [{'type': 'message', 'role': 'assistant',
+                       'content': [{'type': 'output_text', 'text': 'Compressed again.'}]}]
+        elif position == 7:
+            output = []
+            for i, query in enumerate(('original-end', 'summarized:'), 1):
+                result = json.loads(tool_output(body, f'compress_context-{i}'))
+                output.append({'type': 'function_call', 'call_id': f'recover-{i}',
+                               'name': 'ccr_retrieve', 'arguments': json.dumps({
+                                   'id': result['ccr_id'], 'query': query})})
+
         else:
             output = [{'type': 'message', 'role': 'assistant',
                        'content': [{'type': 'output_text', 'text': 'Compression done.'}]}]
@@ -101,15 +121,15 @@ try:
                'AI_MODEL': 'mock', 'AI_KEY': 'test'}
         state = trust_workspace(directory, env)
 
-        proc = subprocess.run([str(binary), 'Compress my context please'],
+        proc = subprocess.run([str(binary), original],
                               cwd=directory, env=env, text=True,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         assert proc.returncode == 0, (proc.returncode, proc.stderr)
 
-        assert len(requests) == 5, (len(requests), [is_subagent(body) for body in requests])
+        assert len(requests) == 9, (len(requests), [is_subagent(body) for body in requests])
         parent = [body for body in requests if not is_subagent(body)]
         child = [body for body in requests if is_subagent(body)]
-        assert len(parent) == 2 and len(child) == 3, (len(parent), len(child))
+        assert len(parent) == 4 and len(child) == 5, (len(parent), len(child))
 
         # The child is not offered the caller-only compression tool, but has the
         # patch surface it is supposed to edit with.
@@ -120,6 +140,17 @@ try:
         # shortened message but the original system prompt (untouched).
         ok = status_of(tool_output(parent[1], 'compress_context-1'))
         assert ok is False, ok
+        ids = []
+        for i, expected in enumerate(('original-end', 'summarized: the user asked to compress'), 1):
+            result = json.loads(tool_output(parent[2], f'compress_context-{i}'))
+            assert not result['is_error'] and result['ccr_id'] in result['output']
+            ids.append(result['ccr_id'])
+            recovered = json.loads(tool_output(parent[3], f'recover-{i}'))
+            assert not recovered['is_error'] and recovered['ccr_id'] == ids[-1]
+            assert expected in recovered['output'], recovered
+        assert ids[0] != ids[1]
+        assert ids[0] == json.loads(tool_output(parent[1], 'compress_context-1'))['ccr_id']
+
         # The sub-agent's own session sits beside the caller's in the same
         # directory, and directory order says nothing about which is which.
         # The caller's snapshot is the one carrying no child record.
@@ -127,8 +158,8 @@ try:
         saved = next(snapshot for snapshot in snapshots if snapshot.get('child') is None)
         contents = [message.get('content') for message in saved['messages']
                     if message.get('content')]
-        assert 'summarized: the user asked to compress' in contents, contents
-        assert 'Compress my context please' not in contents, contents
+        assert 'shorter' in contents, contents
+        assert original not in contents, contents
 
         # The report is visible to the caller, and the final answer is the
         # terminal's output.

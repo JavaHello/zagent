@@ -225,6 +225,44 @@ pub fn createStream(io: std.Io, allocator: std.mem.Allocator, dir: []const u8) !
     return error.CacheIdCollision;
 }
 
+/// Unlike identical command outputs, two snapshots belong to distinct calls.
+/// Keep the exclusive random name, not a content hash. Wrap long JSON lines
+/// so a page can never silently lose the tail of a message.
+pub fn saveSnapshot(io: std.Io, allocator: std.mem.Allocator, scratch: []const u8, source: []const u8) !Stream {
+    const dir = try dirPath(allocator, scratch);
+    defer allocator.free(dir);
+    const file = try std.Io.Dir.cwd().openFile(io, source, .{});
+    defer file.close(io);
+    var entry = try createStream(io, allocator, dir);
+    errdefer {
+        entry.close(io);
+        std.Io.Dir.deleteFileAbsolute(io, entry.path) catch {};
+        entry.deinit(io, allocator);
+    }
+    var input: [16384]u8 = undefined;
+    var output: [16384]u8 = undefined;
+    var reader = file.reader(io, &input);
+    var writer = entry.file.writer(io, &output);
+    const r = &reader.interface;
+    while (true) {
+        r.fill(line_page_line_bytes + 1) catch |err| switch (err) {
+            error.EndOfStream => {
+                try writer.interface.writeAll(r.buffered());
+                break;
+            },
+            else => return err,
+        };
+        const chunk = r.buffered()[0 .. line_page_line_bytes + 1];
+        const n = if (std.mem.lastIndexOfScalar(u8, chunk, '\n')) |at| at + 1 else truncateUtf8(chunk, line_page_line_bytes).len;
+        try writer.interface.writeAll(chunk[0..n]);
+        if (chunk[n - 1] != '\n') try writer.interface.writeAll("\n");
+        r.toss(n);
+    }
+    try writer.interface.flush();
+    entry.close(io);
+    return entry;
+}
+
 /// Keep `text` under `dir` and report the id it can be read back with. Saving
 /// the same text again — or finding another entry already holding it — answers
 /// with the same id and keeps one copy.

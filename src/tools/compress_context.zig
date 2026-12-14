@@ -12,6 +12,8 @@ const Agent = @import("../agent/mod.zig").Agent;
 const prompt = @import("../agent/prompt.zig");
 const session = @import("../state/session.zig");
 const tool = @import("tool.zig");
+const ccr = @import("ccr.zig");
+const truncateUtf8 = @import("../util/text.zig").truncateUtf8;
 
 pub const spec: tool.Tool = .{
     .name = "compress_context",
@@ -93,9 +95,19 @@ pub fn execute(self: *Agent, arguments: []const u8) anyerror!tool.ToolResult {
             .is_error = true,
         };
     };
-    // The file is this call's working copy and goes with it, whichever way the
-    // call ends: only the reloaded history outlives a compression.
     defer std.Io.Dir.cwd().deleteFile(self.io, path) catch {};
+
+    // Never let the child edit the only copy. Publish the snapshot only if
+    // this exact replacement succeeds.
+    var snapshot = ccr.saveSnapshot(self.io, self.allocator, self.scratch.path, path) catch |err| return .{
+        .output = try std.fmt.allocPrint(self.allocator, "Could not save the pre-compression snapshot: {s}. Nothing was changed.", .{@errorName(err)}),
+        .is_error = true,
+    };
+    var committed = false;
+    defer {
+        if (!committed) std.Io.Dir.deleteFileAbsolute(self.io, snapshot.path) catch {};
+        snapshot.deinit(self.io, self.allocator);
+    }
 
     const task = try buildCompressionTask(self.allocator, path);
     defer self.allocator.free(task);
@@ -127,13 +139,13 @@ pub fn execute(self: *Agent, arguments: []const u8) anyerror!tool.ToolResult {
             .is_error = true,
         };
     }
+    const output = try std.fmt.allocPrint(self.allocator, "Context compressed and reloaded. This call's pre-compression text snapshot (long lines wrapped): ccr_retrieve with id \"{s}\" during this run. The compressor reported:\n{s}", .{ snapshot.id, truncateUtf8(report.output, ccr.page_room_bytes) });
+    errdefer self.allocator.free(output);
     const owned = try compressed.messages.toOwnedSlice(self.allocator);
     try self.replaceSettledHistory(owned);
+    committed = true;
 
-    return .{
-        .output = try std.fmt.allocPrint(self.allocator, "Context compressed and reloaded. The compressor reported:\n{s}", .{report.output}),
-        .is_error = false,
-    };
+    return .{ .output = output, .is_error = false, .ccr_id = snapshot.id };
 }
 
 fn buildCompressionTask(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
@@ -148,6 +160,7 @@ fn buildCompressionTask(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
         \\- NEVER modify the "system" field. It is the caller's system prompt and must stay byte-for-byte unchanged.
         \\- Each message has role, content, reasoning_content, tool_calls (array of id/name/arguments), tool_call_id, response_items, and tool_result (output/is_error/exit_code/timed_out/termination/ccr_id).
         \\- Preserve the tool-call protocol exactly: an assistant message with tool_calls must be followed, in order, by one tool message per call whose tool_call_id matches the call id. If you remove a tool result, also remove its call; if you remove a call, remove that result. Never leave an unmatched call or result.
+        \\- Preserve earlier compress_context calls and their matching tool results, including each pre-compression snapshot ccr_id, so the caller can retrieve earlier versions.
         \\- Compress a tool result by replacing its tool_result.output with a short summary; keep tool_call_id and the other tool_result fields.
         \\- Compress assistant text by replacing content with a summary AND setting response_items to null. If you keep response_items, leave content and tool_calls unchanged — the loader verifies this and rejects the whole compression otherwise.
         \\- Keep every user message's actual request; compress long user text only into a faithful summary.
