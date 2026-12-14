@@ -2752,6 +2752,8 @@ const AnswerStream = struct {
     agent: *Agent,
     allocator: std.mem.Allocator,
     pending: std.ArrayList(u8) = .empty,
+    /// The prefix already checked for newlines across earlier deltas.
+    search_from: usize = 0,
     /// The renderer borrows table rows until the table is flushed. Keep those
     /// lines separate from `pending`, which is compacted after every newline.
     retained_lines: std.ArrayList([]u8) = .empty,
@@ -2905,24 +2907,20 @@ const AnswerStream = struct {
     /// buffer after every line made a document of n lines cost O(n²).
     fn drainLines(self: *AnswerStream) !void {
         var start: usize = 0;
-        // A line that was emitted is consumed even when the one after it fails
-        // to write: the buffer keeps only what has not been seen yet.
-        errdefer if (start > 0) {
+        // Consume even a failed line, but leave its unscanned tail for a retry.
+        defer if (start > 0) {
             const rest = self.pending.items[start..];
             std.mem.copyForwards(u8, self.pending.items[0..rest.len], rest);
             self.pending.shrinkRetainingCapacity(rest.len);
+            self.search_from -= start;
         };
-        while (std.mem.indexOfScalar(u8, self.pending.items[start..], '\n')) |relative| {
-            const nl = start + relative;
+        while (std.mem.indexOfScalarPos(u8, self.pending.items, self.search_from, '\n')) |nl| {
             const line = self.pending.items[start..nl];
             start = nl + 1;
+            self.search_from = start;
             try self.emitLine(line);
         }
-        if (start > 0) {
-            const rest = self.pending.items[start..];
-            std.mem.copyForwards(u8, self.pending.items[0..rest.len], rest);
-            self.pending.shrinkRetainingCapacity(rest.len);
-        }
+        self.search_from = self.pending.items.len;
     }
 
     fn emitLine(self: *AnswerStream, line: []const u8) !void {
@@ -2944,13 +2942,18 @@ const AnswerStream = struct {
         }
     }
 
+    fn clearPending(self: *AnswerStream) void {
+        self.pending.clearRetainingCapacity();
+        self.search_from = 0;
+    }
+
     /// Emit the partial line still waiting for a newline, if there is one.
     /// Called when a turn ends without a final answer so its last line does
     /// not run into what is printed next.
     fn flushPending(self: *AnswerStream) !void {
         if (self.pending.items.len == 0) return;
         try self.emitLine(self.pending.items);
-        self.pending.clearRetainingCapacity();
+        self.clearPending();
     }
 
     /// End the answer: flush any partial line and buffered table, then the
@@ -2960,7 +2963,7 @@ const AnswerStream = struct {
         self.finished = true;
         if (self.renderer == null and self.pending.items.len > 0) {
             try self.agent.writeLogOrStdout(self.pending.items);
-            self.pending.clearRetainingCapacity();
+            self.clearPending();
         } else {
             try self.flushPending();
         }
@@ -2977,6 +2980,69 @@ const AnswerStream = struct {
         self.started = false;
     }
 };
+
+test "answer stream scans fragmented long lines once and resets after flushing" {
+    const allocator = std.testing.allocator;
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    defer output.deinit();
+    const stream = try allocator.create(AnswerStream);
+    stream.* = .{
+        .agent = undefined,
+        .allocator = allocator,
+        .renderer = render.Renderer.init(&output.writer, .{ .styled = false }),
+    };
+    defer stream.deinit();
+
+    var long_line: [64 * 1024]u8 = undefined;
+    @memset(&long_line, 'x');
+    for (0..1024) |_| {
+        try stream.pending.appendSlice(allocator, long_line[0..64]);
+        try stream.drainLines();
+        try std.testing.expectEqual(stream.pending.items.len, stream.search_from);
+    }
+    try std.testing.expectEqual(0, output.written().len);
+    for ([_][]const u8{ "\r", "\nsecond\nthi", "rd" }) |part| {
+        try stream.pending.appendSlice(allocator, part);
+        try stream.drainLines();
+    }
+    try std.testing.expectEqualStrings("third", stream.pending.items);
+    try stream.flushPending();
+    try std.testing.expectEqual(0, stream.search_from);
+    try stream.pending.appendSlice(allocator, "ok\n");
+    try stream.drainLines();
+    try stream.finish();
+    try std.testing.expect(std.mem.startsWith(u8, output.written(), &long_line));
+    try std.testing.expectEqualStrings("\nsecond\nthird\nok\n", output.written()[long_line.len..]);
+}
+
+test "answer stream leaves the unscanned tail after a write failure" {
+    const allocator = std.testing.allocator;
+    var buf: [3]u8 = undefined;
+    var output = std.Io.Writer.fixed(&buf);
+    const stream = try allocator.create(AnswerStream);
+    stream.* = .{
+        .agent = undefined,
+        .allocator = allocator,
+        .renderer = render.Renderer.init(&output, .{ .styled = false }),
+    };
+    defer stream.deinit();
+
+    try stream.pending.appendSlice(allocator, "o");
+    try stream.drainLines();
+    try stream.pending.appendSlice(allocator, "k\nfailed\nnext\ntail");
+    try std.testing.expectError(error.WriteFailed, stream.drainLines());
+    try std.testing.expectEqualStrings("ok\n", output.buffered());
+    try std.testing.expectEqualStrings("next\ntail", stream.pending.items);
+    try std.testing.expectEqual(0, stream.search_from);
+
+    var retry: std.Io.Writer.Allocating = .init(allocator);
+    defer retry.deinit();
+    stream.renderer = render.Renderer.init(&retry.writer, .{ .styled = false });
+    try stream.drainLines();
+    try std.testing.expectEqualStrings("next\n", retry.written());
+    try std.testing.expectEqualStrings("tail", stream.pending.items);
+    try std.testing.expectEqual(4, stream.search_from);
+}
 
 test "streamed table rows survive pending buffer compaction and reallocation" {
     const allocator = std.testing.allocator;
