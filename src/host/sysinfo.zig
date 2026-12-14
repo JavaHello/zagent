@@ -85,9 +85,7 @@ pub const Info = struct {
             try w.print(", {d}.{d} GiB RAM", .{ tenths / 10, tenths % 10 });
         }
         try w.writeAll(
-            ". Shell commands run with **bash** on this machine: use its package manager, paths and" ++
-                " toolchain, and check which programs and versions it has instead of assuming what" ++
-                " another system would have.\n",
+            ". Shell commands run with **bash**. Use local paths and tools; verify availability and versions.\n",
         );
     }
 };
