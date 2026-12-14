@@ -6,7 +6,17 @@ const plan_mod = @import("plan.zig");
 const signals = @import("../util/signals.zig");
 const Message = parse_common.Message;
 
-/// Child identity is scoped to the parent snapshot's path.
+/// A child ID is local to its parent. Paths are outputs, not identifiers.
+pub const Identity = struct {
+    session_id: []const u8,
+    parent_id: ?[]const u8 = null,
+
+    pub fn path(self: Identity, a: std.mem.Allocator, dir: []const u8, suffix: []const u8) ![]u8 {
+        if (self.parent_id) |parent| return std.fmt.allocPrint(a, "{s}/{s}-{s}{s}", .{ dir, parent, self.session_id, suffix });
+        return std.fmt.allocPrint(a, "{s}/{s}{s}", .{ dir, self.session_id, suffix });
+    }
+};
+
 pub const Child = struct {
     parent: []const u8,
     id: []const u8,
@@ -39,6 +49,16 @@ pub fn newId(io: std.Io, allocator: std.mem.Allocator) ![]u8 {
     var bytes: [16]u8 = undefined;
     std.Io.random(io, &bytes);
     return std.fmt.allocPrint(allocator, "{s}", .{std.fmt.bytesToHex(bytes, .lower)});
+}
+
+pub fn childExists(io: std.Io, allocator: std.mem.Allocator, dir: []const u8, identity: Identity) !bool {
+    const path = try identity.path(allocator, dir, ".json");
+    defer allocator.free(path);
+    std.Io.Dir.cwd().access(io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    return true;
 }
 
 pub fn validateId(id: []const u8) !void {
@@ -194,6 +214,10 @@ pub fn save(io: std.Io, allocator: std.mem.Allocator, path: []const u8, messages
 }
 
 pub fn saveChild(io: std.Io, allocator: std.mem.Allocator, path: []const u8, messages: []Message, plan: *const plan_mod.Plan, child: ?Child) !void {
+    return saveSnapshot(io, allocator, path, messages, plan, child, null);
+}
+
+pub fn saveSnapshot(io: std.Io, allocator: std.mem.Allocator, path: []const u8, messages: []Message, plan: *const plan_mod.Plan, child: ?Child, identity: ?Identity) !void {
     const cwd = std.Io.Dir.cwd();
     const workspace = try cwd.realPathFileAlloc(io, ".", allocator);
     defer allocator.free(workspace);
@@ -222,6 +246,8 @@ pub fn saveChild(io: std.Io, allocator: std.mem.Allocator, path: []const u8, mes
     var file_writer = file.writer(io, &buf);
     try std.json.Stringify.value(.{
         .version = schema_version,
+        .session_id = if (identity) |key| key.session_id else null,
+        .parent_id = if (identity) |key| key.parent_id else null,
         .workspace = workspace,
         .messages = stripped,
         .plan = steps,
@@ -482,6 +508,10 @@ fn equateIgnoringWhitespace(a: []const u8, b: []const u8) bool {
 /// together with the plan the session carries.
 /// A missing session is a new conversation. A corrupt/wrong-workspace one fails.
 pub fn load(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !Loaded {
+    return loadSnapshot(io, allocator, path, null);
+}
+
+pub fn loadSnapshot(io: std.Io, allocator: std.mem.Allocator, path: []const u8, expected: ?Identity) !Loaded {
     const cwd = std.Io.Dir.cwd();
     var file = cwd.openFile(io, path, .{}) catch |err| switch (err) {
         error.FileNotFound => return .{ .messages = .empty, .plan = plan_mod.Plan.init(allocator) },
@@ -496,7 +526,7 @@ pub fn load(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !Loaded 
     var file_reader = file.reader(io, &buf);
     var source = std.json.Reader.init(allocator, &file_reader.interface);
     defer source.deinit();
-    return loadSource(io, allocator, &source);
+    return loadSource(io, allocator, &source, expected);
 }
 
 /// The snapshot as a token stream: `load` above reads the file this way.
@@ -507,7 +537,7 @@ pub fn load(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !Loaded 
 /// resume at all is refused as that, rather than as a conversation it never
 /// read. That is the order the typed parse gave this file before it was read
 /// as tokens, and its error names are kept: the tests of this file name them.
-fn loadSource(io: std.Io, allocator: std.mem.Allocator, source: *std.json.Reader) !Loaded {
+fn loadSource(io: std.Io, allocator: std.mem.Allocator, source: *std.json.Reader, expected: ?Identity) !Loaded {
     // Keys, role spellings and enum names are only compared and dropped, so
     // they are read into one arena and freed together; messages keep their own
     // strings with `allocator`, the ones the history will free one by one.
@@ -532,6 +562,10 @@ fn loadSource(io: std.Io, allocator: std.mem.Allocator, source: *std.json.Reader
     var messages_seen = false;
     var plan_seen = false;
     var child_seen = false;
+    var session_id: ?[]const u8 = null;
+    var parent_id: ?[]const u8 = null;
+    var session_seen = false;
+    var parent_seen = false;
 
     try expectToken(source, .object_begin);
     while (true) {
@@ -539,6 +573,14 @@ fn loadSource(io: std.Io, allocator: std.mem.Allocator, source: *std.json.Reader
         if (std.mem.eql(u8, key, "version")) {
             if (version != null) return error.DuplicateField;
             version = try readVersion(source, scan);
+        } else if (std.mem.eql(u8, key, "session_id")) {
+            if (session_seen) return error.DuplicateField;
+            session_seen = true;
+            session_id = try readOptionalString(source, scan);
+        } else if (std.mem.eql(u8, key, "parent_id")) {
+            if (parent_seen) return error.DuplicateField;
+            parent_seen = true;
+            parent_id = try readOptionalString(source, scan);
         } else if (std.mem.eql(u8, key, "workspace")) {
             if (workspace != null) return error.DuplicateField;
             workspace = try nextString(source, scan);
@@ -564,6 +606,12 @@ fn loadSource(io: std.Io, allocator: std.mem.Allocator, source: *std.json.Reader
     if (!messages_seen) return error.MissingField;
     if (!plan_seen) return error.MissingField;
     if (written_version != schema_version) return error.UnsupportedSessionVersion;
+    if (expected) |key| {
+        if ((child != null) != (key.parent_id != null)) return error.InvalidSessionId;
+        if (!std.mem.eql(u8, session_id orelse return error.InvalidSessionId, key.session_id)) return error.InvalidSessionId;
+        if (!parent_seen or (parent_id == null) != (key.parent_id == null)) return error.InvalidSessionId;
+        if (parent_id) |parent| if (!std.mem.eql(u8, parent, key.parent_id.?)) return error.InvalidSessionId;
+    }
     const workspace_path = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", allocator);
     defer allocator.free(workspace_path);
     if (!std.mem.eql(u8, workspace_path, written_workspace)) return error.SessionWorkspaceMismatch;
@@ -1086,7 +1134,7 @@ fn readChild(source: *std.json.Reader, allocator: std.mem.Allocator, scan: std.m
 }
 
 /// The ID of a resumable snapshot, taken from its file name: exactly
-/// `<32 lowercase hex>.json`. Child snapshots (`<id>.json.s1.json`) and the
+/// `<32 lowercase hex>.json`. Child snapshots (`<id>-s1.json`) and the
 /// temporary file a save renames into place are not sessions of their own.
 pub fn idFromFileName(name: []const u8) ?[]const u8 {
     if (!std.mem.endsWith(u8, name, ".json")) return null;
@@ -1525,7 +1573,7 @@ test "snapshots reject removed fields and require the current schema" {
             var reader = std.Io.Reader.fixed(json);
             var source = std.json.Reader.init(a, &reader);
             defer source.deinit();
-            var loaded = try loadSource(std.testing.io, a, &source);
+            var loaded = try loadSource(std.testing.io, a, &source, null);
             loaded.deinit(a);
         }
     }.snapshot;
@@ -1680,7 +1728,7 @@ test "session list file names are only plain current-format snapshots" {
     defer a.free(name);
     try std.testing.expectEqualStrings(id, idFromFileName(name).?);
 
-    const child = try std.fmt.allocPrint(a, "{s}.json.s1.json", .{id});
+    const child = try std.fmt.allocPrint(a, "{s}-s1.json", .{id});
     defer a.free(child);
     try std.testing.expect(idFromFileName(child) == null);
 
@@ -1755,7 +1803,7 @@ test "the session list reads newest first and skips what cannot be resumed" {
     defer a.free(broken_name);
     try sdir.writeFile(io, .{ .sub_path = broken_name, .data = "{" });
 
-    const child_name = try std.fmt.allocPrint(a, "{s}.json.s1.json", .{newest});
+    const child_name = try std.fmt.allocPrint(a, "{s}-s1.json", .{newest});
     defer a.free(child_name);
     try sdir.writeFile(io, .{ .sub_path = child_name, .data = "{\"version\":4,\"workspace\":\"/w\",\"messages\":[],\"plan\":[],\"child\":null}" });
 

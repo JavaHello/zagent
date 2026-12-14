@@ -115,8 +115,9 @@ pub const Agent = struct {
     /// filesystem a question whose answer cannot change while the agent runs.
     search: tools.SearchBackends,
     tool_env: *const std.process.Environ.Map,
-    session_path: ?[]u8,
+    sessions_dir: ?[]u8 = null,
     session_id: ?[]u8 = null,
+    parent_id: ?[]const u8 = null, // borrowed from the parent until closeRuns
     /// The snapshot on disk is behind the conversation in memory, and since
     /// when. What this costs on a crash is the work of this stretch alone —
     /// see `checkpoint`.
@@ -364,7 +365,6 @@ pub const Agent = struct {
             .tool_env = env,
             .host = host,
             .tool_ui = .{ .spinner = spinner.Spinner.disabled(io), .label = .init(allocator) },
-            .session_path = null,
             .workspace = workspace,
             .scratch = scratch,
             .memory = memory,
@@ -423,7 +423,7 @@ pub const Agent = struct {
         self.client.deinit();
         self.memory.deinit();
         self.plan.deinit();
-        if (self.session_path) |path| self.allocator.free(path);
+        if (self.sessions_dir) |dir| self.allocator.free(dir);
         if (self.session_id) |id| self.allocator.free(id);
     }
 
@@ -609,6 +609,15 @@ pub const Agent = struct {
         self.checkpoint();
     }
 
+    fn identity(self: *const Agent) @import("../state/session.zig").Identity {
+        return .{ .session_id = self.session_id.?, .parent_id = self.parent_id };
+    }
+
+    pub fn cacheDir(self: *const Agent) ![]u8 {
+        if (self.sessions_dir) |dir| return self.identity().path(self.allocator, dir, "-ccr");
+        return std.fs.path.join(self.allocator, &.{ self.scratch.path, "ccr" });
+    }
+
     /// Switch only after the new snapshot has been created or fully validated.
     pub fn startSession(self: *Agent, resume_id: ?[]const u8) !void {
         // Whatever the session being left still holds in memory is written
@@ -618,19 +627,20 @@ pub const Agent = struct {
         const id = if (resume_id) |value| try self.allocator.dupe(u8, value) else try session.newId(self.io, self.allocator);
         errdefer self.allocator.free(id);
         try session.validateId(id);
-        const relative = try std.fmt.allocPrint(self.allocator, "sessions/{s}.json", .{id});
-        defer self.allocator.free(relative);
-        const path = try @import("../state/workspace.zig").filePath(self.allocator, self.io, self.tool_env, relative);
-        errdefer self.allocator.free(path);
+        const dir = try @import("../state/workspace.zig").filePath(self.allocator, self.io, self.tool_env, "sessions");
+        errdefer self.allocator.free(dir);
+        const key: session.Identity = .{ .session_id = id };
+        const path = try key.path(self.allocator, dir, ".json");
+        defer self.allocator.free(path);
         var loaded: session.Loaded = undefined;
         if (resume_id != null) {
             try std.Io.Dir.cwd().access(self.io, path, .{});
-            loaded = try session.load(self.io, self.allocator, path);
+            loaded = try session.loadSnapshot(self.io, self.allocator, path, key);
         } else {
             // A new session starts without a plan: the checklist belongs to
             // the session the work was done in, not to this process.
             loaded = .{ .messages = .empty, .plan = plan_mod.Plan.init(self.allocator) };
-            session.save(self.io, self.allocator, path, &.{}, &loaded.plan) catch |err| {
+            session.saveSnapshot(self.io, self.allocator, path, &.{}, &loaded.plan, null, key) catch |err| {
                 loaded.deinit(self.allocator);
                 return err;
             };
@@ -650,9 +660,9 @@ pub const Agent = struct {
         // The plan of the session just opened replaces this process's; the old
         // one goes into `loaded` and is freed with it.
         std.mem.swap(plan_mod.Plan, &self.plan, &loaded.plan);
-        if (self.session_path) |old| self.allocator.free(old);
+        if (self.sessions_dir) |old| self.allocator.free(old);
         if (self.session_id) |old| self.allocator.free(old);
-        self.session_path = path;
+        self.sessions_dir = dir;
         self.session_id = id;
         self.client.resetTokenCounters();
         // Another session is another piece of work: the task the old one
@@ -714,7 +724,7 @@ pub const Agent = struct {
     /// write — the turn in flight, or the last `checkpoint_window_ms` of it at
     /// worst — never the session before it.
     fn checkpoint(self: *Agent) void {
-        if (self.session_path == null) return;
+        if (self.session_id == null) return;
         if (!self.session_dirty) {
             self.session_dirty = true;
             self.session_dirty_since = std.Io.Timestamp.now(self.io, .awake);
@@ -735,7 +745,7 @@ pub const Agent = struct {
     /// closing down.
     fn flushCheckpoint(self: *Agent) !void {
         if (!self.session_dirty) return;
-        if (self.session_path) |path| {
+        if (self.sessions_dir) |dir| {
             // Only checkpoint complete tool batches in a session nobody
             // settles on read: `load` refuses a main-session snapshot whose
             // calls are not all answered, so writing one would replace a
@@ -745,7 +755,9 @@ pub const Agent = struct {
             // ended. A child's snapshot is allowed to hold them: its reader
             // closes the batch with unknown outcomes instead of refusing it.
             if (self.child_record == null and self.hasUnansweredCalls()) return;
-            try @import("../state/session.zig").saveChild(self.io, self.allocator, path, self.history.items[1..], &self.plan, self.child_record);
+            const path = try self.identity().path(self.allocator, dir, ".json");
+            defer self.allocator.free(path);
+            try @import("../state/session.zig").saveSnapshot(self.io, self.allocator, path, self.history.items[1..], &self.plan, self.child_record, self.identity());
         }
         self.session_dirty = false;
         self.session_dirty_since = null;
@@ -1181,15 +1193,13 @@ pub const Agent = struct {
         const run = try self.allocator.create(Run);
         errdefer self.allocator.destroy(run);
         // Reserve ids against durable children, including completed ones.
-        while (true) {
+        while (restore_id == null) {
             self.run_counter += 1;
-            const parent_path = self.session_path orelse break;
-            const candidate = try std.fmt.allocPrint(self.allocator, "{s}.s{d}.json", .{ parent_path, self.run_counter });
-            defer self.allocator.free(candidate);
-            std.Io.Dir.cwd().access(self.io, candidate, .{}) catch |err| switch (err) {
-                error.FileNotFound => break,
-                else => return err,
-            };
+            const dir = self.sessions_dir orelse break;
+            var buf: [32]u8 = undefined;
+            const candidate_id = try std.fmt.bufPrint(&buf, "s{d}", .{self.run_counter});
+            const candidate: session.Identity = .{ .session_id = candidate_id, .parent_id = self.session_id.? };
+            if (!try session.childExists(self.io, self.allocator, dir, candidate)) break;
         }
         const id = if (restore_id) |value| try self.allocator.dupe(u8, value) else try std.fmt.allocPrint(self.allocator, "s{d}", .{self.run_counter});
         errdefer self.allocator.free(id);
@@ -1221,15 +1231,20 @@ pub const Agent = struct {
             child.trace_agent = child.trace_agent_owned.?;
         }
         run.child = child;
-        if (self.session_path) |parent_path| {
-            child.session_path = try std.fmt.allocPrint(self.allocator, "{s}.{s}.json", .{ parent_path, id });
-            child.child_record = .{ .parent = self.session_id orelse "", .id = id, .title = run.title };
+        if (self.sessions_dir) |dir| {
+            child.sessions_dir = try self.allocator.dupe(u8, dir);
+            child.session_id = try self.allocator.dupe(u8, id);
+            child.parent_id = self.session_id.?;
+            child.child_record = .{ .parent = child.parent_id.?, .id = id, .title = run.title };
         }
         var continuation: []const u8 = task;
         if (restore_id != null) {
-            const path = child.session_path orelse return error.NoSession;
+            const dir = child.sessions_dir orelse return error.NoSession;
+            const key = child.identity();
+            const path = try key.path(self.allocator, dir, ".json");
+            defer self.allocator.free(path);
             try std.Io.Dir.cwd().access(self.io, path, .{});
-            var loaded = try session.load(self.io, self.allocator, path);
+            var loaded = try session.loadSnapshot(self.io, self.allocator, path, key);
             defer loaded.deinit(self.allocator);
             const record = loaded.child orelse return error.InvalidSessionId;
             continuation = switch (record.status) {
@@ -2280,8 +2295,8 @@ pub const Agent = struct {
         // the caller reads back from a run, and swapping it for a preview plus
         // an id would hide exactly the text it has to verify. Everything else
         // is cached as usual — including what a sub-agent runs on its own side,
-        // which is cached in that child's scratch directory, read back by the
-        // child through `ccr_retrieve`, and deleted with the child.
+        // which is cached in that child's session and read back by the
+        // child through `ccr_retrieve`.
         if (std.mem.eql(u8, name, "subagent")) return outcome;
         // Skill instructions are not output to page through: they are the
         // procedure the rest of the turn follows, and replacing them with a
@@ -2366,7 +2381,7 @@ pub const Agent = struct {
     /// preview of what it returned — happens here and in the hooks this
     /// dispatch is given; the tools themselves know nothing of the terminal.
     fn executeTool(self: *Agent, call: ToolCallData) !tools.ToolResult {
-        const cache_dir = try tools.ccrDirPath(self.allocator, self.scratch.path);
+        const cache_dir = try self.cacheDir();
         defer self.allocator.free(cache_dir);
         const ctx: tools.Context = .{
             .io = self.io,
@@ -3445,7 +3460,7 @@ test "a self-check is kept in the child's record and the run goes on" {
     defer tmp.cleanup();
     const directory = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(directory);
-    harness.agent.session_path = try std.fs.path.join(a, &.{ directory, "parent.json" });
+    harness.agent.sessions_dir = try a.dupe(u8, directory);
     harness.agent.session_id = try a.dupe(u8, "parent");
     const progress = "{\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"call_id\":\"done\",\"name\":\"ls\",\"arguments\":\"{}\"},{\"type\":\"function_call\",\"call_id\":\"rep\",\"name\":\"report\",\"arguments\":\"{\\\"summary\\\":\\\"saved halfway report\\\"}\"},{\"type\":\"function_call\",\"call_id\":\"pending\",\"name\":\"ls\",\"arguments\":\"{}\"}]}";
     var mock: MockTransport = .{ .replies = &.{ progress, completed_answer } };
@@ -3454,7 +3469,7 @@ test "a self-check is kept in the child's record and the run goes on" {
     // A self-check of zero asks at the child's first boundary, so the report is
     // answered in the middle of the batch and the work after it runs anyway.
     const run = try harness.agent.startRun("work", "", "", 0);
-    const child_path = try a.dupe(u8, run.child.session_path.?);
+    const child_path = try run.child.identity().path(a, directory, ".json");
     defer a.free(child_path);
     const report = try harness.agent.waitRun(run, 0, 3_600);
     defer report.deinit(a);
@@ -3499,7 +3514,7 @@ test "durable child can be reconstructed under its old id without replaying tool
     defer tmp.cleanup();
     const directory = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(directory);
-    harness.agent.session_path = try std.fs.path.join(a, &.{ directory, "parent.json" });
+    harness.agent.sessions_dir = try a.dupe(u8, directory);
     harness.agent.session_id = try a.dupe(u8, "parent");
     var mock: MockTransport = .{ .replies = &.{ completed_answer, completed_answer, completed_answer } };
     defer mock.deinit(a);
@@ -3508,6 +3523,7 @@ test "durable child can be reconstructed under its old id without replaying tool
     const first_result = try harness.agent.waitRun(first, 60, 3_600);
     defer first_result.deinit(a);
     try std.testing.expectEqual(@as(usize, 0), harness.agent.runs.items.len);
+    try tmp.dir.access(io, "parent-s1.json", .{});
     harness.agent.run_counter = 0;
     const restored = try harness.agent.restoreRun("s1", 60);
     try std.testing.expectEqualStrings("s1", restored.id);
@@ -3564,7 +3580,7 @@ test "a sub-agent's own results are cached and its report never is" {
     var silence = try Silence.init(io);
     defer silence.deinit(io);
 
-    const dir = try tools.ccrDirPath(a, harness.agent.scratch.path);
+    const dir = try harness.agent.cacheDir();
     defer a.free(dir);
     const ctx: tools.Context = .{
         .io = io,
@@ -3587,7 +3603,7 @@ test "a sub-agent's own results are cached and its report never is" {
     try std.testing.expect(report.ccr_id == null and !report.is_error);
 
     // What the sub-agent runs itself goes through the cache like any other
-    // agent's result: it is kept in the child's own scratch directory, and the
+    // agent's result: it is kept in the child's own cache, and the
     // preview names the entry the child reads back with `ccr_retrieve`.
     harness.agent.role = .subagent;
     defer harness.agent.role = .main;

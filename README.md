@@ -138,8 +138,9 @@ endpoint. Automatic server-side caching may work without it.
 See [the example config](zagent.example.conf).
 
 Read/search pages hold about 7.5 KiB, and any tool result larger than 8 KiB —
-shell output, a fetched page, an MCP answer — is cached in the run's scratch folder
+shell output, a fetched page, an MCP answer — is cached beside the session file
 and replaced by a 4 KiB preview naming a cache ID that `ccr_retrieve` reads back.
+The same IDs work after `--resume`. `/new` starts a separate cache.
 Cached output is named after its content, so identical output is kept once. Long
 shell output keeps both ends of stdout and stderr and marks omitted content. Redirect large output
 to a file and read pages when the omitted middle matters. Debug request events

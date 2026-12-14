@@ -148,9 +148,9 @@ try:
         # and the child's scratch directory went with the child.
         sessions = sorted((state / 'sessions').glob('*.json'))
         assert len(sessions) == 2, sessions
-        caller_session = next(path for path in sessions if '.json.s' not in path.name)
+        caller_session = next(path for path in sessions if '-s' not in path.name)
         assert json.loads(caller_session.read_text())['child'] is None, 'the caller session is the run\'s'
-        run_session = json.loads((state / 'sessions' / f'{caller_session.name}.s1.json').read_text())
+        run_session = json.loads((state / 'sessions' / f'{caller_session.stem}-s1.json').read_text())
         assert run_session['child']['id'] == 's1', run_session['child']
         assert run_session['child']['title'] == 'Split the tree', run_session['child']
         assert run_session['child']['status'] == 'completed', run_session['child']

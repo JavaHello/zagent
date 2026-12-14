@@ -1,7 +1,7 @@
 //! Cached command output — "ccr" for the cache a `bash` call's output is kept
 //! in when it is too long for one tool result to carry.
 //!
-//! The whole text is written to a file inside this run's scratch directory and
+//! The whole text is written to a file in the session cache and
 //! the model is handed the beginning of it plus an id. `ccr_retrieve` pages
 //! that file as it was written, or finds lines in it by query. An entry is a
 //! tool's own text, so a page of it carries no line numbers of its own: what a
@@ -11,9 +11,8 @@
 //! output twice — a command rerun, a page read again, a file read again — keeps
 //! one file and answers both calls with the same id.
 //!
-//! The cache is as temporary as the run: it lives under the scratch directory,
-//! which `/new` empties and the process removes on exit. An id from an earlier
-//! session therefore names nothing, and the tool says so rather than guessing.
+//! Each saved session has its own cache beside its JSON file. Resuming the
+//! session reopens that cache, while `/new` selects a different one.
 const std = @import("std");
 const args_mod = @import("args.zig");
 const result_mod = @import("result.zig");
@@ -27,11 +26,6 @@ const ToolResult = result_mod.ToolResult;
 const toolError = result_mod.toolError;
 const optionalUnsigned = args_mod.optionalUnsigned;
 
-/// The sub-directory of a run's scratch directory that holds cached output. It
-/// is inside the scratch directory on purpose: nothing here is meant to outlive
-/// the run that wrote it.
-pub const dir_name = "ccr";
-
 /// How long an id is, in hex characters: the first six bytes of the entry's
 /// SHA-256, so the same output always takes the same name. Long enough that two
 /// entries of one session do not meet, short enough to be quoted in a result —
@@ -42,8 +36,8 @@ pub const id_len = result_mod.ccr_id_len;
 /// known: `id_len` hex characters.
 const id_bytes = id_len / 2;
 
-/// The threshold: a result larger than this is kept under this run's scratch
-/// directory, and the model is handed a preview of it instead. It is a rule of
+/// The threshold: a result larger than this is kept in the session cache,
+/// and the model is handed a preview of it instead. It is a rule of
 /// the cache, not a limit a tool holds its result to — a producer hands over
 /// its complete output and the hook decides what to do with it.
 pub const max_output_bytes = parse_common.max_output_bytes;
@@ -66,11 +60,6 @@ const line_page_line_bytes: usize = page_room_bytes / 2;
 /// tool is for reading command output, and a single line that big is one the
 /// model has to narrow anyway.
 const max_line_bytes: usize = 1024 * 1024;
-
-/// Where a cached entry for this run lives, given the run's scratch directory.
-pub fn dirPath(allocator: std.mem.Allocator, scratch_path: []const u8) ![]u8 {
-    return std.fmt.allocPrint(allocator, "{s}/{s}", .{ scratch_path, dir_name });
-}
 
 fn filePath(allocator: std.mem.Allocator, dir: []const u8, id: []const u8) ![]u8 {
     return std.fmt.allocPrint(allocator, "{s}/{s}.log", .{ dir, id });
@@ -228,9 +217,7 @@ pub fn createStream(io: std.Io, allocator: std.mem.Allocator, dir: []const u8) !
 /// Unlike identical command outputs, two snapshots belong to distinct calls.
 /// Keep the exclusive random name, not a content hash. Wrap long JSON lines
 /// so a page can never silently lose the tail of a message.
-pub fn saveSnapshot(io: std.Io, allocator: std.mem.Allocator, scratch: []const u8, source: []const u8) !Stream {
-    const dir = try dirPath(allocator, scratch);
-    defer allocator.free(dir);
+pub fn saveSnapshot(io: std.Io, allocator: std.mem.Allocator, dir: []const u8, source: []const u8) !Stream {
     const file = try std.Io.Dir.cwd().openFile(io, source, .{});
     defer file.close(io);
     var entry = try createStream(io, allocator, dir);
@@ -379,7 +366,7 @@ fn writeSummary(ctx: tool.Context, w: *std.Io.Writer, arguments: []const u8) !bo
 
 fn run(ctx: tool.Context, arguments: []const u8) !ToolResult {
     const dir = ctx.cache_dir orelse return ctx.refuse(
-        "Error: no cached output is available here: ccr_retrieve reads this run's scratch directory, and this call was given none. Run the command again with its output going to a file, and read that file in pages.",
+        "Error: no cache directory is available for this call.",
     );
     return retrieve(ctx.io, ctx.allocator, dir, arguments);
 }
@@ -393,13 +380,11 @@ pub fn retrieve(io: std.Io, allocator: std.mem.Allocator, dir: []const u8, argum
 
     const path = try filePath(allocator, dir, args.id);
     defer allocator.free(path);
-    // A missing entry is named as such: the cache is dropped by `/new` and by
-    // the end of the run, so an id from earlier is expected to be gone.
     {
         const file = std.Io.Dir.openFileAbsolute(io, path, .{}) catch |err| switch (err) {
             error.FileNotFound => return toolError(
                 allocator,
-                "Error: no cached output with id '{s}'. Cached output lives only in this run's scratch directory: `/new` empties it and the end of the run removes it, so an id from earlier names nothing. Run the call again to cache its output.",
+                "Error: no cached output with id '{s}' in this session. Check the id or run the call again to cache its output.",
                 .{args.id},
             ),
             else => |other| return toolError(allocator, "Error opening ccr {s}: {s}", .{ args.id, @errorName(other) }),

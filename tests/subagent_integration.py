@@ -147,16 +147,18 @@ try:
         # this process is gone.
         sessions = sorted((state / 'sessions').glob('*.json'))
         assert len(sessions) == 2, sessions
-        caller_session = next(path for path in sessions if '.json.s' not in path.name)
+        caller_session = next(path for path in sessions if '-s' not in path.name)
         saved = json.loads(caller_session.read_text())
         assert saved['plan'] == [], saved['plan']
         assert saved['child'] is None, saved['child']
         assert all(message['role'] != 'assistant' or 'Ran bash' not in (message.get('content') or '')
                    for message in saved['messages']), saved['messages']
-        run_session = json.loads((state / 'sessions' / f'{caller_session.name}.s1.json').read_text())
+        run_session = json.loads((state / 'sessions' / f'{caller_session.stem}-s1.json').read_text())
         assert run_session['child']['id'] == 's1', run_session['child']
         assert run_session['child']['title'] == 'Run one command', run_session['child']
         assert run_session['child']['status'] == 'completed', run_session['child']
+        assert run_session['session_id'] == 's1'
+        assert run_session['parent_id'] == saved['session_id'] == caller_session.stem
         assert run_session['child']['parent'] == caller_session.stem, run_session['child']
         assert any('Ran bash' in (message.get('content') or '')
                    for message in run_session['messages']), run_session['messages']

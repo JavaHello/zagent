@@ -59,9 +59,6 @@ pub const readFilePage = read.readFilePage;
 // write
 pub const writeFile = write.writeFile;
 
-// ccr: the cached output of a command that printed more than one result holds.
-pub const ccrDirPath = ccr.dirPath;
-
 // The two search families: their arguments, the backends this machine has, and
 // the tool files that build one program's argv and run it.
 pub const SearchBackends = search.SearchBackends;

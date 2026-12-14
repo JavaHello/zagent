@@ -99,7 +99,9 @@ pub fn execute(self: *Agent, arguments: []const u8) anyerror!tool.ToolResult {
 
     // Never let the child edit the only copy. Publish the snapshot only if
     // this exact replacement succeeds.
-    var snapshot = ccr.saveSnapshot(self.io, self.allocator, self.scratch.path, path) catch |err| return .{
+    const cache_dir = try self.cacheDir();
+    defer self.allocator.free(cache_dir);
+    var snapshot = ccr.saveSnapshot(self.io, self.allocator, cache_dir, path) catch |err| return .{
         .output = try std.fmt.allocPrint(self.allocator, "Could not save the pre-compression snapshot: {s}. Nothing was changed.", .{@errorName(err)}),
         .is_error = true,
     };
@@ -139,7 +141,7 @@ pub fn execute(self: *Agent, arguments: []const u8) anyerror!tool.ToolResult {
             .is_error = true,
         };
     }
-    const output = try std.fmt.allocPrint(self.allocator, "Context compressed and reloaded. This call's pre-compression text snapshot (long lines wrapped): ccr_retrieve with id \"{s}\" during this run. The compressor reported:\n{s}", .{ snapshot.id, truncateUtf8(report.output, ccr.page_room_bytes) });
+    const output = try std.fmt.allocPrint(self.allocator, "Context compressed and reloaded. This call's pre-compression text snapshot (long lines wrapped): ccr_retrieve with id \"{s}\" in this session. The compressor reported:\n{s}", .{ snapshot.id, truncateUtf8(report.output, ccr.page_room_bytes) });
     errdefer self.allocator.free(output);
     const owned = try compressed.messages.toOwnedSlice(self.allocator);
     try self.replaceSettledHistory(owned);

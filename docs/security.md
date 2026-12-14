@@ -79,8 +79,15 @@ $XDG_STATE_HOME/zagent/workspaces/<sha256-of-canonical-path>/
   trusted             # full canonical path, checked when loading approval
   memory.md
   sessions/<id>.json
+  sessions/<id>-ccr/   # tool output and pre-compression snapshots
+  sessions/<id>-s1.json   # first child session
+  sessions/<id>-s1-ccr/
   debug/<session-id>-<epoch>.jsonl, .html   # only with --debug, see Debug tracing
 ```
+
+Session caches survive exit and `/new`. They can contain sensitive output and
+history omitted from the current conversation. When manually deleting a session,
+remove its `-ccr/` directory and any child session files and caches too.
 
 Without `XDG_STATE_HOME`, the base is `~/.local/state`. Symlink aliases share
 state; different directories do not. Moving a project gives it a new identity.

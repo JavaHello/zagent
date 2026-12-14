@@ -73,6 +73,7 @@ try:
         path = state / 'sessions' / f'{first}.json'
         old = path.read_bytes()
         saved = json.loads(old)
+        assert saved['session_id'] == first and saved['parent_id'] is None
         saved_tool = next(m for m in saved['messages'] if m['role'] == 'tool')
         assert saved_tool['tool_result'] == {
             'output': '', 'ccr_id': None,

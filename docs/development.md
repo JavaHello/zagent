@@ -183,7 +183,7 @@ The tool's `run(ctx, arguments)` parses and validates its own JSON arguments: a
 call it cannot use comes back as a `ToolResult` with `is_error` set and a
 sentence saying what to fix, rather than as an error. `ctx` carries the `std.Io`,
 the allocator, and — for a tool that starts a program or reads cached output —
-the environment to hand it and this run's `cache_dir`.
+the environment to hand it and this session's `cache_dir`.
 
 Session tools — memory, the plan, sub-agents, questions to the user, the MCP
 loader and `announce_task` — also own their implementations in `src/tools/` and

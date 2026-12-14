@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real worker output is cached per agent, retrievable, and cleared by /new."""
+"""Real worker output survives restart but stays isolated across agents and /new."""
 import http.server
 import json
 from pathlib import Path
@@ -44,7 +44,9 @@ def cached(output, path, tag, expected):
     assert match and 'ccr_retrieve' in content, content
     identifier = match[1]
     assert json.loads(output)['ccr_id'] == identifier, output
-    assert (path / 'ccr' / f'{identifier}.log').read_text() == expected
+    assert not (path / 'ccr').exists()
+    entry, = sessions.glob(f'*-ccr/{identifier}.log')
+    assert entry.read_text() == expected
     return identifier
 
 
@@ -63,6 +65,13 @@ def dispatch(body):
     reset = role == 'parent' and 'after reset' in json.dumps(users[-1])
     seen.append((role, reset, len(results)))
     count = len(results)
+    if role == 'parent' and 'after restart' in json.dumps(users[-1]):
+        if count == 4:
+            return 'ccr_retrieve', {'id': ids['parent'], 'offset': 20000, 'limit': 1}
+        assert count == 5, count
+        status, content = unpack(results[-1])
+        assert not status['is_error'] and content.startswith('ROW-19999 payload'), results[-1]
+        return None
     if reset:
         if count == 0:
             assert not (path / 'ccr').exists(), list(path.iterdir())
@@ -99,7 +108,7 @@ def dispatch(body):
         status, content = unpack(results[-1])
         assert not status['is_error'], results[-1]
         assert not paths['child'].exists(), paths['child']
-        assert (path / 'ccr' / f"{ids['parent']}.log").exists()
+        assert len(list(sessions.glob('*-ccr'))) == 2
     return None
 
 
@@ -132,7 +141,7 @@ try:
                'TMPDIR': str(scratch), 'TERM': 'dumb',
                'AI_URL': f'http://127.0.0.1:{server.server_port}/v1',
                'AI_MODEL': 'mock', 'AI_KEY': 'test'}
-        trust_workspace(directory, env)
+        sessions = trust_workspace(directory, env) / 'sessions'
         result = subprocess.run([str(BINARY)], cwd=directory, env=env,
                                 input='cache output\n/new\nafter reset\n/quit\n',
                                 text=True, capture_output=True, timeout=90)
@@ -141,6 +150,20 @@ try:
         assert len(seen) == 12, seen
         assert set(ids) == {'parent', 'child'}, ids
         assert all(not path.exists() for path in paths.values()), paths
+        assert not list(scratch.iterdir()), list(scratch.iterdir())
+        entry, = sessions.glob(f"*-ccr/{ids['parent']}.log")
+        assert entry.read_text() == EXPECTED
+        parent = entry.parent
+        child = sessions / f"{parent.name.removesuffix('-ccr')}-s1-ccr"
+        assert (child / f"{ids['child']}.log").read_text() == CHILD_EXPECTED
+        paths.clear()
+        result = subprocess.run([str(BINARY), '--resume', parent.name.removesuffix('-ccr')],
+                                cwd=directory, env=env, input='after restart\n/quit\n',
+                                text=True, capture_output=True, timeout=30)
+        assert result.returncode == 0, result.stderr
+        if errors:
+            raise errors[0]
+        assert len(seen) == 14, seen
         assert not list(scratch.iterdir()), list(scratch.iterdir())
 finally:
     server.shutdown()

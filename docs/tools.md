@@ -70,8 +70,8 @@ The whole of the output is handed over: nothing is trimmed on the way out, so
 the collector holds what the machine can hold, and a command that prints without
 end is ended by the deadline rather than by a limit on what it may say. What is
 too long to show is kept by the cache every tool's long result goes through: an
-output larger than 8 KiB (8192 bytes) is written to the current run's scratch
-folder, and the result keeps up to its first 4 KiB with the entry, its line
+output larger than 8 KiB (8192 bytes) is written to the session cache,
+and the result keeps up to its first 4 KiB with the entry, its line
 count and its size in bytes, beside the text. A result that already names an
 entry is never cached again: what is handed to the model is always an entry's
 own text, never a preview of a preview. Stdout is followed by stderr under a
@@ -109,8 +109,8 @@ returns the matching lines as the output holds them. A page carries no line
 numbers of its own — what is read back is what the tool's result would have
 been had it fit — so `offset` counts lines, or matches when `query` is given,
 and a partial page tells you the next offset. Cache entries are private to each
-agent's scratch folder; `/new` and process exit remove them, and resuming a
-conversation does not restore old cache entries. An entry is named after its
+agent's session. `/new` selects a fresh cache without deleting the previous one;
+`--resume` reuses the saved session's cache. An entry is named after its
 content, so caching the same output twice — a command rerun, a page read
 again — is one file answered by one ID, and a long task does not fill the
 folder with copies.
@@ -280,7 +280,7 @@ rather than cutting a name in half, and honours `limit`.
 
 ## Output limit
 
-A tool result larger than 8 KiB is cached in the current run's scratch folder:
+A tool result larger than 8 KiB is cached in the session cache:
 the result keeps the first whole lines up to 4 KiB and then names the cache ID,
 the line count and the size in bytes, and `ccr_retrieve` reads the rest back
 page by page. This is the same cache `bash` writes to, and an entry is named

@@ -84,8 +84,8 @@ one line.
 A sub-agent's report is never replaced by a `ccr` stand-in: it is the one text
 the caller verifies the work from, and a preview plus a cache id would hide
 exactly what it needs. Everything the sub-agent runs on its own side is cached
-as usual, though — in that child's own scratch directory, read back by the child
-with `ccr_retrieve`, never shown to the caller, and deleted with the child.
+as usual, though — in that child's own session cache, available through
+`ccr_retrieve` when the child resumes, not through the caller's cache.
 
 ## Cost
 
