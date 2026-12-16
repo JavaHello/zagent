@@ -117,8 +117,8 @@ pub fn writeText(w: *std.Io.Writer, raw: []const u8) !void {
 /// is built — so it can be measured and cut by column.
 pub fn writeFitted(w: *std.Io.Writer, text: []const u8, avail: usize) !void {
     if (term.width(text) <= avail) return w.writeAll(text);
-    const fit = term.takeFit(text, avail -| 1);
-    try w.writeAll(text[0..fit]);
+    if (avail == 0) return;
+    try w.writeAll(term.clip(text, avail - 1));
     return w.writeAll("…");
 }
 
@@ -273,4 +273,11 @@ test "a line that fits is written as it is, and never splits a character" {
     // Two columns per character: the cut lands between the two of them.
     try writeFitted(&out.writer, "搜索工具调用", 6);
     try std.testing.expectEqualStrings("搜索…", out.written());
+
+    out.clearRetainingCapacity();
+    try writeFitted(&out.writer, "👩🏽‍💻abc", 2);
+    try std.testing.expectEqualStrings("…", out.written());
+    out.clearRetainingCapacity();
+    try writeFitted(&out.writer, "👩🏽‍💻abc", 3);
+    try std.testing.expectEqualStrings("👩🏽‍💻…", out.written());
 }

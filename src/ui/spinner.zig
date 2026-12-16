@@ -206,7 +206,7 @@ fn formatLine(
 
     const taken = indent_width + term.width(tail);
     const room = if (budget > taken) budget - taken else 1;
-    const shown = label[0..term.takeFit(label, room)];
+    const shown = term.clip(label, room);
 
     return std.fmt.bufPrint(buf, erase ++ "{s}  {s} {s}{s}" ++ sgr.RESET, .{ style, frame, shown, tail });
 }

@@ -448,11 +448,8 @@ const Form = struct {
 
     /// The offset the character before `offset` starts at.
     fn codepointStart(self: *const Form, offset: usize) usize {
-        var i = @min(offset, self.edit.text.items.len);
-        if (i == 0) return 0;
-        i -= 1;
-        while (i > 0 and (self.edit.text.items[i] & 0xc0) == 0x80) i -= 1;
-        return i;
+        const items = self.edit.text.items;
+        return @import("../unicode_width/cluster.zig").lastStart(items[0..@min(offset, items.len)]);
     }
 
     fn caretLeft(self: *Form) void {
@@ -462,9 +459,7 @@ const Form = struct {
     fn caretRight(self: *Form) void {
         const items = self.edit.text.items;
         if (self.edit.caret >= items.len) return;
-        var i = self.edit.caret + 1;
-        while (i < items.len and (items[i] & 0xc0) == 0x80) i += 1;
-        self.edit.caret = i;
+        self.edit.caret += term.clusterAt(items, self.edit.caret).len;
     }
 
     /// Backspace: the character before the caret goes whole, rather than a byte
@@ -770,7 +765,7 @@ fn writeRowMarked(
         while (rest.len > 0) {
             // A codepoint wider than the whole line fits nowhere: the row ends
             // here rather than drawing past the terminal's edge.
-            if (term.codepointWidth(term.decodeAt(rest, 0)) > limit) {
+            if (term.clusterAt(rest, 0).width > limit) {
                 clipped = true;
                 break :outer;
             }
@@ -1525,7 +1520,7 @@ fn drawBody(
             const at = @min(state.edit.caret, text.len);
             try body.writeAll(text[0..at]);
             if (at < text.len) {
-                const step = term.decodeAt(text, at).len;
+                const step = term.clusterAt(text, at).len;
                 try caret.writeAll(text[at..][0..step]);
                 try after.writeAll(text[at + step ..]);
                 after_style = try std.fmt.bufPrint(&style_buf, "{s}{s}", .{ sgr.NO_INVERSE, marker });

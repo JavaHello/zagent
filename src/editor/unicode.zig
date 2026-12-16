@@ -5,9 +5,10 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const expectEqualSlices = std.testing.expectEqualSlices;
 
-const wcwidth = @import("../unicode_width/wcwidth.zig").wcwidth;
+const cluster = @import("../unicode_width/cluster.zig");
+const vt = @import("../util/terminal/ansi.zig");
 
-/// The pieces of a line as the drawing walks them: the bytes of one codepoint
+/// The pieces of a line as the drawing walks them: one display unit
 /// at a time, and one byte at a time for bytes that make no codepoint at all.
 ///
 /// The editor's buffer can hold bytes that are not UTF-8 — a terminal sending
@@ -26,56 +27,41 @@ pub const Pieces = struct {
     at: usize = 0,
 
     pub const Piece = struct {
-        /// The bytes of one codepoint, or of one byte that makes none.
         bytes: []const u8,
-        /// The codepoint the bytes are, or null when they are bytes that make
-        /// none of their own.
+        /// First scalar, or null for an invalid byte.
         scalar: ?u21,
+        cells: usize,
+        control: bool,
     };
 
     pub fn next(self: *Pieces) ?Piece {
         if (self.at == self.buf.len) return null;
-        const rest = self.buf[self.at..];
-        if (rest[0] < 0x80) {
-            self.at += 1;
-            return .{ .bytes = rest[0..1], .scalar = rest[0] };
-        }
-        // A sequence is one codepoint only when every byte of it is here and
-        // together they decode; anything less is a byte shown as itself.
-        if (std.unicode.utf8ByteSequenceLength(rest[0])) |len| {
-            if (len <= rest.len) {
-                if (std.unicode.utf8Decode(rest[0..len])) |scalar| {
-                    self.at += len;
-                    return .{ .bytes = rest[0..len], .scalar = scalar };
-                } else |_| {}
-            }
-        } else |_| {}
-        self.at += 1;
-        return .{ .bytes = rest[0..1], .scalar = null };
+        const start = self.at;
+        const first = cluster.decodeAt(self.buf, start);
+        const unit = cluster.at(self.buf, start);
+        self.at += unit.len;
+        return .{
+            .bytes = self.buf[start..self.at],
+            .scalar = if (first.valid) first.value else null,
+            .cells = if (unit.control) 0 else unit.width,
+            .control = unit.control,
+        };
+    }
+
+    fn styled(self: *Pieces) ?Piece {
+        while (self.at < self.buf.len and self.buf[self.at] == 0x1b)
+            self.at = vt.skipAnsiEscape(self.buf, self.at);
+        return self.next();
     }
 };
 
 pub fn width(s: []const u8) usize {
     var result: usize = 0;
 
-    var escape_seq = false;
     var iter = pieces(s);
-    while (iter.next()) |piece| {
-        if (escape_seq) {
-            if (piece.bytes.len == 1 and piece.bytes[0] == 'm') {
-                escape_seq = false;
-            }
-        } else if (piece.bytes.len == 1 and piece.bytes[0] == '\x1b') {
-            escape_seq = true;
-        } else if (piece.scalar) |codepoint| {
-            const wcw = wcwidth(codepoint);
-            if (wcw < 0) return 0;
-            result += @intCast(wcw);
-        } else {
-            // A byte that makes no character still takes room on the
-            // terminal — one cell — and must not measure as nothing.
-            result += 1;
-        }
+    while (iter.styled()) |piece| {
+        if (piece.control) return 0;
+        result += piece.cells;
     }
 
     return result;
@@ -90,32 +76,13 @@ pub fn width(s: []const u8) usize {
 /// every keystroke; this is one pass and none.
 pub fn fitEnd(buf: []const u8, cells: usize) usize {
     var used: usize = 0;
-    var escaped = false;
-    var fit: usize = 0;
-    var offset: usize = 0;
     var iter = pieces(buf);
-    while (iter.next()) |cp| {
-        // The character does not fit: the line is cut before it, so no cell of
-        // a wide character is ever left dangling past the edge.
-        if (used > cells) return fit;
-        fit = offset;
-        if (escaped) {
-            if (cp.bytes.len == 1 and cp.bytes[0] == 'm') escaped = false;
-        } else if (cp.bytes.len == 1 and cp.bytes[0] == '\x1b') {
-            escaped = true;
-        } else if (cp.scalar) |scalar| {
-            const width_of = wcwidth(scalar);
-            // A control character makes `width` call the whole line zero
-            // cells wide, which is a line there is no cutting.
-            if (width_of < 0) return 0;
-            used += @intCast(width_of);
-        } else {
-            // A byte that makes no character is shown as one cell.
-            used += 1;
-        }
-        offset += cp.bytes.len;
+    while (iter.styled()) |piece| {
+        if (piece.control) return 0;
+        used += piece.cells;
+        if (used > cells) return iter.at - piece.bytes.len;
     }
-    return if (used <= cells) buf.len else fit;
+    return buf.len;
 }
 
 /// The byte offset from which the rest of `buf` fits in `cells`, `total` being
@@ -123,26 +90,13 @@ pub fn fitEnd(buf: []const u8, cells: usize) usize {
 pub fn fitStart(buf: []const u8, cells: usize, total: usize) usize {
     const limit = total -| cells;
     var used: usize = 0;
-    var escaped = false;
-    var offset: usize = 0;
     var iter = pieces(buf);
-    while (iter.next()) |cp| {
-        if (used >= limit) return offset;
-        if (escaped) {
-            if (cp.bytes.len == 1 and cp.bytes[0] == 'm') escaped = false;
-        } else if (cp.bytes.len == 1 and cp.bytes[0] == '\x1b') {
-            escaped = true;
-        } else if (cp.scalar) |scalar| {
-            const width_of = wcwidth(scalar);
-            if (width_of < 0) return 0;
-            used += @intCast(width_of);
-        } else {
-            // A byte that makes no character is shown as one cell.
-            used += 1;
-        }
-        offset += cp.bytes.len;
+    while (used < limit) {
+        const piece = iter.styled() orelse break;
+        if (piece.control) return 0;
+        used += piece.cells;
     }
-    return buf.len;
+    return iter.at;
 }
 
 test "a cell of the line is a byte offset, and an escape sequence takes none" {
@@ -187,6 +141,15 @@ test "bytes that make no character are one cell each and never stop the drawing"
     try std.testing.expectEqual(@as(?u21, null), lone.scalar);
     try std.testing.expectEqualSlices(u8, "\xff", lone.bytes);
     try std.testing.expect(iter.next() == null);
+}
+
+test "editor clips both ends at emoji boundaries" {
+    const mixed = "a👩🏽‍💻⚠️🇨🇳";
+    try std.testing.expectEqual(7, width(mixed));
+    try std.testing.expectEqual(1, fitEnd(mixed, 2));
+    try std.testing.expectEqual("a👩🏽‍💻".len, fitEnd(mixed, 4));
+    try std.testing.expectEqual("a👩🏽‍💻⚠️".len, fitStart(mixed, 3, 7));
+    try std.testing.expectEqual(mixed.len, fitStart(mixed, 1, 7));
 }
 
 test "editor measures colored multilingual prompts" {

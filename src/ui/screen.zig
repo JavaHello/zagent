@@ -85,7 +85,55 @@ const thinking_indent = "  ";
 /// highlight is drawn at about the rate a display can show it and no faster.
 const drag_frame_ms: i64 = 16;
 
+const sanitize = @import("../util/terminal/sanitize.zig");
+
 pub const Screen = struct {
+    pub const prompt = ansi.BOLD ++ ansi.GREEN ++ "❯" ++ RESET ++ " ";
+
+    pub fn showWaiting(self: *Screen, line: []const u8) void {
+        self.waiting += 1;
+        var w = std.Io.Writer.fixed(&self.preview);
+        sanitize.writeOnOneLine(&w, line) catch {};
+        self.preview_len = w.buffered().len;
+        while (self.preview_len > 0 and !std.unicode.utf8ValidateSlice(self.preview[0..self.preview_len])) self.preview_len -= 1;
+        self.status_dirty = true;
+    }
+
+    pub fn clearWaiting(self: *Screen) void {
+        self.waiting = 0;
+        self.preview_len = 0;
+        self.status_dirty = true;
+    }
+
+    fn writeInput(w: *std.Io.Writer, line: []const u8) !void {
+        try w.writeAll(prompt);
+        try sanitize.writeSanitized(w, line);
+        try w.writeByte('\n');
+    }
+
+    pub fn echoInput(self: *Screen, line: []const u8) !void {
+        var aw: std.Io.Writer.Allocating = .init(self.allocator);
+        defer aw.deinit();
+        try writeInput(&aw.writer, line);
+        try self.writeLog(aw.written());
+    }
+
+    pub fn dispatchWaiting(self: *Screen, lines: []const []u8) !void {
+        var aw: std.Io.Writer.Allocating = .init(self.allocator);
+        defer aw.deinit();
+        for (lines) |line| try writeInput(&aw.writer, line);
+        self.queue_mutex.lockUncancelable(self.io);
+        defer self.queue_mutex.unlock(self.io);
+        try self.queued.appendSlice(self.allocator, aw.written());
+        self.dispatched += lines.len;
+    }
+
+    // Only the foreground writes the preview. The worker acknowledges lines
+    // under queue_mutex, together with their transcript bytes.
+    waiting: usize = 0,
+    preview: [512]u8 = undefined,
+    preview_len: usize = 0,
+    dispatched: usize = 0,
     allocator: std.mem.Allocator,
     io: std.Io,
     out: std.Io.File,
@@ -133,6 +181,7 @@ pub const Screen = struct {
     cleared_bytes: usize = 0,
     buffered: bool = false,
     queued: std.ArrayList(u8) = .empty,
+    rewind_lines: usize = 0,
     queue_mutex: std.Io.Mutex = .init,
     progress: [256]u8 = undefined,
     progress_len: usize = 0,
@@ -529,6 +578,13 @@ pub const Screen = struct {
         defer self.queue_mutex.unlock(self.io);
         const old_bottom = self.logBottom();
         var changed = self.progress_changed or self.thinking_summary_changed or self.turn_summary_changed;
+        if (self.dispatched != 0) {
+            self.waiting -|= self.dispatched;
+            self.dispatched = 0;
+            if (self.waiting == 0) self.clearWaiting();
+            self.status_dirty = true;
+            changed = true;
+        }
         if (self.thinking_summary_changed) {
             self.status_dirty = true;
             self.thinking_summary_changed = false;
@@ -580,6 +636,20 @@ pub const Screen = struct {
         }
         if (old_bottom != self.logBottom()) self.dirty = true;
         if (self.queued.items.len == 0) return changed;
+        if (self.rewind_lines != 0) {
+            var remaining = self.rewind_lines;
+            const tail = beforeLines(self.transcript.items, &remaining);
+            self.rewind_lines = 0;
+            if (remaining == 0) {
+                self.transcript.shrinkRetainingCapacity(tail);
+                self.cleared_bytes = @min(self.cleared_bytes, tail);
+                self.selection_start = @min(self.selection_start, tail);
+                self.selection_end = @min(self.selection_end, tail);
+                self.row_starts.invalidate();
+                self.rendered_len = @min(self.rendered_len, tail);
+                self.dirty = true;
+            }
+        }
         const old_follow = if (self.scroll_rows > 0) self.followEnd(try self.logRows()) else 0;
         try self.transcript.appendSlice(self.allocator, self.queued.items);
         if (self.scroll_rows > 0) {
@@ -823,6 +893,7 @@ pub const Screen = struct {
         if (!self.active) return;
         self.queue_mutex.lockUncancelable(self.io);
         self.queued.clearRetainingCapacity();
+        self.rewind_lines = 0;
         self.queue_mutex.unlock(self.io);
         self.transcript.clearRetainingCapacity();
         self.rendered_len = 0;
@@ -896,8 +967,11 @@ pub const Screen = struct {
     /// Keep the current status on the left; notices never overwrite it.
     fn writeStatus(self: *const Screen, w: *std.Io.Writer) !void {
         try w.writeAll(RESET);
-        var status_buf: [512]u8 = undefined;
+        var status_buf: [1100]u8 = undefined;
         var status = std.Io.Writer.fixed(&status_buf);
+        if (self.waiting > 0) {
+            try status.print(ansi.YELLOW ++ "" ++ RESET ++ " ({d}): {s}  ", .{ self.waiting, self.preview[0..self.preview_len] });
+        }
         try status.writeAll(self.progress[0..self.progress_len]);
         if (self.thinking_summary_len > 0) {
             try status.writeAll(RESET ++ ansi.DIM);
@@ -1186,20 +1260,7 @@ pub const Screen = struct {
     }
 };
 
-fn statusWidth(bytes: []const u8) usize {
-    var width: usize = 0;
-    var i: usize = 0;
-    while (i < bytes.len) {
-        if (bytes[i] == 0x1b) {
-            i = escapes.skipAnsiEscape(bytes, i);
-            continue;
-        }
-        const cp = term.decodeAt(bytes, i);
-        width += term.codepointWidth(cp);
-        i += cp.len;
-    }
-    return width;
-}
+const statusWidth = term.width;
 
 /// Drop the front of the reasoning once it outgrows what the panel can show,
 /// cutting on a line break so the oldest row on screen is not half a line.
@@ -1230,8 +1291,8 @@ fn wrapThinking(allocator: std.mem.Allocator, text: []const u8, width: usize) !s
         var used: usize = 0;
         var last_space: ?usize = null;
         while (i < text.len and text[i] != '\n') {
-            const cp = term.decodeAt(text, i);
-            const w = term.codepointWidth(cp);
+            const cp = term.clusterAt(text, i);
+            const w = cp.width;
             if (used + w > width and i > start) break;
             if (text[i] == ' ') last_space = i;
             used += w;
@@ -1247,7 +1308,7 @@ fn wrapThinking(allocator: std.mem.Allocator, text: []const u8, width: usize) !s
             i;
         // One codepoint wider than the window still has to fit on a row of its
         // own, or the loop would never move past it.
-        const stop = if (end == start) start + term.decodeAt(text, start).len else end;
+        const stop = if (end == start) start + term.clusterAt(text, start).len else end;
         try lines.append(allocator, text[start..stop]);
         var next = stop;
         if (next < text.len and text[next] == '\n') next += 1;
@@ -1421,8 +1482,8 @@ const Rows = struct {
                 i += 1;
                 continue;
             }
-            const cp = term.decodeAt(bytes, i);
-            const width = term.codepointWidth(cp);
+            const cp = term.clusterAt(bytes, i);
+            const width = cp.width;
             if (width > 0 and column + width > height) {
                 try self.starts.append(a, i);
                 try self.sgr_lens.append(a, self.sgr.items.len);
@@ -1445,6 +1506,17 @@ fn visualRows(a: std.mem.Allocator, bytes: []const u8, cols: usize) ![]usize {
     return layout.starts.toOwnedSlice(a);
 }
 
+/// Remove complete newline-terminated rows, continuing into the transcript
+/// on the foreground thread if the queue holds only part of the table.
+fn beforeLines(bytes: []const u8, remaining: *usize) usize {
+    var end = bytes.len;
+    while (remaining.* != 0 and end != 0) : (remaining.* -= 1) {
+        end -= 1;
+        while (end > 0 and bytes[end - 1] != '\n') end -= 1;
+    }
+    return end;
+}
+
 pub const LogWriter = struct {
     screen: *Screen,
     writer: std.Io.Writer,
@@ -1457,6 +1529,16 @@ pub const LogWriter = struct {
                 .buffer = buffer,
             },
         };
+    }
+
+    pub fn rewind(w: *std.Io.Writer, lines: usize) std.Io.Writer.Error!void {
+        const self: *LogWriter = @alignCast(@fieldParentPtr("writer", w));
+        const s = self.screen;
+        s.queue_mutex.lockUncancelable(s.io);
+        defer s.queue_mutex.unlock(s.io);
+        var remaining = lines;
+        s.queued.shrinkRetainingCapacity(beforeLines(s.queued.items, &remaining));
+        s.rewind_lines += remaining;
     }
 
     fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
@@ -1828,6 +1910,9 @@ test "visual history rows count wrapping, CJK and ANSI without splitting UTF-8" 
     const rows = try visualRows(a, "\x1b[31m你好ab\x1b[0m\nlast\n", 4);
     defer a.free(rows);
     try std.testing.expectEqualSlices(usize, &.{ 0, 11, 18, 23 }, rows);
+    const emoji_rows = try visualRows(a, "⚠️👩🏽‍💻🇨🇳", 4);
+    defer a.free(emoji_rows);
+    try std.testing.expectEqualSlices(usize, &.{ 0, "⚠️👩🏽‍💻".len }, emoji_rows);
 }
 
 test "the rows of the log are scanned once as it grows, and again after a resize" {
@@ -1891,6 +1976,29 @@ test "status row stays reserved with or without worker progress" {
     try std.testing.expectEqual(@as(usize, 14), s.inputTop());
 }
 
+test "pending inputs stay out of the log until dispatch and cancellation drops the preview" {
+    var s = Screen.init(std.testing.allocator, std.testing.io, false);
+    defer s.deinit();
+    var first = "first".*;
+    s.showWaiting(&first);
+    s.showWaiting("⚠️\n\x1b[2Jnext");
+    var buf: [512]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try s.writeStatus(&w);
+    try std.testing.expectEqualStrings(RESET ++ ansi.YELLOW ++ "" ++ RESET ++ " (2): ⚠️ next  " ++ RESET, w.buffered());
+    try std.testing.expectEqual(0, s.transcript.items.len);
+    try std.testing.expectEqual(0, s.queued.items.len);
+    try s.dispatchWaiting(&.{&first});
+    try std.testing.expect(try s.drain());
+    try std.testing.expectEqual(1, s.waiting);
+    try std.testing.expectEqualStrings(Screen.prompt ++ "first\n", s.transcript.items);
+    s.clearWaiting();
+    w = std.Io.Writer.fixed(&buf);
+    try s.writeStatus(&w);
+    try std.testing.expectEqualStrings(RESET ++ RESET, w.buffered());
+    try std.testing.expectEqualStrings(Screen.prompt ++ "first\n", s.transcript.items);
+}
+
 test "copy notice is right aligned beside status and yields in narrow windows" {
     var s = Screen.init(std.testing.allocator, std.testing.io, false);
     defer s.deinit();
@@ -1925,6 +2033,26 @@ test "copy notice is right aligned beside status and yields in narrow windows" {
     w = std.Io.Writer.fixed(&buf);
     try s.writeStatus(&w);
     try std.testing.expectEqualStrings(RESET ++ RESET ++ "\x1b[23;62H已请求复制 2 个字符" ++ RESET, w.buffered());
+}
+
+test "table redraw replaces both painted and queued rows without storing cursor escapes" {
+    var s = Screen.init(std.testing.allocator, std.testing.io, true);
+    defer {
+        s.active = false;
+        s.deinit();
+    }
+    s.buffered = true;
+    var buf: [64]u8 = undefined;
+    var log = s.logWriter(&buf);
+    try s.writeLog("prior\nheader\nrule\n");
+    try std.testing.expect(try s.drain());
+    try s.writeLog("row\n");
+    try LogWriter.rewind(&log.writer, 3);
+    try s.writeLog("intermediate\n");
+    try LogWriter.rewind(&log.writer, 1);
+    try s.writeLog("updated\nrule\nrow\n");
+    try std.testing.expect(try s.drain());
+    try std.testing.expectEqualStrings("prior\nupdated\nrule\nrow\n", s.transcript.items);
 }
 
 test "animation frames repaint only status and keep the saved log cursor" {

@@ -120,7 +120,7 @@ try:
             send(b'/status\r\r', b'Account quota:')
             assert not release.is_set()
             send(b'/help\r\r', b'While running: commands remain available; typed text adjusts the task')
-            send(b'next question\r', b'Input sent to the running task.')
+            send(b'next question\r', ' (1): next question'.encode())
             # Page keys must leave the editor usable, even during a blocked request.
             send(b'\x1b[5~\x1b[6~/model\r\r', b'Model: runtime-mock')
             release.set()

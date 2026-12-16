@@ -144,7 +144,7 @@ try:
             send(b'network wait\r')
             wait_for(blocked.is_set)
             send(b'queued question\r')
-            until(b'Input sent to the running task.')
+            until(' (1): queued question'.encode())
             send(b'/')
             until(b'/help  Show this help')
             send(b'\x1b')

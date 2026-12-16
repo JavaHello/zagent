@@ -117,6 +117,14 @@ pub fn wcwidth(wc: u21) isize {
         return 1;
     }
 
+    // Emoji tag sequences (subdivision flags) and supplementary selectors.
+    if ((wc >= 0xe0020 and wc <= 0xe007f) or (wc >= 0xe0100 and wc <= 0xe01ef)) return 0;
+    // Emoji presentation additions since the bundled East Asian width table.
+    switch (wc) {
+        0x1f6dc...0x1f6df, 0x1f7f0, 0x1f979, 0x1f9cc, 0x1fa75...0x1fa77, 0x1fa7b...0x1fa7c, 0x1fa87...0x1fa89, 0x1fa8f, 0x1faa9...0x1faaf, 0x1fab7...0x1fabf, 0x1fac3...0x1fac6, 0x1face...0x1facf, 0x1fad7...0x1fadc, 0x1fadf...0x1fae9, 0x1faf0...0x1faf8 => return 2,
+        else => {},
+    }
+
     // Manual list
     if (listBisearch(wc, &zero_width_cf)) {
         return 0;

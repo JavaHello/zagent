@@ -12,17 +12,14 @@ const mcp = @import("mcp/mod.zig");
 const skills_mod = @import("state/skills.zig");
 const banner = @import("ui/banner.zig");
 const term = @import("ui/term.zig");
-const sanitize = @import("util/terminal/sanitize.zig");
 const Screen = @import("ui/screen.zig").Screen;
 const layout = @import("ui/layout.zig");
 const Linenoise = @import("editor/linenoise.zig").Linenoise;
 
 const sgr = @import("util/style.zig");
 const RESET = sgr.RESET;
-const BOLD = sgr.BOLD;
 const DIM = sgr.DIM;
 const RED = sgr.RED;
-const GREEN = sgr.GREEN;
 const YELLOW = sgr.YELLOW;
 
 /// How many saved sessions `--resume` offers to choose from. Newest first;
@@ -82,7 +79,7 @@ const HELP = HELP_HEAD ++ (if (debug.enabled) HELP_TRACE else "") ++ HELP_TAIL;
 // the editor's width() implementation correctly ignores ANSI SGR sequences.
 // The arrow is the whole prompt: the word it used to carry said nothing that
 // the colour and the position do not.
-const PROMPT = BOLD ++ GREEN ++ "\xe2\x9d\xaf" ++ RESET ++ " ";
+const PROMPT = Screen.prompt;
 
 /// Process arguments are borrowed from the OS (or from an iterator's internal
 /// buffer), so copy the ones we keep around for the lifetime of `main`.
@@ -583,24 +580,20 @@ fn runRepl(
 
         screen.followLatest();
 
-        // The editor's rows are cleared once the line is read; the question
-        // still belongs in the record, with the prompt it was typed after. An
-        // inline run keeps the prompt line on screen already.
-        if (screen.isActive()) {
-            var aw: std.Io.Writer.Allocating = .init(allocator);
-            defer aw.deinit();
-            try aw.writer.writeAll(PROMPT);
-            try sanitize.writeSanitized(&aw.writer, line);
-            try aw.writer.writeByte('\n');
-            try screen.writeLog(aw.written());
-        }
-
         // Add non-empty lines to history so the user can navigate with ↑/↓.
         // The file, when there is one, makes that outlive the process; it is
         // written before the query runs, so an interrupt part-way through an
         // answer cannot lose the question that asked for it.
         try ln.history.add(line);
         if (history_path) |path| history.save(io, ln, path);
+
+        // Don't insert even a blank line into a streaming answer. The worker
+        // echoes guidance when it joins a request (or starts a later turn).
+        if (screen.isActive() and runtime.busy() and line[0] != '/') {
+            try runtime.submit(line);
+            continue;
+        }
+        if (screen.isActive()) try screen.echoInput(line);
 
         // Every command that touches the plan or session state waits for the
         // task: the worker thread changes them as it runs, and this thread

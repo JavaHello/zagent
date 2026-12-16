@@ -10,6 +10,7 @@ const Linenoise = @import("linenoise.zig").Linenoise;
 const History = @import("history.zig").History;
 const unicode = @import("unicode.zig");
 const width = unicode.width;
+const cluster = @import("../unicode_width/cluster.zig");
 const term = @import("term.zig");
 const getColumns = term.getColumns;
 
@@ -157,18 +158,12 @@ pub const LinenoiseState = struct {
     }
 
     fn popupText(writer: *std.Io.Writer, text: []const u8, remaining: *usize) !void {
-        var offset: usize = 0;
-        while (offset < text.len) {
-            const length = std.unicode.utf8ByteSequenceLength(text[offset]) catch 1;
-            if (offset + length > text.len) break;
-            const slice = text[offset..][0..length];
-            offset += length;
-            if (!std.unicode.utf8ValidateSlice(slice)) continue;
-            if (length == 1 and (slice[0] < 32 or slice[0] == 127)) continue;
-            const columns = width(slice);
-            if (columns > remaining.*) break;
-            try writer.writeAll(slice);
-            remaining.* -= columns;
+        var iter = unicode.pieces(text);
+        while (iter.next()) |piece| {
+            if (piece.scalar == null or piece.control or piece.scalar == 0) continue;
+            if (piece.cells > remaining.*) break;
+            try writer.writeAll(piece.bytes);
+            remaining.* -= piece.cells;
         }
     }
 
@@ -500,7 +495,7 @@ pub const LinenoiseState = struct {
                 position.col = 0;
                 if (view) |shown| try shown.begin(writer, position.row) else try writer.writeAll("\r\n");
             } else {
-                const cells = if (masked) 1 else width(cp.bytes);
+                const cells = if (masked) 1 else cp.cells;
                 if (position.advance(cells, columns)) {
                     if (view) |shown| try shown.begin(writer, position.row) else try writer.writeAll("\r\n");
                 }
@@ -770,29 +765,19 @@ pub const LinenoiseState = struct {
         try self.refreshLine();
     }
 
-    fn prevCodepointLen(self: *Self, pos: usize) usize {
-        if (pos >= 1 and @clz(~self.buf.items[pos - 1]) == 0) {
-            return 1;
-        } else if (pos >= 2 and @clz(~self.buf.items[pos - 2]) == 2) {
-            return 2;
-        } else if (pos >= 3 and @clz(~self.buf.items[pos - 3]) == 3) {
-            return 3;
-        } else if (pos >= 4 and @clz(~self.buf.items[pos - 4]) == 4) {
-            return 4;
-        } else {
-            return 0;
-        }
+    fn prevClusterLen(self: *Self, pos: usize) usize {
+        return pos - cluster.lastStart(self.buf.items[0..pos]);
     }
 
     pub fn editMoveLeft(self: *Self) !void {
         if (self.pos == 0) return;
-        self.pos -= self.prevCodepointLen(self.pos);
+        self.pos -= self.prevClusterLen(self.pos);
         try self.refreshLine();
     }
 
     pub fn editMoveRight(self: *Self) !void {
         if (self.pos < self.buf.items.len) {
-            const utf8_len = std.unicode.utf8ByteSequenceLength(self.buf.items[self.pos]) catch 1;
+            const utf8_len = cluster.at(self.buf.items, self.pos).len;
             self.pos += utf8_len;
             try self.refreshLine();
         }
@@ -844,16 +829,7 @@ pub const LinenoiseState = struct {
             target_end = start - 1;
             target_start = if (std.mem.lastIndexOfScalar(u8, bytes[0..target_end], '\n')) |index| index + 1 else 0;
         }
-        var pos = target_start;
-        var cells: usize = 0;
-        while (pos < target_end) {
-            const length = try std.unicode.utf8ByteSequenceLength(bytes[pos]);
-            const next = width(bytes[pos..][0..length]);
-            if (cells + next > column) break;
-            cells += next;
-            pos += length;
-        }
-        self.pos = pos;
+        self.pos = target_start + unicode.fitEnd(bytes[target_start..target_end], column);
         try self.refreshLine();
     }
 
@@ -907,7 +883,7 @@ pub const LinenoiseState = struct {
         self.history_navigation = false;
         if (self.buf.items.len == 0 or self.pos >= self.buf.items.len) return;
 
-        const utf8_len = std.unicode.utf8ByteSequenceLength(self.buf.items[self.pos]) catch 1;
+        const utf8_len = cluster.at(self.buf.items, self.pos).len;
         std.mem.copyForwards(
             u8,
             self.buf.items[self.pos .. self.buf.items.len - utf8_len],
@@ -921,7 +897,7 @@ pub const LinenoiseState = struct {
         self.history_navigation = false;
         if (self.buf.items.len == 0 or self.pos == 0) return;
 
-        const utf8_len = self.prevCodepointLen(self.pos);
+        const utf8_len = self.prevClusterLen(self.pos);
         std.mem.copyForwards(
             u8,
             self.buf.items[self.pos - utf8_len .. self.buf.items.len - utf8_len],
@@ -941,30 +917,13 @@ pub const LinenoiseState = struct {
         // pos_begin            pos_begin
 
         const pos_end = self.pos;
-        const b_len = self.prevCodepointLen(pos_end);
+        const b_len = self.prevClusterLen(pos_end);
         const pos_1 = pos_end - b_len;
-        const a_len = self.prevCodepointLen(pos_1);
+        const a_len = self.prevClusterLen(pos_1);
         const pos_begin = pos_1 - a_len;
-        const pos_2 = pos_begin + b_len;
-
         if (a_len == 0 or b_len == 0) return;
-
-        // save both codepoints
-        var tmp: [8]u8 = undefined;
-        @memcpy(
-            tmp[0 .. a_len + b_len],
-            self.buf.items[pos_begin..pos_end],
-        );
-        // write b from tmp
-        @memcpy(
-            self.buf.items[pos_begin..pos_2],
-            tmp[a_len .. a_len + b_len],
-        );
-        // write a from tmp
-        @memcpy(
-            self.buf.items[pos_2..pos_end],
-            tmp[0..a_len],
-        );
+        // Joined emoji can exceed a fixed pair-of-codepoints buffer.
+        std.mem.rotate(u8, self.buf.items[pos_begin..pos_end], a_len);
 
         try self.refreshLine();
     }
@@ -1150,6 +1109,17 @@ test "large multiline input stays inside viewport and supports Unicode editing" 
     try state.editMoveHome();
     try std.testing.expectEqual(0, state.cursor_row);
     try std.testing.expectEqual(0, state.viewport_start);
+
+    state.buf.clearRetainingCapacity();
+    try state.buf.appendSlice(allocator, "ab\n👩🏽‍💻🇨🇳");
+    state.pos = 2;
+    try state.editMoveVertical(true);
+    try std.testing.expectEqual("ab\n👩🏽‍💻".len, state.pos);
+    try state.editMoveRight();
+    try std.testing.expectEqual(state.buf.items.len, state.pos);
+    try state.editSwapPrev();
+    try state.editBackspace();
+    try std.testing.expectEqualStrings("ab\n🇨🇳", state.buf.items);
 }
 
 test "arrows walk out of a multi-line entry into the history around it" {

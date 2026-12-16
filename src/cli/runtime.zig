@@ -89,6 +89,7 @@ pub const Runtime = struct {
         self.queue.clearRetainingCapacity();
         // Neither should a line typed while the task ran outlive the stop.
         self.agent.clearSteering();
+        self.screen.clearWaiting();
         try self.agent.finishInterruption();
         _ = try self.screen.drain();
         try self.screen.writeLog(message);
@@ -103,7 +104,7 @@ pub const Runtime = struct {
         // reach this function from it.
         if (self.busy()) {
             try self.agent.steer(line);
-            try self.screen.writeLog(sgr.DIM ++ layout.indent ++ "Input sent to the running task." ++ sgr.RESET ++ "\n");
+            self.screen.showWaiting(line);
             _ = try self.tick();
             return;
         }
@@ -112,10 +113,14 @@ pub const Runtime = struct {
             self.agent.allocator.free(owned);
             return err;
         };
-        _ = try self.tick();
+        _ = try self.tickWithInput(true);
     }
 
     pub fn tick(self: *Runtime) !bool {
+        return self.tickWithInput(false);
+    }
+
+    fn tickWithInput(self: *Runtime, already_echoed: bool) !bool {
         if (self.done.load(.acquire)) {
             if (self.future) |*f| f.await(self.agent.io);
             self.future = null;
@@ -127,7 +132,7 @@ pub const Runtime = struct {
         if (!self.busy() and self.queue.items.len > 0) {
             const line = self.queue.orderedRemove(0);
             self.agent.interrupted.store(false, .release);
-            self.future = self.agent.io.concurrent(run, .{ self, line }) catch |err| {
+            self.future = self.agent.io.concurrent(run, .{ self, line, already_echoed }) catch |err| {
                 self.agent.allocator.free(line);
                 return err;
             };
@@ -135,9 +140,10 @@ pub const Runtime = struct {
         return self.screen.drain();
     }
 
-    fn run(self: *Runtime, line: []u8) void {
+    fn run(self: *Runtime, line: []u8, already_echoed: bool) void {
         defer self.done.store(true, .release);
         defer self.agent.allocator.free(line);
+        if (!already_echoed) self.screen.dispatchWaiting(&.{line}) catch {};
         self.agent.processQuery(line) catch |err| {
             if (self.agent.interrupted.load(.acquire)) return;
             const message = std.fmt.allocPrint(self.agent.allocator, sgr.RED ++ layout.indent ++ "Error: {s}" ++ sgr.RESET ++ "\n", .{@errorName(err)}) catch return;

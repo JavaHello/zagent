@@ -94,6 +94,10 @@ pub const Options = struct {
     /// Usable columns. The renderer never queries the terminal itself, which is
     /// what lets the tests drive wrapping directly.
     width: usize = 80,
+    /// Live output only. Zero keeps append-only document rendering.
+    table_height: usize = 0,
+    /// A managed screen must replace log lines rather than store cursor escapes.
+    rewind_log: ?*const fn (*std.Io.Writer, usize) std.Io.Writer.Error!void = null,
     /// False suppresses all SGR output but keeps the structure, so tests can
     /// assert layout without escape codes in every expectation.
     styled: bool = true,
@@ -941,12 +945,14 @@ pub const Renderer = struct {
                 t.aligns[i] = parseAlignment(cell) orelse return self.rejectTable();
             }
         }
-        if (t.count == table_sample_rows) try self.emitSample();
+        if (self.options.table_height != 0 and t.count >= 2) {
+            try self.emitSample();
+        } else if (t.count == table_sample_rows) try self.emitSample();
     }
 
     fn flushTable(self: *Renderer) !void {
-        if (self.table.count > 0) try self.emitSample();
-        if (self.table.streaming) self.table = .{};
+        if (self.table.count > 0 and self.table.painted == 0) try self.emitSample();
+        self.table = .{};
     }
 
     fn rejectTable(self: *Renderer) !void {
@@ -963,32 +969,46 @@ pub const Renderer = struct {
         const aligns = &table.aligns;
         var cells: [max_table_columns][]const u8 = undefined;
         var cols = table.cols;
-        const widths = &table.widths;
-
-        // Every cell is measured before anything is written: the widest one in
-        // a column decides that column's width. Row 1 is the delimiter row —
-        // it is drawn as a rule rather than as content, so its dashes must not
-        // widen the column they stand under.
-        for (table.rows[0..table.count], 0..) |row, r| {
+        // Measure only new cells. Keep natural widths separate from fitted ones.
+        const start = if (table.painted == 0) 0 else table.count - 1;
+        for (table.rows[start..table.count], start..) |row, r| {
             if (r == 1) continue;
-            const count = splitRow(row, &cells) orelse return self.rejectTable();
+            const count = splitRow(row, &cells) orelse {
+                if (table.painted == 0) return self.rejectTable();
+                table.count = 0;
+                table.streaming = true;
+                return self.paragraph(row, table.quote_depth);
+            };
             cols = @max(cols, count);
             for (cells[0..count], 0..) |cell, c| {
-                widths[c] = @max(widths[c], measureCell(self.theme, cell));
+                table.natural[c] = @max(table.natural[c], measureCell(self.theme, cell));
             }
         }
-        // An empty sampled column may still receive data later.
-        for (widths[0..cols]) |*w| w.* = @max(1, w.*);
-
+        var widths = table.natural;
         const indent = self.margin(.{ .quote_depth = table.quote_depth, .indent = table_indent });
         fitColumns(widths[0..cols], self.wrap.width -| indent.width());
-
-        try self.tableRowLine(table.rows[0], cols, widths[0..cols], aligns[0..cols], table.quote_depth, self.theme.table_header);
-        try self.tableRule(cols, widths[0..cols], table.quote_depth);
-        for (table.rows[2..table.count]) |row| {
+        const redraw = table.painted == 0 or cols != table.cols or !std.mem.eql(usize, widths[0..cols], table.widths[0..cols]);
+        if (redraw) {
+            if (table.painted != 0) {
+                const w = self.wrap.w;
+                if (self.options.rewind_log) |rewind| {
+                    try rewind(w, table.painted);
+                } else {
+                    try w.print("\r\x1b[{d}A\x1b[J", .{table.painted});
+                }
+                table.painted = 0;
+            }
+            try self.tableRowLine(table.rows[0], cols, widths[0..cols], aligns[0..cols], table.quote_depth, self.theme.table_header);
+            try self.tableRule(cols, widths[0..cols], table.quote_depth);
+            table.painted += 1;
+        }
+        const first = if (redraw) 2 else start;
+        for (table.rows[first..table.count]) |row| {
             try self.tableRowLine(row, cols, widths[0..cols], aligns[0..cols], table.quote_depth, .{});
         }
         table.cols = cols;
+        table.widths = widths;
+        if (table.painted < self.options.table_height and table.count < table_sample_rows) return;
         table.count = 0; // Release all borrowed lines; only the layout survives.
         table.streaming = true;
     }
@@ -1024,6 +1044,7 @@ pub const Renderer = struct {
         // a cursor of its own, and each is measured once for the row to lay
         // out. Finding a line by searching from the buffer's start every time
         // — and measuring it twice — is what cost a tall row its lines squared.
+        self.table.painted += lines;
         var next: [max_table_columns]usize = @splat(0);
         for (0..lines) |_| {
             var drawn: [max_table_columns][]const u8 = undefined;
@@ -1214,6 +1235,8 @@ const Alignment = enum { left, center, right };
 /// document, so nothing is copied and nothing is allocated.
 const Table = struct {
     rows: [table_sample_rows][]const u8 = undefined,
+    painted: usize = 0,
+    natural: [max_table_columns]usize = @splat(1),
     count: usize = 0,
     quote_depth: u8 = 0,
     cols: usize = 0,
@@ -1780,6 +1803,26 @@ test "styled mode wraps a list item with the prefix styled" {
 /// `─`, so the expectations below stay readable next to the CJK text.
 const dash = "\xe2\x94\x80";
 
+test "live table only rewinds on layout changes and freezes at viewport height" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var r = Renderer.init(&out.writer, .{ .styled = false, .table_height = 4 });
+    try r.feedLine("| A | B |");
+    try r.feedLine("| --- | --- |");
+    try std.testing.expect(std.mem.startsWith(u8, out.written(), "  A  B\n"));
+    const header = out.written().len;
+    try r.feedLine("| x | y |");
+    try std.testing.expectEqualStrings("  x  y\n", out.written()[header..]);
+    const before = out.written().len;
+    try r.feedLine("| wide | z |");
+    try std.testing.expect(std.mem.startsWith(u8, out.written()[before..], "\r\x1b[3A\x1b[J  A     B\n"));
+    try std.testing.expectEqual(0, r.table.count);
+    const frozen = out.written().len;
+    try r.feedLine("| wider | z |");
+    try r.finish();
+    try std.testing.expectEqualStrings("  wide  z\n  r\n", out.written()[frozen..]);
+}
+
 test "a table renders with a header rule and aligned columns" {
     try expectPlain(
         "  名称  说明\n" ++
@@ -1881,6 +1924,15 @@ test "narrow tables preserve short columns and share space between long ones" {
     var widths = [_]usize{ 4, 30, 2, 50 };
     fitColumns(&widths, 33);
     try testing.expectEqualSlices(usize, &.{ 4, 11, 2, 10 }, &widths);
+}
+
+test "emoji table columns align across presentation and joined sequences" {
+    try expectPlain(
+        "  A   B\n  " ++ dash ++ dash ++ "  " ++ dash ++ "\n" ++
+            "  ⚠️  a\n  👩🏽‍💻  b\n  🇨🇳  c\n  1️⃣  d\n  ❤   e\n",
+        "A | B\n--- | ---\n⚠️ | a\n**👩🏽‍💻** | b\n🇨🇳 | c\n1️⃣ | d\n❤ | e",
+        80,
+    );
 }
 
 test "mixed language tables wrap only when needed" {

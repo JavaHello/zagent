@@ -82,7 +82,9 @@ try:
             until(b'worked')
             pump(.2)
             os.write(master, b'also update the docs\r')
-            until(b'Input sent to the running task.')
+            until(' (1): also update the docs'.encode())
+            assert b'Input sent to the running task.' not in transcript
+            until('❯ also update the docs\r\n'.encode())
             until('✓ Turn finished'.encode())
             pump(1)
             # Two requests only: the task that asked for the tool, and the one

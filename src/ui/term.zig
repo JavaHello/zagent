@@ -138,28 +138,10 @@ fn writeTitleText(w: *std.Io.Writer, bytes: []const u8, limit: usize) !void {
     }
 }
 
-/// A codepoint decoded from a byte slice, along with how many bytes it took.
-/// An invalid sequence yields the offending byte with `valid == false`, so
-/// callers can keep making progress through malformed input.
-pub const Codepoint = struct {
-    value: u21,
-    len: usize,
-    valid: bool,
-};
-
-/// Decode the codepoint starting at `index`. `index` must be in bounds.
-pub fn decodeAt(bytes: []const u8, index: usize) Codepoint {
-    const byte = bytes[index];
-    if (byte < 0x80) return .{ .value = byte, .len = 1, .valid = true };
-
-    const len = std.unicode.utf8ByteSequenceLength(byte) catch
-        return .{ .value = byte, .len = 1, .valid = false };
-    if (index + len > bytes.len) return .{ .value = byte, .len = 1, .valid = false };
-
-    const value = std.unicode.utf8Decode(bytes[index..][0..len]) catch
-        return .{ .value = byte, .len = 1, .valid = false };
-    return .{ .value = value, .len = len, .valid = true };
-}
+const cluster = @import("../unicode_width/cluster.zig");
+pub const Codepoint = cluster.Codepoint;
+pub const decodeAt = cluster.decodeAt;
+pub const clusterAt = cluster.at;
 
 /// Cells occupied by one decoded codepoint. Control characters and invalid
 /// bytes are one cell rather than zero, so nothing can be used to hide width.
@@ -188,20 +170,15 @@ pub fn width(bytes: []const u8) usize {
             i = vt.skipAnsiEscape(bytes, i);
             continue;
         }
-        const cp = decodeAt(bytes, i);
-        i += cp.len;
-        total += codepointWidth(cp);
+        const unit = clusterAt(bytes, i);
+        i += unit.len;
+        total += unit.width;
     }
     return total;
 }
 
-/// Longest prefix of `text` that fits in `avail` columns, as a byte length and
-/// always on a codepoint boundary.
-///
-/// Returns at least one codepoint's worth of bytes even when nothing fits, so a
-/// caller looping over the remainder cannot fail to make progress. Trailing
-/// zero-width codepoints are pulled into the chunk so that a combining mark or
-/// a ZWJ sequence never starts the following line.
+/// Byte length of a prefix fitting `avail` cells. Wrapping forces one whole
+/// display unit when nothing fits, so callers always make progress.
 pub fn takeFit(bytes: []const u8, avail: usize) usize {
     return takeFitMeasured(bytes, avail).bytes;
 }
@@ -222,39 +199,25 @@ pub const Fit = struct {
 /// `takeFit` with the width worked out on the same pass, so a caller that needs
 /// both does not measure the same bytes twice.
 pub fn takeFitMeasured(bytes: []const u8, avail: usize) Fit {
-    if (bytes.len == 0) return .{ .bytes = 0, .width = 0 };
-
     var i: usize = 0;
     var used: usize = 0;
-    var escaped = false;
     while (i < bytes.len) {
-        const cp = decodeAt(bytes, i);
-        const w = codepointWidth(cp);
-        if (used + w > avail) break;
-        // An escape sequence's bytes are counted as cells here — that is how
-        // the chunk has always been chosen — while `width` counts the whole
-        // sequence as nothing. The prefix is remeasured below when one is in
-        // it, so that `width` still answers `width(bytes)`.
-        if (bytes[i] == 0x1b) escaped = true;
-        used += w;
-        i += cp.len;
+        if (bytes[i] == 0x1b) {
+            i = vt.skipAnsiEscape(bytes, i);
+            continue;
+        }
+        const unit = clusterAt(bytes, i);
+        if (used != 0 and used + unit.width > avail) break;
+        used += unit.width;
+        i += unit.len;
     }
-    if (i == 0) {
-        // Nothing fits, but the chunk still takes one codepoint so that the
-        // caller looping over the remainder makes progress; what it took is
-        // that codepoint's own width, not the zero the loop never added.
-        const cp = decodeAt(bytes, 0);
-        i = cp.len;
-        used = codepointWidth(cp);
-        escaped = bytes[0] == 0x1b;
-    }
+    return .{ .bytes = i, .width = used };
+}
 
-    while (i < bytes.len) {
-        const cp = decodeAt(bytes, i);
-        if (codepointWidth(cp) != 0) break;
-        i += cp.len;
-    }
-    return .{ .bytes = i, .width = if (escaped) width(bytes[0..i]) else used };
+/// Strict truncation, unlike wrapping: never force an over-wide first glyph.
+pub fn clip(bytes: []const u8, avail: usize) []const u8 {
+    const fit = takeFitMeasured(bytes, avail);
+    return bytes[0..if (fit.width <= avail) fit.bytes else 0];
 }
 
 /// Columns a renderer may fill. One cell is left empty so that writing a full
@@ -399,6 +362,23 @@ test "width handles combining marks and invalid bytes" {
     try expectEqual(2, width("\xe4\xbd"));
 }
 
+test "emoji width and cuts use whole display units" {
+    inline for (.{ "⚠️", "❤️", "☑️", "1️⃣", "#⃣", "👍🏿", "☝🏽", "🇨🇳", "🏳️‍🌈", "👨‍👩‍👧‍👦", "👩🏽‍💻", "🫶", "🏴\u{e0067}\u{e0062}\u{e007f}" }) |glyph| {
+        try expectEqual(2, width(glyph));
+        try expectEqual(1, takeFit("x" ++ glyph, 2));
+        try expectEqual(glyph.len, takeFit(glyph ++ "x", 1));
+        try expectEqual(glyph.len, takeFit(glyph ++ "x", 2));
+        try expectEqual(0, clip(glyph, 1).len);
+    }
+    try expectEqual(1, width("❤︎"));
+    try expectEqual(1, width("a️"));
+    try expectEqual(2, width("a‍b"));
+    try expectEqual(4, width("🇨🇳🇯🇵"));
+    try expectEqual("🇨🇳".len, takeFit("🇨🇳🇯🇵", 3));
+    const styled = "\x1b[1m👩🏻‍🔧\x1b[0m";
+    try expectEqual(styled.len, takeFit(styled ++ "!", 2));
+}
+
 test "width ignores escape sequences" {
     // A padded column is measured after its colour codes are already in it.
     try expectEqual(5, width("\x1b[1mhello\x1b[0m"));
@@ -430,8 +410,7 @@ test "takeFitMeasured answers the width of the bytes it took" {
     const forced = takeFitMeasured("中", 1);
     try expectEqual(@as(usize, 3), forced.bytes);
     try expectEqual(@as(usize, 2), forced.width);
-    // An escape sequence is cells for the walk that chooses the chunk and
-    // nothing for the width the caller lays out with.
+    // Styling is consumed whole and does not use any cells.
     const styled = takeFitMeasured("\x1b[1mred\x1b[0m", 20);
     try expectEqual(@as(usize, 11), styled.bytes);
     try expectEqual(@as(usize, 3), styled.width);

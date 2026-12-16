@@ -1013,7 +1013,7 @@ pub const Agent = struct {
         }
 
         try self.appendUserMessage(aw.written());
-        self.emitBestEffort(std.Io.File.stderr(), DIM ++ "  ↳ guidance from the terminal added to this task\n" ++ RESET, .{});
+        if (self.screen) |screen| try screen.dispatchWaiting(lines.items);
         if (self.trace) |trace| trace.note(self.traceCtx(), "info", "guidance typed while the task ran was added to this request");
         self.checkpoint();
         return true;
@@ -2809,6 +2809,8 @@ const AnswerStream = struct {
                 if (screen.isActive()) {
                     self.log_writer = screen.logWriter(&self.buf);
                     self.renderer = render.Renderer.init(&self.log_writer.?.writer, .{
+                        .table_height = if (screen.buffered) term.rows(std.Io.File.stdout()) else 0,
+                        .rewind_log = ScreenLogWriter.rewind,
                         .width = width,
                         .indent = layout.columns,
                     });
@@ -2817,6 +2819,7 @@ const AnswerStream = struct {
             if (self.renderer == null) {
                 self.file_writer = std.Io.File.stdout().writerStreaming(agent.io, &self.buf);
                 self.renderer = render.Renderer.init(&self.file_writer.?.interface, .{
+                    .table_height = term.rows(std.Io.File.stdout()),
                     .width = width,
                     .indent = layout.columns,
                 });
@@ -2941,14 +2944,25 @@ const AnswerStream = struct {
     fn emitLine(self: *AnswerStream, line: []const u8) !void {
         const trimmed = std.mem.trimEnd(u8, line, "\r");
         if (self.renderer) |*r| {
+            // A resize may have reflowed previously painted lines. Never move
+            // the cursor using stale geometry; keep the last layout instead.
+            if (self.file_writer != null and r.table.painted != 0 and !r.table.streaming) {
+                const out = std.Io.File.stdout();
+                const cols = term.columns(out);
+                if (cols <= r.options.width or term.usableWidth(cols) != r.options.width or term.rows(out) != r.options.table_height) {
+                    r.table.streaming = true;
+                    r.table.count = 0;
+                    self.clearRetainedLines();
+                }
+            }
             const owned = try self.allocator.dupe(u8, trimmed);
             self.retained_lines.append(self.allocator, owned) catch |err| {
                 self.allocator.free(owned);
                 return err;
             };
             try r.feedLine(owned);
-            // Only the current sample is borrowed. A quote-depth change can
-            // end one sample and start another in the very same feedLine.
+            // Only the current redraw window is borrowed. A quote-depth change
+            // can end one table and start another in the very same feedLine.
             const lines = self.retained_lines.items;
             const released = lines.len - r.table.count;
             for (lines[0..released]) |old| self.allocator.free(old);

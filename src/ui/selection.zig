@@ -52,20 +52,11 @@ pub fn offset(bytes: []const u8, cell: usize, after: bool) usize {
             continue;
         }
         if (bytes[i] == '\n' or bytes[i] == '\r') return i;
-        const cp = term.decodeAt(bytes, i);
-        const width = term.codepointWidth(cp);
-        if (width > 0 and col + width > cell) {
-            if (!after) return i;
-            i += cp.len;
-            while (i < bytes.len and bytes[i] != 0x1b) {
-                const next = term.decodeAt(bytes, i);
-                if (term.codepointWidth(next) != 0) break;
-                i += next.len;
-            }
-            return i;
-        }
-        col += width;
-        i += cp.len;
+        const unit = term.clusterAt(bytes, i);
+        if (unit.width > 0 and col + unit.width > cell)
+            return if (after) i + unit.len else i;
+        col += unit.width;
+        i += unit.len;
     }
     return i;
 }
