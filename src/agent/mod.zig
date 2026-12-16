@@ -3067,7 +3067,7 @@ test "answer stream leaves the unscanned tail after a write failure" {
     try std.testing.expectEqual(4, stream.search_from);
 }
 
-test "table streams after three data rows without retaining later lines" {
+test "table streams at the buffer limit without retaining later lines" {
     const allocator = std.testing.allocator;
     var output: std.Io.Writer.Allocating = .init(allocator);
     defer output.deinit();
@@ -3080,8 +3080,7 @@ test "table streams after three data rows without retaining later lines" {
     defer stream.deinit();
     try stream.emitLine("| Name | Value |");
     try stream.emitLine("| --- | ---: |");
-    try stream.emitLine("| a | 1 |");
-    try stream.emitLine("| b | 2 |");
+    for (1..render.table_buffer_limit) |_| try stream.emitLine("| a | 1 |");
     try std.testing.expectEqual(0, output.written().len);
     try stream.emitLine("| c | 3 |");
     try std.testing.expect(std.mem.endsWith(u8, output.written(), "  c         3\n"));

@@ -49,8 +49,10 @@ const bar_columns: usize = 2;
 const table_indent: usize = 2;
 /// Blank columns between two table cells.
 const table_gap: usize = 2;
-/// Header, delimiter and three data rows determine the streaming layout.
-const table_sample_rows = 2 + 3;
+/// Measure ordinary tables as a whole. Bound the delay and retained lines
+/// for long streams, then freeze the layout and emit subsequent rows directly.
+pub const table_buffer_limit = 64;
+const table_sample_rows = 2 + table_buffer_limit;
 /// Columns past this are not laid out; such a line is treated as prose instead,
 /// which loses nothing.
 const max_table_columns: usize = 10;
@@ -292,7 +294,7 @@ const Wrap = struct {
             return;
         }
 
-        const gap: usize = if (self.started and self.pending_spaces > 0) 1 else 0;
+        const gap = self.pending_spaces;
         // Measure once. `takeFitMeasured` walks codepoints up to the first
         // non-fit and stops; when the whole word fits on a full line its
         // `width` is the word's display width with no second walk. When the
@@ -328,7 +330,13 @@ const Wrap = struct {
             // Each chunk after the first starts a fresh line, so it needs the
             // continuation prefix written before anything else.
             try self.ensureLine();
-            const fit = term.takeFitMeasured(rest, self.width -| self.col);
+            const room = self.width -| self.col -| self.pending_spaces;
+            const fit = term.takeFitMeasured(rest, room);
+            // takeFitMeasured forces one codepoint even if it won't fit.
+            if (fit.width > room and self.col > self.cont.width()) {
+                try self.breakLine();
+                continue;
+            }
             const chunk = rest[0..fit.bytes];
 
             try self.flushSpaces();
@@ -1357,43 +1365,34 @@ fn nextRenderedLine(buf: []const u8, start: *usize) []const u8 {
     return line;
 }
 
-/// Narrow `widths` in place until the row fits `avail` columns, keeping the
-/// columns proportional to their natural widths.
+/// Keep short columns at their natural widths and share the remaining space
+/// among longer ones. Never stretch a column just to fill the terminal.
 fn fitColumns(widths: []usize, avail: usize) void {
     if (widths.len == 0) return;
-
-    const gaps = table_gap * (widths.len - 1);
-    if (avail <= gaps) {
-        @memset(widths, 1);
-        return;
-    }
-    const room = avail - gaps;
-
-    var total: usize = 0;
-    for (widths) |w| total += w;
-    if (total <= room) return;
-
-    for (widths) |*w| w.* = @max(min_column_width, w.* * room / total);
-
-    // Rounding down usually lands under `room`; the floor can push it back
-    // over, so shave the widest column until it fits. Each pass takes as much
-    // as it can from one column, so the passes are bounded by the columns
-    // rather than by how much has to come off.
-    var sum: usize = 0;
-    for (widths) |w| sum += w;
-    while (sum > room) {
-        var widest: usize = 0;
+    var room = avail -| (table_gap * (widths.len - 1));
+    var pending: [max_table_columns]bool = @splat(true);
+    var left = widths.len;
+    while (left > 0) {
+        const share = room / left;
+        const before = left;
         for (widths, 0..) |w, i| {
-            if (w > widths[widest]) widest = i;
+            if (!pending[i] or w > share) continue;
+            pending[i] = false;
+            room -= w;
+            left -= 1;
         }
-        const shave = @min(sum - room, widths[widest] -| min_column_width);
-        if (shave == 0) return;
-        widths[widest] -= shave;
-        sum -= shave;
+        if (left != before) continue;
+
+        // All remaining columns need wrapping. Distribute rounding leftovers.
+        var extra = room % left;
+        for (widths, 0..) |*w, i| {
+            if (!pending[i]) continue;
+            w.* = @max(1, share + @as(usize, @intFromBool(extra > 0)));
+            extra -|= 1;
+        }
+        break;
     }
 }
-
-const min_column_width: usize = 3;
 
 const Heading = struct { level: u8, content: []const u8 };
 
@@ -1863,6 +1862,43 @@ test "a table inside a blockquote keeps its indent" {
         "> | a | b |\n> | - | - |\n> | 1 | 2 |",
         80,
     );
+}
+
+test "late rows determine each column's natural width without stretching the last" {
+    try expectPlain(
+        "  A     B       C\n" ++
+            "  ────  ──────  ─\n" ++
+            "  x     y       z\n" ++
+            "  x     y       z\n" ++
+            "  x     y       z\n" ++
+            "  项目  OpenAI  z\n",
+        "A | B | C\n- | - | -\nx | y | z\nx | y | z\nx | y | z\n项目 | OpenAI | z",
+        80,
+    );
+}
+
+test "narrow tables preserve short columns and share space between long ones" {
+    var widths = [_]usize{ 4, 30, 2, 50 };
+    fitColumns(&widths, 33);
+    try testing.expectEqualSlices(usize, &.{ 4, 11, 2, 10 }, &widths);
+}
+
+test "mixed language tables wrap only when needed" {
+    const input = "项目 | 选择\n--- | ---\n开发语言 | Rust\n异步运行时 | Tokio\n分布式一致性 | OpenRaft\n" ++
+        "数据协议 | Protocol Buffers\n集群模式 | 单 Raft Group，预留分片接口";
+    for ([_]usize{ 80, 28 }) |width| {
+        const out = try renderWith(testing.allocator, input, width, false);
+        defer testing.allocator.free(out);
+        var lines = std.mem.splitScalar(u8, out, '\n');
+        while (lines.next()) |line| {
+            errdefer std.debug.print("{d}: {s}\n", .{ term.width(line), line });
+            try testing.expect(term.width(line) <= width);
+        }
+        if (width == 80) {
+            try testing.expect(std.mem.containsAtLeast(u8, out, 1, "数据协议      Protocol Buffers\n"));
+            try testing.expect(std.mem.containsAtLeast(u8, out, 1, "集群模式      单 Raft Group，预留分片接口\n"));
+        }
+    }
 }
 
 test "a table wider than the terminal wraps cells inside their columns" {
